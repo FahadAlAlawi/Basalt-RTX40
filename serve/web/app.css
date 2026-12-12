@@ -459,6 +459,10 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .cells dt { font: 400 var(--fs-meta)/1.3 var(--font-sans); color: var(--fg-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cells dd { margin: 2px 0 0; font: 500 var(--fs-body)/1.3 var(--font-mono); color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cells dd .u { font-weight: 400; font-size: var(--fs-meta); }
+/* the build line is longer than one stat column and unique per build, so it takes the row and wraps instead of
+   ellipsizing: a cut version string cannot be copied or compared */
+.cells > div.wide { grid-column: 1 / -1; }
+.cells > div.wide dd { white-space: normal; overflow-wrap: anywhere; }
 .hw-s .cells { grid-template-columns: 1fr 1fr; }
 .gpu .vb { display: flex; flex-direction: column; gap: 8px; }
 .hw { height: 100%; align-content: start; display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 56px; }
