@@ -15,9 +15,14 @@ const drawn = new WeakMap();
 const html = (el, h) => { if (drawn.get(el) !== h) { el.innerHTML = h; drawn.set(el, h); } };   // skip unchanged redraws
 const text = (el, v) => { if (el.textContent !== v) el.textContent = v; };
 const HIST = 60;
-const kt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 100000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);   // 41.2k, 262k, 1M
+const kt = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}${SUF_M()}` : n >= 100000 ? `${Math.round(n / 1000)}${SUF_K()}` : n >= 1000 ? `${(n / 1000).toFixed(1)}${SUF_K()}` : String(n);   // 41.2k, 262k, 1M
 const lim = n => n >= 10000 ? kt(n) : fmt(n);   // token limit: 8,192, 41.2k, 262k
-const tick = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${+(n / 1000).toFixed(1)}k` : String(Math.round(n));
+const tick = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}${SUF_M()}` : n >= 1000 ? `${+(n / 1000).toFixed(1)}${SUF_K()}` : String(Math.round(n));
+const AR = () => BTI18N.lang === "ar";
+const SUF_K = () => AR() ? " ألف" : "k";
+const SUF_M = () => AR() ? " مليون" : "M";
+const TOKS = () => AR() ? "رمز/ث" : "tok/s";
+const TOK = () => AR() ? "رمز" : "tok";
 const API = { openai: "OpenAI", anthropic: "Anthropic" };
 
 const storeGet = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
@@ -114,7 +119,10 @@ function hoverChart(el, a) {
 }
 
 /* ---- session figures ---- */
-const big = n => !num(n) ? "-" : n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : kt(n);
+const big = n => { if (!num(n)) return "-"; const ar = BTI18N.lang === "ar";
+  if (n >= 1e6) return ar ? `${+(n / 1e6).toFixed(1)} مليون` : `${+(n / 1e6).toFixed(1)}${SUF_M()}`;
+  if (n >= 1000) return ar ? `${+(n / 1000).toFixed(1)} ألف` : kt(n);
+  return String(n); };
 const dur = ms => !num(ms) || ms <= 0 ? "-" : ms < 60000 ? BTI18N.t('ui.seconds', { n: Math.round(ms / 1000) }) : ms < 3600000 ? BTI18N.t('ui.minutes', { n: Math.round(ms / 60000) }) : BTI18N.t('ui.hours', { n: (ms / 3600000).toFixed(1) });
 const uptime = () => M && M.totals && num(M.totals.since) ? dur(Date.now() - M.totals.since * 1000) : "-";
 // the conversation cache, only when something is cached and a model is up
@@ -152,7 +160,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
   const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
   html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : total > 1 && liveDec ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}`);
-  html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
+  html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>${TOKS()}</small>` : "-");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
   html($("#dec-chart"), miniChart(tail(hist.tok_s), liveDec ? "var(--accent)" : "var(--fg-2)", liveDec ? "rgba(255,122,61,.14)" : "rgba(154,164,173,.08)", dec));
@@ -169,7 +177,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
   const livePre = reading && num(live.prefill_tok_s_mean) && live.prefill_tok_s_mean > 0;
   const pre = livePre ? live.prefill_tok_s_mean : lastPre;
   html($("#pre-k"), `${esc(BTI18N.t('hero.prefill'))}${!livePre && lastPre != null ? `<span>${rp === reqs[0] ? esc(BTI18N.t('hero.prefillLastRequest')) : esc(BTI18N.t('hero.lastRead'))}</span>` : ""}`);
-  html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>tok/s</small>` : "-");
+  html($("#pre-v"), num(pre) ? `${fmt(pre)}<small>${TOKS()}</small>` : "-");
   $("#pre-v").classList.toggle("idle", !livePre);
   $("#pre-v").style.color = livePre ? heatAt(Math.max(.56, clamp(pre / heatTop(bp && bp.tok_s, pre), 0, 1))) : "";
   const pa = tail(hist.prefill_tok_s_mean).map(v => v > 0 ? v : v === 0 ? 0 : null);
@@ -485,7 +493,7 @@ function drawPanes() {
 /* ---- Slots: 1 slot is one card across the panel, 2 side by side, 4 a 2x2 grid; past 4, two columns of compact rows ---- */
 const link = g => num(g.pcie_gen_max ?? g.pcie_gen) ? `Gen${g.pcie_gen_max ?? g.pcie_gen}${num(g.pcie_width) ? ` x${g.pcie_width}` : ""}` : "";
 const bar = f => `<div class="bar4"><i style="width:${(clamp(f || 0, 0, 1) * 100).toFixed(1)}%"></i></div>`;
-const kc = n => n >= 1e6 ? `${n / 1048576 >= 10 ? Math.round(n / 1048576) : +(n / 1048576).toFixed(1)}M` : kt(n).replace("k", "K");
+const kc = n => n >= 1e6 ? `${n / 1048576 >= 10 ? Math.round(n / 1048576) : +(n / 1048576).toFixed(1)}${SUF_M()}` : kt(n).replace("k", "K");
 const kn = n => n >= 1e6 ? kc(n) : kt(n);   // a slot's context: 262k, 1M from a million up
 const pctOf = (a, b) => b ? Math.round(a / b * 100) : 0;
 const slotWord = s => !s.is_processing ? BTI18N.t('slots.idle') : s.state === "prefill" ? BTI18N.t('slots.reading') : BTI18N.t('slots.decoding');
@@ -542,17 +550,17 @@ function slotSections(slot, series, reqs, size) {
   const run = s.is_processing, st = busyStats(series), acc = accept(s), now = Date.now() / 1000;
   const C = slotParts(s), hit = s.hit;
   const started = s.started, path = s.path, readMs = run ? s.prompt_ms : last ? last.prompt_ms : null;
-  const pct = v => `${(v * 100).toFixed(1)}%`, per = v => num(v) ? `${big(v)} <span class="u">/ s</span>` : "-";
+  const pct = v => `${(v * 100).toFixed(1)}%`, per = v => num(v) ? `${big(v)} <span class="u">${AR() ? "/ ث" : "/ s"}</span>` : "-";
   const rate = run ? s.tok_s : last && num(last.decode_tok_s) ? last.decode_tok_s : st ? st.avg : null;
   const head = (h, fig) => `<h4>${h}</h4><div class="big">${fig}</div>`;
   const where = run ? path : last ? last.path : null, reading = run && s.state === "prefill";
   const prompt = s.prompt_tokens;
   // a slot reading its prompt shows how much it has read; a decoding one its rate
   const fig = reading ? `${num(s.prefill_done) && s.prompt_tokens ? Math.min(100, Math.round(s.prefill_done / s.prompt_tokens * 100)) + "%" : "-"}<small>${esc(BTI18N.t('slots.readSmall'))}</small>`
-    : `${num(rate) ? fmt(rate, 1) : "-"}<small>tok/s</small>`;
+    : `${num(rate) ? fmt(rate, 1) : "-"}<small>${TOKS()}</small>`;
   const request = `<section><h4>${run ? esc(BTI18N.t('slots.currentRequest')) : esc(BTI18N.t('slots.lastRequest'))}</h4><div class="xl${run ? " hot" : ""}">${fig}</div>`
-    + kvs([[esc(BTI18N.t('slots.output')), run && num(s.max_tokens) ? `${fmt(s.generated)} <span class="u">/ ${lim(s.max_tokens)}</span>` : run ? fmt(s.generated) : last ? `${fmt(last.output_tokens)} <span class="u">tok</span>` : "-"],
-      [esc(BTI18N.t('slots.prompt')), num(prompt) && prompt > 0 ? `${fmt(prompt)} <span class="u">tok</span>` : "-"],
+    + kvs([[esc(BTI18N.t('slots.output')), run && num(s.max_tokens) ? `${fmt(s.generated)} <span class="u">/ ${lim(s.max_tokens)}</span>` : run ? fmt(s.generated) : last ? `${fmt(last.output_tokens)} <span class="u">${TOK()}</span>` : "-"],
+      [esc(BTI18N.t('slots.prompt')), num(prompt) && prompt > 0 ? `${fmt(prompt)} <span class="u">${TOK()}</span>` : "-"],
       ["TTFT", num(s.ttft_s) ? esc(BTI18N.t('ui.seconds', { n: s.ttft_s.toFixed(1) })) : "-"],
       run ? (num(started) ? [esc(BTI18N.t('slots.elapsed')), esc(dur((now - started) * 1000))] : null) : [esc(BTI18N.t('slots.duration')), last && num(last.duration_s) ? esc(BTI18N.t('ui.seconds', { n: last.duration_s.toFixed(1) })) : "-"]])
     + `</section>`;
@@ -611,7 +619,7 @@ function slotCard(s, series, reqs, max, size, want) {
 function slotsDown(total) {
   const n = Math.min(Math.max(1, total), 4), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
   const card = k => `<article class="scard ${size} idle"><header><b>${esc(BTI18N.t('slots.slotNamed', { n: k + 1 }))}</b></header><div class="secs" style="--secs:repeat(2, minmax(0, 1fr))">`
-    + `<section><h4>${esc(BTI18N.t('slots.lastRequest'))}</h4><div class="xl">-<small>tok/s</small></div></section>`
+    + `<section><h4>${esc(BTI18N.t('slots.lastRequest'))}</h4><div class="xl">-<small>${TOKS()}</small></div></section>`
     + `<section><h4>${esc(BTI18N.t('slots.context'))}</h4><div class="big"><b>-</b></div><div class="vis">${seg([])}</div></section></div></article>`;
   return `<div class="sdown"><div class="scards n${n}">${Array.from({ length: n }, (_, k) => card(k)).join("")}</div></div>`;
 }
@@ -643,7 +651,7 @@ function requestsPane(live, reqs, multi) {
   // the drafting and experts columns appear only when some request has them
   const draft = reqs.some(drafts), hit = reqs.some(r => num(r.hit_rate));
   // counts in the table read short: 16.7k, 1.2k, 167k, 1.2M (the exact count is in the cell's title)
-  const kn = n => { const t = n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e5 ? `${Math.round(n / 1e3)}k` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}k` : String(Math.round(n));
+  const kn = n => { const t = n >= 1e6 ? `${(n / 1e6).toFixed(1)}${SUF_M()}` : n >= 1e5 ? `${Math.round(n / 1e3)}${SUF_K()}` : n >= 1e3 ? `${(n / 1e3).toFixed(1)}${SUF_K()}` : String(Math.round(n));
                     return n >= 1e3 ? `<span title="${fmt(n)}">${t}</span>` : t; };
   const th = (k, r) => `<th${r ? ` class="r"` : ""}>${esc(BTI18N.t(k))}</th>`, td = v => `<td class="r">${v}</td>`;
   // prefill is the rate the hero's "last read" uses, so a follow-up that read only a few tokens past its cache shows none
@@ -699,10 +707,10 @@ function lastList(reqs, best) {
   return `<h3>${esc(BTI18N.t('requests.lastRequest'))}</h3><dl class="kv">`
     + kv(esc(BTI18N.t('requests.prompt')), r && num(r.prompt_tokens) ? num(r.prompt_ms) ? esc(BTI18N.t('requests.promptTokensTimed', { tokens: fmt(r.prompt_tokens), seconds: (r.prompt_ms / 1000).toFixed(2) })) : esc(BTI18N.t('requests.promptTokensPlain', { tokens: fmt(r.prompt_tokens) })) : "-")
     + kv(esc(BTI18N.t('requests.prefixCacheHit')), r && r.prompt_tokens > 0 && num(r.reused) ? `${Math.round(r.reused / r.prompt_tokens * 100)}%` : "-")
-    + kv(esc(BTI18N.t('requests.decode')), r && num(r.decode_tok_s) ? `${r.decode_tok_s.toFixed(1)} tok/s` : "-") + `</dl>`
+    + kv(esc(BTI18N.t('requests.decode')), r && num(r.decode_tok_s) ? `${r.decode_tok_s.toFixed(1)} ${TOKS()}` : "-") + `</dl>`
     + `<h3>${esc(BTI18N.t('requests.bestSinceStarted'))}</h3><dl class="kv">`
-    + (bd ? `<div title="${esc(BTI18N.t('requests.bestDecodeTitle', { id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }))}"><dt>${esc(BTI18N.t('requests.decode'))}</dt><dd>${fmt(bd.tok_s, 1)} tok/s</dd></div>` : kv(BTI18N.t('requests.decode'), "-"))
-    + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} tok/s</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;
+    + (bd ? `<div title="${esc(BTI18N.t('requests.bestDecodeTitle', { id: bd.id, tokens: fmt(bd.output_tokens), time: clock(bd.time * 1000) }))}"><dt>${esc(BTI18N.t('requests.decode'))}</dt><dd>${fmt(bd.tok_s, 1)} ${TOKS()}</dd></div>` : kv(BTI18N.t('requests.decode'), "-"))
+    + (bp ? `<div title="${esc(BTI18N.t('requests.bestPrefillTitle', { id: bp.id, tokens: fmt(bp.read_tokens), time: clock(bp.time * 1000) }) + (bp.recent ? `, ${esc(BTI18N.t('requests.fastestRecent'))}` : ""))}"><dt>${esc(BTI18N.t('requests.prefill'))}</dt><dd>${fmt(bp.tok_s)} ${TOKS()}</dd></div>` : kv(BTI18N.t('requests.prefill'), "-")) + `</dl>`;
 }
 function cacheList(conv, live) {
   const up = !["unloaded", "asleep", "loading"].includes(live.state) && conv, refused = up && num(conv.refused) && conv.refused > 0;
@@ -717,8 +725,8 @@ function sessionList(t) {
   return `<h3>${esc(BTI18N.t('requests.totals'))}</h3><dl class="kv">`
     + (n ? kv(esc(BTI18N.t('requests.requestsServed')), fmt(n.requests)) + kv(esc(BTI18N.t('requests.tokensWritten')), fmt(n.written)) + kv(esc(BTI18N.t('requests.promptTokens')), fmt(n.prompt)) + kv(esc(BTI18N.t('requests.reusedFromCache')), fmt(n.reused))
       + kv(esc(BTI18N.t('requests.timeReading')), esc(dur(n.prompt_ms))) + kv(esc(BTI18N.t('requests.timeGenerating')), esc(dur(n.decode_ms)))
-      + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
-      + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
+      + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">${TOKS()}</span>` : "-")
+      + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">${TOKS()}</span>` : "-")
       + kv(esc(BTI18N.t('requests.uptime')), esc(uptime())) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
 function drawReq(live, reqs, total) {
@@ -820,7 +828,7 @@ function drawHw(hw, st, hist, eng) {
   const ram = R ? labelledBar([[esc(BTI18N.t('hardware.experts')), "var(--t-cpu)", R.experts], [esc(BTI18N.t('hardware.other')), "var(--raised)", R.other],
     [esc(BTI18N.t('hardware.available')), "var(--basalt-800)", T - hw.ram_used]], T, 340) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
   const disk = dh ? `<div class="dsk">${spark(tail(dh), nice(Math.max(10, ...dh.filter(num))))}</div>` : "<span></span>";
-  const held = num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 ? `${fmt(Math.min(eng.expert_slots, eng.expert_total))} <span class="u">of ${fmt(eng.expert_total)}</span>` : null;
+  const held = num(eng.expert_slots) && num(eng.expert_total) && eng.expert_total > 0 ? `${fmt(Math.min(eng.expert_slots, eng.expert_total))} <span class="u">${esc(BTI18N.t('experts.ofTotal', { total: fmt(eng.expert_total) }))}</span>` : null;
   // four blocks spread over the column's height, so a block without its pending rows leaves no hole
   const sys = `<div class="blk"><h4 title="${esc(st.cpu_name || "")}">${esc(shortCpu(st.cpu_name) || "CPU")} <span>${num(hw.cpu) ? `${Math.round(hw.cpu)}%` : ""}</span></h4>${ccd}</div>`
     + `<div class="blk"><h4>RAM <span>${gib(hw.ram_used)} / ${gib(hw.ram_total)} GiB</span></h4>${ram}</div>`
@@ -828,7 +836,7 @@ function drawHw(hw, st, hist, eng) {
     + cells([R ? [esc(BTI18N.t('hardware.pageCache')), `${gib(R.page_cache)} <span class="u">GiB</span>`] : null,
       when(bw, [esc(BTI18N.t('hardware.ramBandwidth')), `${bw} <span class="u">GB/s</span>`]), held ? [esc(BTI18N.t('hardware.expertsInVram')), held, BTI18N.t('hardware.expertsHeldInVram')] : null, [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
       [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
-      eng.version ? ["Basalt", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`, `${eng.version} ${commit || ""}`.trim(), "wide"] : null]);
+      eng.version ? [esc(BTI18N.t('ui.version')), `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`, `${eng.version} ${commit || ""}`.trim(), "wide"] : null]);
   html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
 }
 
@@ -922,7 +930,7 @@ function draw() {
 /* ---- logs: a level class per line, a warning count, the footer ticker, a filter ---- */
 // the engine's long conversation cache lines, shortened for the panel (the log and the API keep the raw line)
 function shortLog(msg) {
-  const k = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n), g = b => BTI18N.t('ui.gibAmount', { n: (b / 1024 ** 3).toFixed(1) });
+  const k = n => n >= 1e6 ? `${+(n / 1e6).toFixed(1)}${SUF_M()}` : n >= 1000 ? `${Math.round(n / 1000)}${SUF_K()}` : String(n), g = b => BTI18N.t('ui.gibAmount', { n: (b / 1024 ** 3).toFixed(1) });
   let m = /conversation cache: parked (\d+) tokens in [\d.]+ ms; parked=(\d+) bytes=(\d+)/.exec(msg);
   if (m) return BTI18N.t('logs.parkedLine', { tokens: k(+m[1]), cached: m[2], gib: g(+m[3]) });
   m = /conversation cache: restored (\d+) tokens \(\w+\) in ([\d.]+) ms/.exec(msg);
@@ -997,21 +1005,6 @@ const drawLogStatus = () => text($("#log-status"), { connecting: BTI18N.t('ui.co
   live: BTI18N.t('ui.live'), offline: BTI18N.t('ui.disconnectedRetrying') }[logConn]);
 
 /* ---- pricing dialog ---- */
-/* ---- support: the footer heart opens a quiet dialog of links; it never opens by itself ---- */
-function openSupport() {
-  let d = $("#support-dlg");
-  if (!d) {
-    d = document.createElement("dialog"); d.id = "support-dlg"; d.className = "price";
-    const out = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M6 3h7v7M13 3 5 11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
-    const link = (href, name, note) => `<a class="support-link" href="${href}" target="_blank" rel="noopener noreferrer"><b>${name}</b><span data-i18n="${note}"></span>${out}</a>`;
-    d.innerHTML = `<form method="dialog"><div class="price-head"><h3 data-i18n="support.title"></h3><p><span data-i18n="support.ledeFree"></span> <span data-i18n="support.ledeSponsorship"></span></p></div><div class="support-links">${link("https://github.com/sponsors/jesdga95", "GitHub Sponsors", "support.monthlyOrOneTime")}${link("https://ko-fi.com/jesdga", "Ko-fi", "support.oneTime")}${link("https://paypal.me/jesdga", "PayPal", "support.oneTime")}</div><p class="support-alt"><span data-i18n="support.altBefore"></span> <a href="https://github.com/jesdga95/basalt/blob/main/docs/community.md" target="_blank" rel="noopener noreferrer" data-i18n="support.altLinkText"></a> <span data-i18n="support.altAfter"></span></p><div class="price-foot"><span class="grow"></span><button type="submit" class="price-ghost" data-i18n="support.close"></button></div></form>`;
-    BTI18N.apply(d);
-    document.body.append(d);
-    d.onclick = e => { if (e.target === d) d.close(); };
-  }
-  d.showModal();
-}
-$("#support").onclick = openSupport;
 
 let lastTotals = null;
 const priceVal = id => { const v = $(id).value.trim(); return v === "" ? null : Math.max(0, parseFloat(v) || 0); };
@@ -1053,7 +1046,8 @@ function openPricing() {
   $("#p-in").focus();
 }
 // the summary card's right side, two lines: requests, then tokens in and out, short (2.4M, 1.28B)
-const short = v => v >= 1e9 ? `${(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(v);
+const short = v => { const ar = BTI18N.lang === "ar";
+  return v >= 1e9 ? `${(v / 1e9).toFixed(2)}${ar ? " مليار" : "B"}` : v >= 1e6 ? `${(v / 1e6).toFixed(1)}${ar ? " مليون" : "M"}` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}${ar ? " ألف" : "K"}` : String(v); };
 const priceMeta = t => `<b>${esc(BTI18N.t('pricing.metaRequests', { n: short(t.requests || 0) }))}</b><br><b>${esc(BTI18N.t('pricing.metaPromptOutput', { prompt: short(t.prompt || 0), output: short(t.written || 0) }))}</b>`;
 // the dialog's message: { key, params } said in the language shown now, { text } a server's own words, "" nothing
 let priceSay = "", priceKind = "", sinceNow = false;

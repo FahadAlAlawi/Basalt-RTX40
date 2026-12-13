@@ -1,9 +1,10 @@
 "use strict";
-/* The Share card, two kinds: "Best this session" (best decode and prefill) and "Bench" (the four fixtures). A 1200x630 canvas (contour terrain, mark, model, figures, hardware, date, engine build) in a
+/* The Share card, two kinds: "Best this session" (best decode and prefill) and "Bench" (the four fixtures). A 1200x630 canvas (contour terrain, wordmark, model, figures, hardware, date, engine build) in a
    dialog over a dimmed, blurred page. The close, Copy image and Download controls are DOM over the canvas, so the exported PNG is
    clean. The card is always English: it is an image to post, and the canvas fonts are Geist's Latin subset.
    BTShare.open({ model, dec, pre, gpu, cpu, build }) draws the best card from topbar.js; with bench (bench.js's result) it draws the Bench card, and again adds a Run again button.
    Both cards have a second look, Salty's (drawSalty); Switch style flips between the two. */
+const BRAND = "Basalt for RTX 40-Series";
 function mulberry(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 function makeNoise(seed){const r=mulberry(seed),P=[];for(let i=0;i<256*256;i++)P.push(r());
  const g=(x,y)=>P[((y&255)<<8)|(x&255)],sm=t=>t*t*(3-2*t);
@@ -19,7 +20,7 @@ const ST=[null,[[3,2]],[[2,1]],[[3,1]],[[0,1]],[[3,0],[2,1]],[[0,2]],[[3,0]],[[3
    (grey, then ember on the high ones) faded by opt.fade(x,y,hot) in 0..1, a base fill and a balanced grain. c is the canvas, W x H the
    layout size (the backing store is W*dpr), opt.ridge = [cx0,cxSpan,cy0,cySpan] in 0..1 of the canvas. */
 function drawTerrain(c,W,H,dpr,opt){
- c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.scale(dpr,dpr);
+ c.width=W*dpr;c.height=H*dpr;const x=c.getContext("2d");x.direction="ltr";x.scale(dpr,dpr);
  x.fillStyle="#090B0D";x.fillRect(0,0,W,H);
  // a new terrain each time: the noise and the ridge's place and angle
  const sd=(Math.random()*4294967296)>>>0,rr=mulberry(sd^0x9e3779b9),[c0,cs,y0,ys]=opt.ridge,cx=c0+cs*rr(),cy=y0+ys*rr(),an=(rr()-.5)*.6,ca=Math.cos(.64+an),sa=Math.sin(.64+an);
@@ -61,12 +62,11 @@ function lockTerrain(c){
  drawTerrain(c,W,H,2,{ridge:[.82,.08,.70,.14],fade:(px,py)=>(.15+.85*smooth(.55,1.25,Math.hypot((px-W/2)/(W*.30),(py-H*.46)/(H*.30))))*.5});
 }
 function drawBench(c,d){
- const W=1200,H=630,x=c.getContext("2d");
+ const W=1200,H=630,x=c.getContext("2d");x.direction="ltr";
  cardTerrain(c);
  const L=72;
- if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);
+ fit(x,BRAND,700,66,"Geist",W-L-40);x.fillText(BRAND,L,118);
  x.font='500 36px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,196);
  x.font='500 22px Geist';x.fillStyle="#A7B0B8";if(d.gpu)x.fillText(d.gpu,L,232);
  const n=(v,dp)=>v==null?"-":v.toLocaleString("en-US",{minimumFractionDigits:dp,maximumFractionDigits:dp});
@@ -83,13 +83,12 @@ function drawBench(c,d){
 }
 
 function drawBest(c,d){
- const W=1200,H=630,x=c.getContext("2d");
+ const W=1200,H=630,x=c.getContext("2d");x.direction="ltr";
  cardTerrain(c);
  // text (left zone)
  const L=72;
- if(d.markImg)x.drawImage(d.markImg,L,63,65,62);
  x.fillStyle="#E9ECEE";x.textBaseline="alphabetic";
- x.font='700 66px Geist';x.fillText("Basalt",L+92,118);x.fillStyle="#E9ECEE";
+ fit(x,BRAND,700,66,"Geist",W-L-40);x.fillText(BRAND,L,118);x.fillStyle="#E9ECEE";
  x.font='500 40px Geist';x.fillStyle="#E9ECEE";x.fillText(d.model,L,214);
  const stat=(sx,label,val)=>{x.font='500 13px "Geist Mono"';x.fillStyle="#7E8993";x.fillText(label.toUpperCase().split("").join(String.fromCharCode(8202)),sx,318);
   x.font='500 84px "Geist Mono"';x.fillStyle="#E9ECEE";x.fillText(val,sx,398);
@@ -120,7 +119,7 @@ const spaced = s => s.toUpperCase().split("").join(String.fromCharCode(8202));
 // the largest size up to px at which text fits in w
 function fit(x, text, weight, px, family, w) { for (; px > 12; px--) { x.font = `${weight} ${px}px ${family}`; if (x.measureText(text).width <= w) break; } }
 function drawSalty(c, d) {
- const W = 1200, H = 630, x = c.getContext("2d"), p = POSES[d.pose];
+ const W = 1200, H = 630, x = c.getContext("2d"), p = POSES[d.pose]; x.direction = "ltr";
  x.fillStyle = "#12161A"; x.fillRect(0, 0, W, H);
  // one seamless ground: an ember glow behind Salty that fades out toward the text, faint rays from the same place
  const cx = 970, cy = 285;
@@ -182,10 +181,9 @@ function drawSalty(c, d) {
    if (!i) { x.strokeStyle = "#2a3138"; x.lineWidth = 1; x.setLineDash([4, 4]); x.beginPath(); x.moveTo(L, y + 98.5); x.lineTo(R, y + 98.5); x.stroke(); x.setLineDash([]); } });
  }
  x.font = 'italic 400 16px Geist'; x.fillStyle = "#A7B0B8"; x.fillText(`“${p.flavor}”`, L, 534, R - L);
- if (d.markImg) x.drawImage(d.markImg, L, 560, 32, 31);
- x.font = '700 30px Geist'; x.fillStyle = "#E9ECEE"; x.fillText("Basalt", L + 44, 587);
+ fit(x, BRAND, 700, 30, "Geist", W - 40 - L - 180); x.fillStyle = "#E9ECEE"; x.fillText(BRAND, L, 587);
  // the build beside the wordmark, small and dim, on its baseline
- if (d.build) { const vx = L + 44 + x.measureText("Basalt").width + 14; x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6B7682"; x.fillText(d.build, vx, 587); }
+ if (d.build) { const vx = L + x.measureText(BRAND).width + 14; x.font = '400 13px "Geist Mono"'; x.fillStyle = "#6B7682"; x.fillText(d.build, vx, 587); }
  // the site in the bottom-right corner, over the glow
  x.save(); x.textAlign = "right"; x.shadowColor = "rgba(0,0,0,.85)"; x.shadowBlur = 6; x.font = '400 15px "Geist Mono"'; x.fillStyle = "#E9ECEE";
  x.fillText("basaltllm.com", W - 40, 587); x.restore();
@@ -206,15 +204,6 @@ const BTShare = (function () {
   let host = null, blob = null, timer = 0, returnTo = null, lastPose = "";
   const saltyImgs = {};
 
-  // the mark without its tile, cropped to the columns
-  async function markImage() {
-    const svg = (await (await fetch("web/mark.svg")).text()).replace(/<rect[^>]*rx="14"[^>]*\/>/, "")
-      .replace('viewBox="0 0 64 64" width="64" height="64"', 'viewBox="9.4 10.4 45.2 43.2" width="452" height="432"');
-    const img = new Image();
-    img.src = "data:image/svg+xml;base64," + btoa(svg);
-    await img.decode();
-    return img;
-  }
   function setCopied(on) {
     const b = host && host.querySelector("#sh-copy");
     if (!b) return;
@@ -263,10 +252,9 @@ const BTShare = (function () {
     const dlg = host.querySelector(".shr"); dlg.tabIndex = -1; dlg.focus();
     const mine = host;
     await Promise.all(['800 20px Geist', '700 20px Geist', '600 20px Geist', '500 20px Geist', '700 20px "Geist Mono"', '500 20px "Geist Mono"', '400 20px "Geist Mono"'].map(f => document.fonts.load(f)));
-    const markImg = await markImage().catch(() => null);
     if (host !== mine) return;
     const canvas = host.querySelector("#sh-card");
-    const card = { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), markImg };
+    const card = { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) };
     const name = "basalt-" + (d.model || "card").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     const draw = () => {
       drawCard(canvas, card);

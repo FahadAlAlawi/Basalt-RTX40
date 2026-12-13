@@ -27,7 +27,7 @@
 'use strict';
 (function () {
   var locales = window.BASALT_LOCALES || {};
-  var tags = { en: 'en-US', es: 'es-ES', it: 'it-IT', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
+  var tags = { ar: 'ar', en: 'en-US', es: 'es-ES', it: 'it-IT', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
   var stored = localStorage.getItem('basalt-lang');
   var browser = (navigator.language || '').toLowerCase().split('-')[0];
   var lang = locales[stored] ? stored : locales[browser] ? browser : 'en';
@@ -65,6 +65,7 @@
       lang = code; dict = locales[code];
       window.BTI18N.lang = code; window.BTI18N.tag = tags[code];
       document.documentElement.lang = code;
+      document.documentElement.dir = code === "ar" ? "rtl" : "ltr";
       apply(document);
       listeners.slice().forEach(function (fn) {
         try { fn(code); } catch (e) { console.error(e); }
@@ -87,6 +88,7 @@
   }
 
   document.documentElement.lang = lang;
+  document.documentElement.dir = lang === "ar" ? "rtl" : "ltr";
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { apply(document); });
   else apply(document);
 })();
