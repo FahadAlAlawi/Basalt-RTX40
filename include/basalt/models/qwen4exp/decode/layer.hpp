@@ -222,6 +222,11 @@ struct QsaState {
     bool kv_k8v5 = false;
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
+    /// TurboQuant turbo3 (`--kv turbo3`, kv_turbo3.hpp): rotated 3.125-bit blocks, 400 B per cell for both sides.
+    /// Mode 0 only (no KV streaming, no ring); the drafter's ring stays plain INT8.
+    bool kv_turbo3 = false;
+    uint8_t* k_tq = nullptr;         ///< block_turbo3 K blocks [page][kv_head][page_size][head_dim / 128 * 50]
+    uint8_t* v_tq = nullptr;         ///< block_turbo3 V blocks (same layout)
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
     /// back: for Q4_0, and for k8v5
     bool kv_rot = false;
@@ -279,9 +284,10 @@ struct QsaState {
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body.inc`'s
-/// `kv_mode_of`): 0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4, 7 K8V5. Q4_0 reports 5 so a caller can name it in a refusal.
+/// `kv_mode_of`): 0 FP16, 1 INT8, 3 K8V4 (INT8 K + rotated Q4_0 V), 5 Q4_0, 6 NVFP4, 7 K8V5. Q4_0 reports 5 so a caller can name it in a refusal.
 inline int qsa_kv_mode_code(const QsaState& st) {
     if (st.kv_k8v5) return 7;
+    if (st.kv_hybrid) return 3;
     if (st.kv_q4) return st.kv_fp4 ? 6 : 5;
     return st.kv_int8 ? 1 : 0;
 }
@@ -342,6 +348,9 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
+/// Turbo3 (`--kv turbo3`): 3.125-bit rotated blocks (kv_turbo3.hpp) - 400 B per cell.
+void qsa_set_kv_turbo3(bool enabled);
+bool qsa_kv_turbo3();
 /// The state's KV format for the block-moving functions of kv_stream.hpp
 /// (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {

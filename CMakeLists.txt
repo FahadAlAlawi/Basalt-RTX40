@@ -2142,6 +2142,11 @@ add_executable(kv_k8v5_parity tests/models/qwen4exp/kernels/kv_k8v5_parity.cpp)
 target_include_directories(kv_k8v5_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_k8v5_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_k8v5_parity COMMAND kv_k8v5_parity)
+# the turbo3 KV (TurboQuant port, docs/design/turboquant-kv-format.md T2): append/gather/rotate kernels vs the port core (GPU, synthetic).
+add_executable(kv_turbo3_parity tests/models/qwen4exp/kernels/kv_turbo3_parity.cpp)
+target_include_directories(kv_turbo3_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_turbo3_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_turbo3_parity COMMAND kv_turbo3_parity)
 # Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
 add_executable(kv_q4_parity tests/models/qwen4exp/kernels/kv_q4_parity.cpp)
 target_include_directories(kv_q4_parity PRIVATE ${_gpu_include_directories})

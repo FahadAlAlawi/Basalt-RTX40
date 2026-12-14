@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_turbo3.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -95,15 +96,17 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                        : basalt::kernels::KvHostPools{};
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, st.host.present() ? &hk : nullptr,
-                  staged ? &sk : nullptr);
+                  staged ? &sk : nullptr, 0);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                      st.host.present() ? &hv : nullptr, staged ? &sv : nullptr);
+                                      st.host.present() ? &hv : nullptr, staged ? &sv : nullptr, false, 1);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
             basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         }
-        if (st.kv_k8v5)
+        if (st.kv_turbo3)
+            basalt::kernels::kv_append_turbo3(st.k_tq, st.v_tq, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs);
+        else if (st.kv_k8v5)
             basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                             st.host.k_q80, st.host.v_q51,
                                             staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
@@ -127,6 +130,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                   basalt::kernels::rope_scaling(), m.cs);
     // nothing reads m.q between here and the attention calls below (m.q_idx is a separate buffer)
     if (st.kv_rot && !fused) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    if (st.kv_turbo3) basalt::kernels::kv_turbo3_rotate_rows(m.q, T * NH, 256, m.cs);   // <Rq, Rk> = <q, k>
     norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
               basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -275,14 +279,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         err = "prefill: " + v.name("attn_output.weight") + ": the union attention did not run on the BF16 rows";
         return false;
     }
-    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && plane != nullptr &&
+    const bool rows_i8 = (m.qsa_bf16 && plane != nullptr) || (!m.qsa_bf16 && !st.kv_rot && !st.kv_hybrid && !st.kv_turbo3 && plane != nullptr &&
                          basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
                                                                 (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
     const bool gated = m.qsa_bf16 || rows_i8 ||
                        (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                         m.Qf, m.attn_h, T, m.cs)) ||
-                       (!st.kv_rot && !st.kv_hybrid &&
+                       (!st.kv_rot && !st.kv_hybrid && !st.kv_turbo3 &&
                         (basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs) ||
                          basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qf,
@@ -296,7 +300,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                        m.steps_dev + t0 * basalt::kernels::kStepCount, m.cap,
                                                        s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
             }
-        if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
+        if (st.kv_turbo3) basalt::kernels::kv_turbo3_unrotate_rows(m.attn, T * NH, 256, m.cs);
+        else if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
     }
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows

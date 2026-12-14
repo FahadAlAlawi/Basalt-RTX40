@@ -120,19 +120,30 @@ template <int H> __device__ __forceinline__ void q4_row_half(const uint4 (&w)[5]
 // (code - 8) and its fp16 scale is applied in FP32; the caller rotates q and un-rotates the output (kv_q4.hpp).
 // KV_MODE 7 (K8V5): K's Q8_0 blocks enter as exact int8 with their per-32 scale, V's Q5_1 blocks are dequantized to
 // fp16 tiles (d*code + m); the caller rotates q and un-rotates the output (kv_k8v5.hpp).
+// turbo3's compute form in this kernel: the 8 centroids as int8 codes with one shared scale (value = code *
+// TQ3_CODE_SCALE * norm). K and V stage as int8 (half the shared bytes of fp16) and reach the MMA through
+// i8x2_to_h2, like q4_0/int8. Code rounding costs at most 0.5 % on a centroid (2 % on the innermost level,
+// |c| = 0.021), under 0.2 % RMS against a codebook whose own relMSE is 3.4 %.
+static __device__ const int8_t TQ3_CODES[8] = {-127, -78, -44, -14, 14, 44, 78, 127};
+constexpr float TQ3_CODE_SCALE = 0.190685f / 127.0f;
+
 template <int KV_MODE>
 struct Smem {
+    // every format stages int8 K codes now (q4_0-family, int8, k8v5, turbo3's TQ3_CODES)
     using KElem = int8_t;
-    using VElem = typename std::conditional<KV_MODE == 4, int8_t, __half>::type;
+    using VElem = typename std::conditional<KV_MODE == 4 || KV_MODE == 8, int8_t, __half>::type;
     static constexpr int KROW = HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = KV_MODE == 4 ? HD + 16 : HD + 8;
-    static constexpr int NG = (KV_MODE == 4 || KV_MODE == 7) ? HD / QK4_0 : 4;
+    // K scale groups: turbo3 one per 128-value block; q4_0/k8v5 one per 32; int8/fp16 one per 64
+    static constexpr int NG = KV_MODE == 8 ? HD / TQ_GROUP : ((KV_MODE == 4 || KV_MODE == 7) ? HD / QK4_0 : 4);
+    // V scale groups: one per warp's 64 dims (turbo3's V is dequantized whole: its groups are all 1)
+    static constexpr int NGV = KV_MODE == 8 ? 4 : NG;
     __half qh[16][QS];
     __half ql[16][QS];
     KElem k[CH][KROW];
     VElem v[CH][VROW];
     float ks[CH][NG];
-    float vs[CH][NG];
+    float vs[CH][NGV];
     // scores [cell][head row], row stride 20 floats: the scores stores and the PV p loads' (gid, 2 tig) thread map
     // decodes to banks 8 tig + gid - all 32 distinct, where [16][CH + 1] (stride CH + 1 = 33) landed every warp
     // access on gid + 2 tig, and 2 tig only ever hits even banks: 2-4-way conflicts on the kernel's dominant S.s
@@ -142,6 +153,8 @@ struct Smem {
     static_assert(sizeof(s[0]) == (16 + 4) * sizeof(float),
                   "the transposed scores' row stride: the stores' and PV loads' bank math assumes 20 floats");
     float qmax[THREADS / 32];
+    float cent[8];   // turbo3's centroid table (filled once at start; LDS, conflict-free across the 8)
+    uint16_t cpair[64];   // turbo3 pair codes: (qs nibble = 2 codes) | (2 sign bits) << 4 -> two int8 codes
     float alpha[16];
     float lsum[16];
     float mrow[16];
@@ -172,6 +185,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
+    if (t < 8) S.cent[t] = __ldg(&TQ3_CENTROIDS[t]);
+    if (t < 64) {   // turbo3's int8-code pair LUT (independent of S.cent; the barrier below publishes it)
+        const int q = t & 15, sg = (t >> 4) & 3;
+        const int i0 = (q & 3) | ((sg & 1) << 2);
+        const int i1 = ((q >> 2) & 3) | (((sg >> 1) & 1) << 2);
+        S.cpair[t] = (uint16_t) ((uint8_t) TQ3_CODES[i0] | ((uint16_t) (uint8_t) TQ3_CODES[i1] << 8));
+    }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
@@ -275,6 +295,66 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                         q4_row_half<0>(wreg[j], dst, sc, S.row[c] >= 0);
                     } else {
                         q4_row_half<1>(wreg[j], dst, sc, S.row[c] >= 0);
+                    }
+                }
+            }
+        } else if constexpr (KV_MODE == 8) {
+            // turbo3: each 128-group's block decodes to int8 centroid codes (TQ3_CODES): K enters the MMA as int8 with
+            // the group's scale ks = norm * TQ3_CODE_SCALE (2 scale groups per row), V as int8 with vs = the same
+            // norm-derived scale per 128-group mirrored to its two 64-dim warp slots (vs[c][2g], vs[c][2g+1]).
+            // Four threads per (cell, group), 32 values each; a pair of codes comes from one shared LUT load.
+            constexpr int TB = HD / TQ_GROUP, TB_ROWB = (HD / TQ_GROUP) * (int) sizeof(block_turbo3);
+            for (int i = t; i < CH * TB * 4; i += THREADS) {
+                const int cg = i >> 2, quarter = i & 3;
+                const int c = cg / TB, g = cg % TB;
+                const long long r = S.row[c];
+                int8_t* kd = &S.k[c][g * TQ_GROUP + quarter * 32];
+                int8_t* vd = &S.v[c][g * TQ_GROUP + quarter * 32];
+                if (r >= 0) {
+                    const uint8_t* kp = p.k_tq + (size_t) r * TB_ROWB + g * (int) sizeof(block_turbo3);
+                    const uint8_t* vp = p.v_tq + (size_t) r * TB_ROWB + g * (int) sizeof(block_turbo3);
+                    const float kn = __half2float(__ushort_as_half((uint16_t) __ldg(reinterpret_cast<const uint16_t*>(kp))));
+                    const float vn = __half2float(__ushort_as_half((uint16_t) __ldg(reinterpret_cast<const uint16_t*>(vp))));
+                    const uint32_t ksigns =
+                        (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(kp + 34 + quarter * 4)) |
+                        ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(kp + 36 + quarter * 4)) << 16);
+                    const uint32_t vsigns =
+                        (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(vp + 34 + quarter * 4)) |
+                        ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(vp + 36 + quarter * 4)) << 16);
+                    const uint8_t* kqs = kp + 2 + quarter * 8;
+                    const uint8_t* vqs = vp + 2 + quarter * 8;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t kqw = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(kqs + w * 2));
+                        const uint32_t vqw = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(vqs + w * 2));
+                        const uint32_t ksb = (ksigns >> (w * 8)) & 0xffu;
+                        const uint32_t vsb = (vsigns >> (w * 8)) & 0xffu;
+#pragma unroll
+                        for (int hb = 0; hb < 2; ++hb) {
+                            const uint32_t kb = (kqw >> (hb * 8)) & 0xffu;
+                            const uint32_t vb = (vqw >> (hb * 8)) & 0xffu;
+                            const int s0 = hb * 4;
+#pragma unroll
+                            for (int pr = 0; pr < 2; ++pr) {   // a pair of codes: bits 4*pr and 4*pr+2 of the byte
+                                const int j = w * 8 + hb * 4 + pr * 2;
+                                const int sb = s0 + pr * 2;
+                                const int ek = (int) (((kb >> (pr * 4)) & 0xFu) | (((ksb >> sb) & 3u) << 4));
+                                const int ev = (int) (((vb >> (pr * 4)) & 0xFu) | (((vsb >> sb) & 3u) << 4));
+                                *reinterpret_cast<uint16_t*>(kd + j) = S.cpair[ek];
+                                *reinterpret_cast<uint16_t*>(vd + j) = S.cpair[ev];
+                            }
+                        }
+                    }
+                    if (quarter == 0) {
+                        S.ks[c][g] = kn * TQ3_CODE_SCALE;
+                        S.vs[c][2 * g] = S.vs[c][2 * g + 1] = vn * TQ3_CODE_SCALE;
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 32; ++j) { kd[j] = 0; vd[j] = 0; }
+                    if (quarter == 0) {
+                        S.ks[c][g] = 0.0f;
+                        S.vs[c][2 * g] = S.vs[c][2 * g + 1] = 0.0f;
                     }
                 }
             }
@@ -406,7 +486,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         // ggml's d = max / -8), times 2^14 (|p'| <= 2^14: inside FP16's range, its lo half out of the subnormals); the
         // chunk's sum is then added to the running one in FP32 with the factor taken back out
         {
-            constexpr int GPW = NG / 4, JPG = 8 / GPW;   // scale groups per warp, n-tiles per group
+            constexpr int GPW = Smem<KV_MODE>::NGV / 4, JPG = 8 / GPW;   // scale groups per warp, n-tiles per group
             float vdown_g[GPW];
             float tmp[8][4];
 #pragma unroll
@@ -448,7 +528,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 4) {
+                    if constexpr (KV_MODE == 4 || KV_MODE == 8) {
                         const uint32_t x0 = (uint8_t) S.v[cA][d] | ((uint32_t) (uint8_t) S.v[cA + 1][d] << 8);
                         const uint32_t x1 = (uint8_t) S.v[cB][d] | ((uint32_t) (uint8_t) S.v[cB + 1][d] << 8);
                         b[0] = i8x2_to_h2(x0);
@@ -504,21 +584,31 @@ constexpr int HALF_BYTES = TILE * KROW + TILE * 8;   // int8 K (or V) codes, the
 constexpr int F16_ROW = HD * 2;                 // bytes of one fp16 K or V row
 constexpr int F16_TILE_BYTES = TILE * F16_ROW;  // one fp16 K (or V) tile
 
-// the v3 kernel's KV kinds: fp16 pools, int8 pools, NVFP4 pools (raw rows, decoded into the fragments at use)
-constexpr int KV3_FP16 = 0, KV3_INT8 = 1, KV3_NVFP4 = 2;
-constexpr int NV4_ROWB = (HD / QK4_0) * (int) sizeof(block_q4_0);   // 144 B: one NVFP4 row, 8 blocks x 18 B
+// the v3 kernel's KV kinds: fp16 pools, int8 pools, NVFP4 pools (raw rows, decoded into the fragments at use),
+// q4_0 pools (raw rows, decoded into the fragments at use - same 144-byte block_q4_0 geometry as NVFP4),
+// K8V4 (int8 K pools + rotated q4_0 V raw rows) and K8V5 (rotated Q8_0 K raw rows + Q5_1 V raw rows)
+constexpr int KV3_FP16 = 0, KV3_INT8 = 1, KV3_NVFP4 = 2, KV3_Q4_0 = 3, KV3_K8V4 = 4, KV3_K8V5 = 5;
+constexpr int NV4_ROWB = (HD / QK4_0) * (int) sizeof(block_q4_0);   // 144 B: one NVFP4/q4_0 row, 8 blocks x 18 B
 constexpr int NV4_RAW_BYTES = TILE * NV4_ROWB;      // the raw NVFP4 tile (16 x 144 = 2304 B) cp.async stages
 constexpr int NV4_SCALE_BYTES = TILE * 32;          // NVFP4: 16 FP16 scales (E4M3) per cell instead of 4
 constexpr int NVFP4_TILE_BYTES = NV4_RAW_BYTES + NV4_SCALE_BYTES;   // the raw rows, then their decoded scales
 constexpr int NV4_RAW_OFF = 0;                      // the raw tile stages at the slot's start
 constexpr int NV4_SCALE_OFF = NV4_RAW_BYTES;        // and the scales right after it, where ksc / vsc read them
+// q4_0: the raw rows only (its 8 fp16 scales per cell are read from the raw blocks where used - no decode pass)
+constexpr int Q4_TILE_BYTES = NV4_RAW_BYTES;
+// K8V5: K Q8_0 blocks (34 B each, 272 B a row), V Q5_1 blocks (24 B each, 192 B a row); both 16-byte aligned rows
+constexpr int K8V5_KROWB = (HD / K8V5_BLOCK) * (int) sizeof(block_q8_0_kv);
+constexpr int K8V5_VROWB = (HD / K8V5_BLOCK) * (int) sizeof(block_q5_1_kv);
+constexpr int K8V5_KTILE = TILE * K8V5_KROWB;       // 4352 B; the V tile (3072 B) fits in one stage slot
 
 // A warp's stage is one K tile and one V tile (int8 or NVFP4 codes with their scales, or fp16 rows), each refilled as soon as it
 // is consumed: the int8 block's shared memory then lets two blocks share an SM, as its registers do.
 template <int KIND>
 struct Smem3 {
     static constexpr int STAGE = KIND == KV3_FP16 ? F16_TILE_BYTES
-                               : KIND == KV3_NVFP4 ? NVFP4_TILE_BYTES : HALF_BYTES;
+                               : KIND == KV3_NVFP4 ? NVFP4_TILE_BYTES
+                               : KIND == KV3_Q4_0 ? Q4_TILE_BYTES
+                               : KIND == KV3_K8V5 ? K8V5_KTILE : HALF_BYTES;
     alignas(16) unsigned char q[16 * QROW];
     alignas(16) unsigned char stage[NWARP][2][STAGE];
     float qmax[NWARP];
@@ -526,12 +616,15 @@ struct Smem3 {
     float lw[NWARP][16];
     // the merge's rows overlay the stages, a slice of the dims at a time. NVFP4's slot is only its raw tile plus
     // the scales, so it takes four passes to fit the rows under it.
-    static constexpr int PASSES = KIND == KV3_FP16 ? 1 : KIND == KV3_NVFP4 ? 4 : 2;
+    static constexpr int PASSES = KIND == KV3_FP16 ? 1 : (KIND == KV3_NVFP4 || KIND == KV3_Q4_0) ? 4 : 2;
     static constexpr int OSTRIDE = HD / PASSES + 16;   // merge row stride in floats
 };
 static_assert(NWARP * 12 * Smem3<KV3_FP16>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_FP16>::STAGE, "merge rows overlay the stages");
 static_assert(NWARP * 12 * Smem3<KV3_INT8>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_INT8>::STAGE, "merge rows overlay the stages");
 static_assert(NWARP * 12 * Smem3<KV3_NVFP4>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_NVFP4>::STAGE, "merge rows overlay the stages");
+static_assert(NWARP * 12 * Smem3<KV3_Q4_0>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_Q4_0>::STAGE, "merge rows overlay the stages");
+static_assert(NWARP * 12 * Smem3<KV3_K8V4>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_K8V4>::STAGE, "merge rows overlay the stages");
+static_assert(NWARP * 12 * Smem3<KV3_K8V5>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_K8V5>::STAGE, "merge rows overlay the stages");
 // ROT (the gated NVFP4 kernel, below) parks its normalized output rows in two more slices after the merge rows and
 // two more in S.q, 12 rows x HD / PASSES floats each (NVFP4 merges in four passes, so a slice is 12 x 64 floats).
 static_assert((NWARP * 12 * Smem3<KV3_NVFP4>::OSTRIDE + 2 * 12 * (HD / Smem3<KV3_NVFP4>::PASSES)) * 4 <=
@@ -652,6 +745,29 @@ __device__ __forceinline__ void nv4_v_frag(uint32_t w0, uint32_t w1, int h, __ha
     const __half2 vo = __hmul2(*reinterpret_cast<const __half2*>(&p1), scale);   // which the V scale must be
     even = *reinterpret_cast<const uint32_t*>(&ve);
     odd = *reinterpret_cast<const uint32_t*>(&vo);
+}
+
+// q4_0 K fragment: the lane's four code bytes hold one nibble (h = 0: low nibble = dims 0..15 of a 32-block, h = 1:
+// high nibble = dims 16..31) per dimension; (nibble - 8) is the signed code, widened exactly to two half2 B registers
+// and multiplied once by the block's fp16 scale (code x scale is exact in FP16: |code x scale| <= 8 x |max|/8).
+__device__ __forceinline__ void q4_k_frag(uint32_t w, int h, __half2 scale, uint32_t& b0, uint32_t& b1) {
+    const uint32_t codes = __vsub4((w >> (4 * h)) & 0x0F0F0F0Fu, 0x08080808u);
+    uint32_t lo, hi;
+    widen_codes(codes, lo, hi);
+    const __half2 l = __hmul2(*reinterpret_cast<const __half2*>(&lo), scale);
+    const __half2 hh = __hmul2(*reinterpret_cast<const __half2*>(&hi), scale);
+    b0 = *reinterpret_cast<const uint32_t*>(&l);
+    b1 = *reinterpret_cast<const uint32_t*>(&hh);
+}
+
+// q4_0 V fragment: w0 = bytes (d, d + 1) of key row k, w1 = the same of row k + 1, so the packed word is
+// {V[k][d], V[k][d + 1], V[k + 1][d], V[k + 1][d + 1]}'s nibbles - the shape ldsm_x4_t handed over for int8. The
+// nibble-h codes become signed int8 codes and decode_v_pair widens the even/odd pairs and applies the block's scale.
+__device__ __forceinline__ void q4_v_frag(uint32_t w0, uint32_t w1, int h, __half2 scale, uint32_t& even,
+                                          uint32_t& odd) {
+    const uint32_t word = w0 | (w1 << 16);
+    const uint32_t codes = __vsub4((word >> (4 * h)) & 0x0F0F0F0Fu, 0x08080808u);
+    decode_v_pair(codes, scale, even, odd);
 }
 
 // The gate: attention's normalized value x times sigmoid of q_full's gate half y, as FP16 bits - gate_attn's
@@ -804,21 +920,23 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     // they use them, and decode_nvfp4_scales only the scales into shared memory. Rows are 16-byte aligned; a row
     // with no cell zfills to zero bytes, which decode to zero codes AND zero scales, like any other no-cell row.
     // r is the tile's pool row (row_of), -1 when the tile has no cell.
-    auto issue_nvfp4_raw = [&](long long r, const uint8_t* pool, unsigned char* dst) {
-        constexpr int PIECES = TILE * (NV4_ROWB / 16);                  // 144 16-byte pieces, 4.5 per lane
-        // fixed 5 trips for every lane: the __shfl_sync below needs all 32 lanes, and a lane-dependent trip count
-        // would deadlock it; lanes past the tile clamp to the last row and skip the copy
-#pragma unroll
-        for (int k = 0; k < (PIECES + 31) / 32; ++k) {
+    auto issue_raw_rows = [&](long long r, const uint8_t* pool, unsigned char* dst, int rowb) {
+        const int pieces_per_row = rowb / 16;
+        const int pieces = TILE * pieces_per_row;   // 16-byte pieces of the tile, fixed trips per lane (shfl below)
+        const int trips = (pieces + 31) / 32;
+        for (int k = 0; k < trips; ++k) {
             const int i = lane + 32 * k;
-            const int row = min(i, PIECES - 1) / (NV4_ROWB / 16), pc = i % (NV4_ROWB / 16);
+            const int row = min(i, pieces - 1) / pieces_per_row, pc = i % pieces_per_row;
             const long long rr = __shfl_sync(0xffffffffu, r, row);
-            if (i < PIECES) {
+            if (i < pieces) {
                 const bool ok = rr >= 0;
-                cp_async_zfill<16>(dst + NV4_RAW_OFF + row * NV4_ROWB + pc * 16,
-                                   pool + (ok ? (size_t) rr * NV4_ROWB + pc * 16 : 0), ok);
+                cp_async_zfill<16>(dst + row * rowb + pc * 16,
+                                   pool + (ok ? (size_t) rr * rowb + pc * 16 : 0), ok);
             }
         }
+    };
+    auto issue_nvfp4_raw = [&](long long r, const uint8_t* pool, unsigned char* dst) {
+        issue_raw_rows(r, pool, dst + NV4_RAW_OFF, NV4_ROWB);
     };
 
     // Decodes a staged raw NVFP4 tile's scales: the row's 16 E4M3 scales as FP16 halves (exact) in the scale
@@ -854,12 +972,15 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     // issue_f16 looks the row up here from the cell)
     auto issue_k = [&](long long r, int cell) {
         if constexpr (KIND == KV3_FP16) issue_f16(cell, p.k_pool, stg);
-        else if constexpr (KIND == KV3_NVFP4) issue_nvfp4_raw(r, p.k_q4, stg);
+        else if constexpr (KIND == KV3_NVFP4 || KIND == KV3_Q4_0) issue_nvfp4_raw(r, p.k_q4, stg);
+        else if constexpr (KIND == KV3_K8V5) issue_raw_rows(r, p.k_q80, stg, K8V5_KROWB);
         else issue_q8(r, p.k_q, p.k_scale, stg);
     };
     auto issue_v = [&](long long r, int cell) {
         if constexpr (KIND == KV3_FP16) issue_f16(cell, p.v_pool, stg + VOFF);
-        else if constexpr (KIND == KV3_NVFP4) issue_nvfp4_raw(r, p.v_q4, stg + VOFF);
+        else if constexpr (KIND == KV3_NVFP4 || KIND == KV3_Q4_0 || KIND == KV3_K8V4)
+            issue_nvfp4_raw(r, p.v_q4, stg + VOFF);
+        else if constexpr (KIND == KV3_K8V5) issue_raw_rows(r, p.v_q51, stg + VOFF, K8V5_VROWB);
         else issue_q8(r, p.v_q, p.v_scale, stg + VOFF);
     };
     // The pool row of a tile's cell in the K/V pools, -1 when the tile has no cell. One row_of per tile, an
@@ -900,8 +1021,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         const unsigned char* k_s = stg;
         const unsigned char* v_s = stg + VOFF;
         const int SCOFF = KIND == KV3_NVFP4 ? NV4_SCALE_OFF : TILE * KROW;   // the decoded scales, after the codes
-        const __half* ksc = KIND == KV3_FP16 ? nullptr : reinterpret_cast<const __half*>(k_s + SCOFF);
-        const __half* vsc = KIND == KV3_FP16 ? nullptr : reinterpret_cast<const __half*>(v_s + SCOFF);
+        const __half* ksc = (KIND == KV3_FP16 || KIND == KV3_Q4_0 || KIND == KV3_K8V5) ? nullptr
+                            : reinterpret_cast<const __half*>(k_s + SCOFF);
+        const __half* vsc = (KIND == KV3_FP16 || KIND == KV3_Q4_0 || KIND == KV3_K8V5 || KIND == KV3_K8V4) ? nullptr
+                            : reinterpret_cast<const __half*>(v_s + SCOFF);
         cp_async_wait1();   // this tile's K is in (its V may still be coming)
         __syncwarp();
         if constexpr (KIND == KV3_NVFP4) decode_nvfp4_scales(stg);   // only the raw K tile's scales, now
@@ -920,7 +1043,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 mma16816(score[0], a, b);
                 mma16816(score[1], a, b + 2);
             }
-        } else if constexpr (KIND == KV3_INT8) {
+        } else if constexpr (KIND == KV3_INT8 || KIND == KV3_K8V4) {
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             float acc[2][4];
@@ -948,6 +1071,78 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 score[nt][3] = fmaf(ks1, acc[nt][3], score[nt][3]);
             }
         }
+        } else if constexpr (KIND == KV3_Q4_0) {
+            // q4_0: as NVFP4's raw-fragment read, four code bytes of block b for key rows k_row and k_row + 8; the
+            // nibble h (0 low, 1 high) becomes the group 2b + h fragment through q4_k_frag with block b's own fp16
+            // scale read straight from the staged raw row (no scale-decode pass).
+            const int k_row = lane >> 2, k_off = 4 * (lane & 3);
+            float score_odd[2][4];
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) score_odd[nt][0] = score_odd[nt][1] = score_odd[nt][2] = score_odd[nt][3] = 0.0f;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const unsigned char* const rb = k_s + 18 * b + 2 + k_off;
+                const unsigned char* const r0 = rb + NV4_ROWB * k_row;
+                const unsigned char* const r1 = rb + NV4_ROWB * (k_row + 8);
+                const uint32_t w0 = *reinterpret_cast<const uint16_t*>(r0) |
+                                    ((uint32_t) *reinterpret_cast<const uint16_t*>(r0 + 2) << 16);
+                const uint32_t w1 = *reinterpret_cast<const uint16_t*>(r1) |
+                                    ((uint32_t) *reinterpret_cast<const uint16_t*>(r1 + 2) << 16);
+                const __half2 s0 = __half2half2(*reinterpret_cast<const __half*>(k_s + NV4_ROWB * k_row + 18 * b));
+                const __half2 s1 = __half2half2(*reinterpret_cast<const __half*>(k_s + NV4_ROWB * (k_row + 8) + 18 * b));
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int g = 2 * b + h;
+                    uint32_t a[4], bb[2];
+                    ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * g + (a_mat >> 1))));
+                    q4_k_frag(w0, h, s0, bb[0], bb[1]);
+                    mma16816(h == 0 ? score[0] : score_odd[0], a, bb);
+                    q4_k_frag(w1, h, s1, bb[0], bb[1]);
+                    mma16816(h == 0 ? score[1] : score_odd[1], a, bb);
+                }
+            }
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) score[nt][i] += score_odd[nt][i];
+        } else if constexpr (KIND == KV3_K8V5) {
+            // K8V5 K: rotated Q8_0 blocks, 34 B each (fp16 d + 32 s8 codes); block b's codes are two 16-dim groups
+            // (2b low half, 2b + 1 high half) with one fp16 scale each. Same fragment geometry as q4_0's raw read:
+            // the lane's four code bytes of block b for key rows k_row, k_row + 8, widened exactly; the block's dot
+            // accumulates over both halves, then the key's own fp16 d scales it into score.
+            const int k_row = lane >> 2, k_off = 4 * (lane & 3);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                float acc[2][4];
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int g = 2 * b + h;
+                    uint32_t a[4], bb0[2], bb1[2];
+                    ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * g + (a_mat >> 1))));
+                    const unsigned char* const r0 = k_s + K8V5_KROWB * k_row + 34 * b + 2 + 16 * h + k_off;
+                    const unsigned char* const r1 = k_s + K8V5_KROWB * (k_row + 8) + 34 * b + 2 + 16 * h + k_off;
+                    const uint32_t w0 = *reinterpret_cast<const uint16_t*>(r0) |
+                                        ((uint32_t) *reinterpret_cast<const uint16_t*>(r0 + 2) << 16);
+                    const uint32_t w1 = *reinterpret_cast<const uint16_t*>(r1) |
+                                        ((uint32_t) *reinterpret_cast<const uint16_t*>(r1 + 2) << 16);
+                    widen_codes(w0, bb0[0], bb0[1]);
+                    widen_codes(w1, bb1[0], bb1[1]);
+                    mma16816(acc[0], a, bb0);
+                    mma16816(acc[1], a, bb1);
+                }
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int key = nt * 8 + 2 * lid;
+                    const float d0 = __half2float(*reinterpret_cast<const __half*>(k_s + K8V5_KROWB * key + 34 * b));
+                    const float d1 = __half2float(*reinterpret_cast<const __half*>(k_s + K8V5_KROWB * (key + 1) + 34 * b));
+                    score[nt][0] = fmaf(d0, acc[nt][0], score[nt][0]);
+                    score[nt][1] = fmaf(d1, acc[nt][1], score[nt][1]);
+                    score[nt][2] = fmaf(d0, acc[nt][2], score[nt][2]);
+                    score[nt][3] = fmaf(d1, acc[nt][3], score[nt][3]);
+                }
+            }
         } else {   // NVFP4: each lane reads the raw code bytes its own B fragments need and builds the FP16 values
                    // straight from them, so the codes never become an int8 tile. For block b = g >> 1 the lane's
                    // four bytes are 4(lane & 3)..+3 of the block, of key rows lane >> 2 and 8 + (lane >> 2) (what
@@ -1064,16 +1259,26 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
             __syncwarp();
             if constexpr (KIND == KV3_NVFP4) decode_nvfp4_scales(stg + VOFF);   // only the raw V tile's scales, now
             uint32_t pa[4];
-            [[maybe_unused]] __half2 down = __float2half2_rn(1.0f);   // int8 reassigns it below
-            if constexpr (KIND == KV3_NVFP4) {   // p goes into the MMA as it is
+            [[maybe_unused]] __half2 down = __float2half2_rn(1.0f);   // int8 and q4_0 reassign it below
+            if constexpr (KIND == KV3_NVFP4 || KIND == KV3_K8V5) {   // p goes into the MMA as it is
                 pa[0] = pack_h2(pr[0][0], pr[0][1]);
                 pa[1] = pack_h2(pr[0][2], pr[0][3]);
                 pa[2] = pack_h2(pr[1][0], pr[1][1]);
                 pa[3] = pack_h2(pr[1][2], pr[1][3]);
             } else {
                 float vmax = 0.0f;
-                const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
-                vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+                if constexpr (KIND == KV3_Q4_0 || KIND == KV3_K8V4) {
+                    // q4_0's fp16 scales sit in the raw rows (bytes 18 b, 18 b + 1): 16 rows x 8 blocks = 4 per lane
+#pragma unroll
+                    for (int it = 0; it < 4; ++it) {
+                        const int item = lane + 32 * it;
+                        const int row = item >> 3, b = item & 7;
+                        vmax = fmaxf(vmax, fabsf(__half2float(*reinterpret_cast<const __half*>(v_s + NV4_ROWB * row + 18 * b))));
+                    }
+                } else {
+                    const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
+                    vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+                }
 #pragma unroll
                 for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, x));
                 int shift = 0;
@@ -1089,25 +1294,70 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
 #pragma unroll
             for (int db = 0; db < 16; db += 2) {
                 uint32_t r[4];
-                if constexpr (KIND == KV3_NVFP4) {   // the raw bytes this lane's fragments need: rows k, k + 1 and
-                    const int v_d = 2 * (lane >> 2);   // k + 8, k + 9 at bytes d, d + 1 of block db >> 1; the low
-                    const unsigned char* const rb = v_s + NV4_RAW_OFF + 18 * (db >> 1) + 2 + v_d;   // nibbles are
-                    r[0] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * key);   // chunk db, the high ones
-                    r[1] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * (key + 1));   // chunk db + 1, and the
-                    r[2] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * (key + 8));   // rows pair as ldsm_x4_t
-                    r[3] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * (key + 9));   // handed them over
+                uint16_t qs2v[4];
+                uint32_t qhv[4];
+                __half dv[4], mv[4];
+                const int v_dp = 2 * (lane >> 2);
+                if constexpr (KIND == KV3_K8V5) {   // K8V5 V: Q5_1 blocks (d, m, qh 4 B, qs 16 B; 24 B each)
+                    const int b5 = db >> 1;
+                    const int rows5[4] = {key, key + 1, key + 8, key + 9};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const unsigned char* const bp = v_s + K8V5_VROWB * rows5[i] + 24 * b5;
+                        dv[i] = *reinterpret_cast<const __half*>(bp);
+                        mv[i] = *reinterpret_cast<const __half*>(bp + 2);
+                        qhv[i] = *reinterpret_cast<const uint32_t*>(bp + 4);
+                        qs2v[i] = *reinterpret_cast<const uint16_t*>(bp + 8 + v_dp);
+                    }
+                } else if constexpr (KIND == KV3_NVFP4 || KIND == KV3_Q4_0 || KIND == KV3_K8V4) {   // the raw bytes this lane's fragments need:
+                    const int v_d = 2 * (lane >> 2);   // rows k, k + 1 and k + 8, k + 9 at bytes d, d + 1 of block
+                    const unsigned char* const rb = v_s + NV4_RAW_OFF + 18 * (db >> 1) + 2 + v_d;   // db >> 1; nibble h
+                    r[0] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * key);   // (low 0, high 1) is chunk db + h
+                    r[1] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * (key + 1));
+                    r[2] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * (key + 8));
+                    r[3] = *reinterpret_cast<const uint16_t*>(rb + NV4_ROWB * (key + 9));
                 } else {
                     const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_mat2 = lane >> 4;
                     ldsm_x4_t(r, smem_addr(v_s + swz16(v_row, KROW, db + v_mat2)));
                 }
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
+                    if constexpr (KIND == KV3_K8V5) {
+                        // Q5_1 value = d * code + m (code = 4 low bits + the 5th bit of qh). decode_v_pair widens
+                        // two dims x two cells to the exact code*scale pairs; the row's m adds onto both dims.
+                        auto code2 = [&](int i) -> uint32_t {
+                            const uint32_t nib = (qs2v[i] >> (4 * h)) & 0x0F0Fu;
+                            const uint32_t fb = (qhv[i] >> (16 * h + v_dp)) & 3u;
+                            return nib | ((fb & 1u) << 4) | ((fb & 2u) << 11);
+                        };
+                        const __half2 d01 = __halves2half2(dv[0], dv[1]), m01h = __halves2half2(mv[0], mv[1]);
+                        const __half2 d89 = __halves2half2(dv[2], dv[3]), m89h = __halves2half2(mv[2], mv[3]);
+                        uint32_t e0, o0, e1, o1;
+                        decode_v_pair(code2(0) | (code2(1) << 16), d01, e0, o0);
+                        decode_v_pair(code2(2) | (code2(3) << 16), d89, e1, o1);
+                        const __half2 he0 = __hadd2(*reinterpret_cast<const __half2*>(&e0), m01h);
+                        const __half2 ho0 = __hadd2(*reinterpret_cast<const __half2*>(&o0), m01h);
+                        const __half2 he1 = __hadd2(*reinterpret_cast<const __half2*>(&e1), m89h);
+                        const __half2 ho1 = __hadd2(*reinterpret_cast<const __half2*>(&o1), m89h);
+                        const uint32_t be[2] = {*reinterpret_cast<const uint32_t*>(&he0), *reinterpret_cast<const uint32_t*>(&he1)};
+                        const uint32_t bo[2] = {*reinterpret_cast<const uint32_t*>(&ho0), *reinterpret_cast<const uint32_t*>(&ho1)};
+                        mma16816(o[db + h][0], pa, be);
+                        mma16816(o[db + h][1], pa, bo);
+                        continue;
+                    }
                     constexpr int NSC = KIND == KV3_NVFP4 ? 16 : 4;   // scales per cell
-                    const int g = KIND == KV3_NVFP4 ? db + h : (db + h) >> 2;   // the 16-dim block this chunk covers
+                    [[maybe_unused]] const int g = KIND == KV3_NVFP4 ? db + h : (db + h) >> 2;   // the 16-dim block this chunk covers
                     __half2 s01, s89;
                     if constexpr (KIND == KV3_NVFP4) {   // down is 1.0 for NVFP4, so the multiply is dropped
                         s01 = __halves2half2(vsc[key * NSC + g], vsc[(key + 1) * NSC + g]);
                         s89 = __halves2half2(vsc[(key + 8) * NSC + g], vsc[(key + 9) * NSC + g]);
+                    } else if constexpr (KIND == KV3_Q4_0 || KIND == KV3_K8V4) {
+                        // block b = db >> 1's fp16 scale per cell, read from the raw rows; down folds the chunk's
+                        // scale bound in exactly as for int8
+                        const __half* const vp = reinterpret_cast<const __half*>(v_s + 18 * (db >> 1));
+                        constexpr int HS = NV4_ROWB / 2;   // halfs per raw row (72)
+                        s01 = __hmul2(__halves2half2(vp[key * HS], vp[(key + 1) * HS]), down);
+                        s89 = __hmul2(__halves2half2(vp[(key + 8) * HS], vp[(key + 9) * HS]), down);
                     } else {
                         s01 = __hmul2(__halves2half2(vsc[key * NSC + g], vsc[(key + 1) * NSC + g]), down);
                         s89 = __hmul2(__halves2half2(vsc[(key + 8) * NSC + g], vsc[(key + 9) * NSC + g]), down);
@@ -1116,6 +1366,9 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                     if constexpr (KIND == KV3_NVFP4) {   // the same pairs decode_v_pair built, from the raw bytes
                         nv4_v_frag(r[0], r[1], h, s01, e0, o0);
                         nv4_v_frag(r[2], r[3], h, s89, e1, o1);
+                    } else if constexpr (KIND == KV3_Q4_0 || KIND == KV3_K8V4) {
+                        q4_v_frag(r[0], r[1], h, s01, e0, o0);
+                        q4_v_frag(r[2], r[3], h, s89, e1, o1);
                     } else {
                         decode_v_pair(r[2 * h], s01, e0, o0);
                         decode_v_pair(r[2 * h + 1], s89, e1, o1);
@@ -1318,19 +1571,22 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
-    if (pools.k_q80 != nullptr) {   // K8V5: Q8_0 K blocks + Q5_1 V blocks
-        if (pools.v_q51 == nullptr) return false;
-        return launch<7>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    if (pools.k_tq != nullptr) {   // turbo3: 3.125-bit rotated blocks (decode mode 8)
+        if (pools.v_tq == nullptr) return false;
+        return launch<8>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
-    if (pools.k_q4 != nullptr) {   // Q4_0 K and V: mode 4; NVFP4: the v3 warp kernel
+    if (pools.k_q80 != nullptr) {   // K8V5: Q8_0 K blocks + Q5_1 V blocks, raw rows on the v3 warp kernel
+        if (pools.v_q51 == nullptr) return false;
+        return launch_warp<KV3_K8V5, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
+    }
+    if (pools.k_q4 != nullptr) {   // Q4_0 K and V and NVFP4: the v3 warp kernel (raw rows, fragments decoded at use)
         if (pools.v_q4 == nullptr) return false;
-        if (!pools.kv_fp4) return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
-        // NVFP4 rows run on the v3 warp kernel, which decodes the code bytes into its MMA fragments at use.
+        if (!pools.kv_fp4) return launch_warp<KV3_Q4_0, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
         return launch_warp<KV3_NVFP4, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
     }
-    if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
+    if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + rotated-q4 V, the v3 warp kernel
         if (!pools.k_scale) return false;
-        return launch<3>(q, pools, ids, steps, cap, s, attn, n_q, st);
+        return launch_warp<KV3_K8V4, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
     }
     if (pools.k_q != nullptr) {
         if (!pools.v_q || !pools.k_scale || !pools.v_scale) return false;
@@ -1347,6 +1603,7 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_tq) return false;    // turbo3: no gated kernel (the caller un-rotates and gates)
     if (pools.k_q80) return false;   // K8V5: no gated kernel for it
     if (pools.k_q4) {   // Q4_0: the caller rotates q and un-rotates the output, so the gate stays outside; NVFP4
                         // takes the gated kernel, which rotates q in its prologue and the output in its epilogue

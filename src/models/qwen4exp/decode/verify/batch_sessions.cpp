@@ -101,9 +101,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         int mode0 = -1;   // slot 0's K/V format code for this QSA layer
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
+            if (st.kv_turbo3) {
+                err = "verify: batch windows do not support turbo3 K/V (single-session verify only)";
+                return false;
+            }
             const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode <= 1 && !st.kv_hybrid && !st.kv_k8v5;
-            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) && !packed4) {
-                err = "verify: batch windows need INT8, K8V5, Q4_0, NVFP4 or resident FP16 K/V";
+            const bool hybrid_batch = st.kv_hybrid && st.kv_mode == 0;
+            if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || (st.kv_hybrid && !hybrid_batch) || st.kv_q4) && !packed4) {
+                err = "verify: batch windows need INT8, K8V4 (resident), K8V5, Q4_0, NVFP4 or resident FP16 K/V";
                 return false;
             }
             const int mode = qsa_kv_mode_code(st);

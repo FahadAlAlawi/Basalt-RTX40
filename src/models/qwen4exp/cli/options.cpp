@@ -82,8 +82,9 @@ std::optional<int> prepare_input_options(Options& o) {
     }
     if (o.kv.empty()) o.kv = "fp16";
     if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5" &&
+        o.kv != "turbo3") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4, k8v5 or turbo3");
         return 2;
     }
     return std::nullopt;
@@ -139,6 +140,10 @@ std::optional<int> validate_kv_streaming(const Options& o) {
     }
     if (o.kv == "k8v5" && o.kv_resident > 0) {
         basalt::log::error("basalt generate", "--kv k8v5 does not support --kv-resident streaming (yet)");
+        return 2;
+    }
+    if (o.kv == "turbo3" && o.kv_resident > 0) {
+        basalt::log::error("basalt generate", "--kv turbo3 keeps every cell on the card: leave --kv-resident off");
         return 2;
     }
     return std::nullopt;

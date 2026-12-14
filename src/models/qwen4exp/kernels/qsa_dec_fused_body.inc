@@ -290,6 +290,14 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             kp[d] = kv[0];
             append_q4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4, a.kv_fp4);
             append_q4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4, a.kv_fp4);
+        } else if (a.k_q != nullptr && a.v_q4 != nullptr) {
+            // hybrid K8V4: K stays unrotated INT8; V rotates and stores as Q4_0 (its own scale per block)
+            float vv[] = {v};
+            fwht_row(vv, row, d);
+            kp[d] = y;
+            append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
+                          a.host.k_scale, sums);
+            append_q4_row(vv[0], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4, false);
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,

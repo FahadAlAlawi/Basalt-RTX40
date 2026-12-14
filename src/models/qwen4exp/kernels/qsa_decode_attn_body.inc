@@ -98,8 +98,28 @@ __device__ __forceinline__ void load8_q51(const QsaAttnPools& p, long long row, 
         out[j] = d * (float) code + m;
     }
 }
+// turbo3: 128-value groups of one 50-byte block_turbo3; values = centroid[idx] * f16(norm) in the rotated space.
+// Direct byte reads: the old 50-byte struct copy indexed `blk.qs[e / 4]` with a runtime `e`, so nvcc placed the
+// block in local memory and every lane spilled/reloaded it. d0 is a multiple of 8 (lane * 8), so the eight
+// codes are one aligned uint16 of the qs plane and one byte of the sign plane; the centroid table rides in
+// shared memory (`scent`, filled once per block) - per-lane divergent indices through the constant cache serialise.
+__device__ __forceinline__ void load8_turbo3(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                             const float* scent) {
+    constexpr int ROWB = (HD / TQ_GROUP) * (int) sizeof(block_turbo3);
+    const uint8_t* base = (value ? p.v_tq : p.k_tq) + row * ROWB + (d0 / TQ_GROUP) * (int) sizeof(block_turbo3);
+    const int at = d0 % TQ_GROUP;
+    const float norm = __half2float(__ushort_as_half((uint16_t) __ldg(reinterpret_cast<const uint16_t*>(base))));
+    const uint32_t qw = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(base + 2 + at / 4));
+    const uint32_t sb = (uint32_t) __ldg(base + 2 + 32 + at / 8);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int idx = (int) ((qw >> (j * 2)) & 3u) | (int) (((sb >> j) & 1u) << 2);
+        out[j] = scent[idx] * norm;
+    }
+}
 template <int KV_MODE>
-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                      const float* scent = nullptr) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
     else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
     else if constexpr (KV_MODE == 4) load8_fp4(p, value, row, d0, out);
@@ -107,6 +127,7 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
         if (value) load8_q51(p, row, d0, out);
         else load8_q80(p, row, d0, out);
     }
+    else if constexpr (KV_MODE == 8) load8_turbo3(p, value, row, d0, out, scent);
     else if constexpr (KV_MODE == 3) {
         // hybrid K8V4: both sides are defined - K unrotated INT8, V rotated Q4_0 - so a value=true call
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
@@ -132,6 +153,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
+    __shared__ float scent[8];                    // turbo3's centroid table (LDS, conflict-free across the 8)
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
     const int chunk = blockIdx.x, kvh = blockIdx.y;
@@ -152,6 +174,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         p = tab.slots[sl].pools();
     }
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    if (t < 8) scent[t] = __ldg(&TQ3_CENTROIDS[t]);
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -171,7 +194,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             continue;
         }
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        load8<KV_MODE>(p, false, srow[c], lane * 8, k8, scent);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -199,6 +222,12 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    // turbo3 V: t is fixed for the whole loop, so its group, code byte, sign byte and bit positions hoist out of
+    // the cell loop; the block is read as three small loads (no 50-byte struct copy, no local-memory spill).
+    [[maybe_unused]] constexpr int TQ3_VROWB = (HD / TQ_GROUP) * (int) sizeof(block_turbo3);
+    [[maybe_unused]] const int tq3_g = t / TQ_GROUP, tq3_j = t % TQ_GROUP;
+    [[maybe_unused]] const int tq3_qb = tq3_j / 4, tq3_qsh = (tq3_j % 4) * 2;
+    [[maybe_unused]] const int tq3_sb = tq3_j / 8, tq3_ssh = tq3_j % 8;
     for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
@@ -218,6 +247,13 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const int e = t % K8V5_BLOCK;
             const int code = ((blk->qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) ((qh >> e) & 1u) << 4;
             v = d * (float) code + m;
+        } else if constexpr (KV_MODE == 8) {   // turbo3: V from its 50-byte blocks, rotated
+            const uint8_t* rowp = p.v_tq + (uint64_t) srow[c] * TQ3_VROWB + (uint64_t) tq3_g * sizeof(block_turbo3);
+            const uint16_t nb = (uint16_t) __ldg(reinterpret_cast<const uint16_t*>(rowp));
+            const uint32_t qb = (uint32_t) __ldg(rowp + 2 + tq3_qb);
+            const uint32_t sb = (uint32_t) __ldg(rowp + 2 + 32 + tq3_sb);
+            const int idx = (int) ((qb >> tq3_qsh) & 3u) | ((int) ((sb >> tq3_ssh) & 1u) << 2);
+            v = scent[idx] * __half2float(__ushort_as_half(nb));
         } else if constexpr (KV_MODE == 4) {   // NVFP4 (E2M1 + E4M3/16), rotated
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
@@ -283,7 +319,8 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         basalt::log::error("basalt", "qsa_decode_attn_batch: unsupported geometry or missing buffers");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q80 != nullptr ? 7
+    const int kv_mode = pools.k_tq != nullptr ? 8
+                        : pools.k_q80 != nullptr ? 7
                         : pools.k_q4 != nullptr ? (pools.kv_fp4 ? 4 : 2)
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
@@ -295,7 +332,10 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 7)
+    if (kv_mode == 8)
+        ATTN_CHUNK(8)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+                                                        scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else if (kv_mode == 7)
         ATTN_CHUNK(7)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 4)
@@ -363,13 +403,15 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
         basalt::log::error("basalt", "qsa_decode_attn: unsupported geometry or missing buffers");
         std::exit(1);
     }
-    const int kv_mode = pools.k_q80 != nullptr ? 7
+    const int kv_mode = pools.k_tq != nullptr ? 8
+                        : pools.k_q80 != nullptr ? 7
                         : pools.k_q4 != nullptr ? (pools.kv_fp4 ? 4 : 2)
                         : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3 : (pools.k_q != nullptr ? 1 : 0));
-    if (kv_mode == 7 ? (!pools.v_q51)
+    if (kv_mode == 8 ? (!pools.v_tq)
+                     : (kv_mode == 7 ? (!pools.v_q51)
                      : (kv_mode == 3 ? (!pools.k_scale || !pools.v_q4)
                      : ((kv_mode == 2 || kv_mode == 4) ? (!pools.v_q4) : (kv_mode == 1 ? (!pools.v_q || !pools.k_scale || !pools.v_scale)
-                                                                                       : (!pools.k_pool || !pools.v_pool))))) {
+                                                                                       : (!pools.k_pool || !pools.v_pool)))))) {
         basalt::log::error("basalt", "qsa_decode_attn: incomplete KV pools");
         std::exit(1);
     }
@@ -380,7 +422,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kv_mode == 7)
+    if (kv_mode == 8)
+        ATTN_CHUNK(8)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+                                                        scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    else if (kv_mode == 7)
         ATTN_CHUNK(7)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else if (kv_mode == 4)
