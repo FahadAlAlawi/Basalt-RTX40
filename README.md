@@ -6,8 +6,11 @@
 
 Run advanced AI models directly on your own hardware with optimized GPU execution, speculative decoding, efficient memory management, and OpenAI-compatible and Anthropic-compatible APIs.
 
-> **Release status:** Use the [latest release](https://github.com/FahadAlAlawi/basalt-RTX40/releases/latest). Each release note says what changed and what was verified; anything older is superseded.
+<p align="center">
+<a href='https://ko-fi.com/T3V62CB4CM' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi3.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a>
+</p>
 
+## Screenshots
 <p align="center">
   <img src="docs/img/Qwen4_max-running1.png" alt="Qwen4 running a single AI agent" width="800" />
   <br />
