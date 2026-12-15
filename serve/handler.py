@@ -84,6 +84,7 @@ OWN_PAGE_ROUTES = {
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/trace": "a trace dump can be written",
+    "/shutdown": "the server can be stopped gracefully",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
@@ -719,6 +720,14 @@ def make_handler(target: Service | Router):
                     if getattr(result, "reason", None):                 # a refusal: its numbers, then why
                         body = {**result.fields, "status": str(result), "reason": result.reason}
                     self._json(code, body)
+                    return
+                if path == "/shutdown":
+                    if req:
+                        raise ValueError("send an empty JSON object")
+                    self._json(200, {"status": "stopping"})
+                    stop = getattr(self.server, "stop_request", None)
+                    if stop is not None:
+                        stop.set()      # main() raises KeyboardInterrupt on its own loop: Ctrl+C's exit path
                     return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
@@ -1649,6 +1658,10 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 256      # socketserver's backlog of 5 resets some clients of a burst of simultaneous connections
 
     router: Router | None = None
+
+    # serve.server sets this to an Event; POST /shutdown sets it so the main loop takes
+    # Ctrl+C's own exit path. None (a server started without one) answers but does not stop.
+    stop_request = None
 
     def __init__(self, server_address, request_handler_cls, *args, **kwargs):
         # socketserver only knows AF_INET; an IPv6 literal needs the other family, or the

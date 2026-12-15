@@ -630,7 +630,9 @@ def main() -> int:
                           int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry)
+    stop_request = threading.Event()       # POST /shutdown: the loop below takes Ctrl+C's exit path
     httpd = serve(router, host=a.host, port=a.port)
+    httpd.stop_request = stop_request
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
@@ -797,9 +799,14 @@ def main() -> int:
     except (ValueError, OSError, AttributeError):         # not the main thread
         pass
     rc = 0
+    via_http = False
     try:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
+            if stop_request.is_set():                   # POST /shutdown: the same exit path as Ctrl+C
+                via_http = True
+                print("[server] stopping on shutdown request (Ctrl+C again to force)", flush=True)
+                raise KeyboardInterrupt
             first = registry.slots[0].svc
             if registry.fatal is not None:              # the checks of the whole start failed
                 rc = 2
@@ -810,7 +817,7 @@ def main() -> int:
                 raise KeyboardInterrupt
     except KeyboardInterrupt:
         stopped.set()
-        if not rc:
+        if not rc and not via_http:
             print("[server] stopping (Ctrl+C again to force)", flush=True)
         services = list(router.services)
         closers = [router.stop, httpd.shutdown]
