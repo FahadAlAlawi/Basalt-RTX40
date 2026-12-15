@@ -14,9 +14,9 @@
 //      both sides are timed;
 //   5. int8: the union prompt kernel reads a group stored with an inf scale as zero - every output value finite;
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
-// NVFP4 KV runs once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <= 1.5e-3 x scale,
-// new vs old <= 2e-3 x scale). It takes batch independence bitwise and prints its output hash; the other
-// formats' hashes must not move.
+// NVFP4, Q4_0, K8V5 and K8V4 KV run once per case on the v3 warp kernel with int8/fp16's thresholds (vs FP64 <=
+// 1.5e-3 x scale, old vs new <= 2e-3 x scale; Q4_0 / K8V5 / K8V4 read raw block rows, fragments decoded at use).
+// They take batch independence bitwise and print their output hash; the other formats' hashes must not move.
 // Non-finite outputs are a FAIL, not samples the max() comparisons would silently skip (std::max(a, NaN) keeps
 // a): every kernel output - the fp32 buffers, the sub-batch copies and the gated FP16 buffers - is counted, and
 // any non-finite value fails the case. The self-test hook below (BASALT_PARITY_MUTATE_NAN_Q) poisons one query's
@@ -27,6 +27,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "nvfp4_oracle.hpp"
 
@@ -69,15 +70,15 @@ uint64_t fnv1a(const void* p, size_t bytes) {
 }
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {
-    // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4
-    if (fmt == 2 || fmt == 3) {   // Q4_0 and NVFP4 KV need int8 tensor cores: without them the dispatcher keeps the old kernel
+    // fmt 1 int8, 0 fp16, 2 q4_0, 3 NVFP4, 4 k8v5, 5 k8v4 (hybrid int8 K + q4_0 V)
+    if (fmt >= 2) {   // the v3 warp kernels need tensor cores (ldmatrix + HMMA); without them the dispatcher keeps the old kernel
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
         if (major < 8) {
-            std::printf("SKIP %s ctx %lld: the tensor-core kernel needs int8 tensor cores (this device: compute capability major %d)\n",
-                        fmt == 3 ? "nvfp4" : "q4_0",
-                        (long long) ctx, major);
+            const char* nm = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 4 ? "k8v5" : "k8v4";
+            std::printf("SKIP %s ctx %lld: the tensor-core kernel needs compute capability 8.0+ (this device: major %d)\n",
+                        nm, (long long) ctx, major);
             return 0;
         }
     }
@@ -93,6 +94,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     std::vector<uint16_t> ks, vs, kh, vh;
     std::vector<uint8_t> k4, v4;   // q4_0 / NVFP4: 8 blocks of 18 bytes per row (kv_q4.hpp)
     std::vector<k::block_q4_0> kf4, vf4;   // NVFP4: the same slots holding valid blocks (nvfp4_oracle.hpp)
+    std::vector<k::block_q8_0_kv> k80;     // k8v5: Q8_0 K blocks (34 B), Q5_1 V blocks (24 B)
+    std::vector<k::block_q5_1_kv> v51;
     constexpr int64_t B4 = 18, ROW4 = 8 * B4;
     if (fmt == 2 || fmt == 3) {
         std::uniform_int_distribution<int> byte(0, 255);
@@ -118,11 +121,41 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 for (int j = 0; j < 16; ++j) (*pool)[b * B4 + 2 + j] = (uint8_t) byte(rng);
             }
     } else if (fmt == 1) {
-        kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
+        vq.resize(rows * HD); vs.resize(rows * 4); for (auto& x : vq) x = (int8_t) code(rng); for (auto& x : vs) x = f2h(sc(rng));
+        kq.resize(rows * HD); ks.resize(rows * 4);
         for (auto& x : kq) x = (int8_t) code(rng);
-        for (auto& x : vq) x = (int8_t) code(rng);
         for (auto& x : ks) x = f2h(sc(rng));
-        for (auto& x : vs) x = f2h(sc(rng));
+    } else if (fmt == 5) {
+        // hybrid K8V4: int8 K (codes + 64-dim fp16 scales, as fmt 1) and rotated q4_0 V (as fmt 2)
+        std::uniform_int_distribution<int> byte(0, 255);
+        std::uniform_real_distribution<float> lg(std::log(0.01f), std::log(1.0f));
+        auto sc4 = [&](std::mt19937& r) { return std::exp(lg(r)) * (byte(r) & 1 ? -1.0f : 1.0f); };
+        v4.resize(rows * ROW4);
+        for (int64_t b = 0; b < rows * 8; ++b) {
+            const uint16_t d = f2h(sc4(rng));
+            std::memcpy(v4.data() + b * B4, &d, 2);
+            for (int j = 0; j < 16; ++j) v4[b * B4 + 2 + j] = (uint8_t) byte(rng);
+        }
+        kq.resize(rows * HD); ks.resize(rows * 4);
+        for (auto& x : kq) x = (int8_t) code(rng);
+        for (auto& x : ks) x = f2h(sc(rng));
+    } else if (fmt == 4) {
+        std::uniform_int_distribution<int> byte(0, 255);
+        // realistic magnitudes for rotated channels: K8V5 stores N(0, ~1.5) rows rotated, Q8_0 d = amax/127
+        // (~0.01-0.04), Q5_1 d = (max-min)/31 (~0.08-0.2), m = the block minimum (~-2.5), so K/V values stay a
+        // few units wide like int8/q4_0's fixtures (unrealistic d up to 1 made FP16 Q score error dominate)
+        std::uniform_real_distribution<float> uk(0.005f, 0.045f), uv(0.08f, 0.23f), um(-3.0f, -1.0f);
+        k80.resize(rows * 8); v51.resize(rows * 8);
+        for (auto& b : k80) {
+            b.d = f2h(uk(rng));
+            for (int j = 0; j < 32; ++j) b.qs[j] = (int8_t) code(rng);
+        }
+        for (auto& b : v51) {
+            b.d = f2h(uv(rng));
+            b.m = f2h(um(rng));
+            for (int j = 0; j < 4; ++j) b.qh[j] = (uint8_t) byte(rng);
+            for (int j = 0; j < 16; ++j) b.qs[j] = (uint8_t) byte(rng);
+        }
     } else {
         kh.resize(rows * HD); vh.resize(rows * HD);
         for (auto& x : kh) x = f2h(nd(rng) * 1.5f);
@@ -175,6 +208,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         pl.v_q4 = reinterpret_cast<uint8_t*>(up(vf4));
         pl.kv_fp4 = true;
     }
+    else if (fmt == 4) { pl.k_q80 = reinterpret_cast<uint8_t*>(up(k80)); pl.v_q51 = reinterpret_cast<uint8_t*>(up(v51)); }
+    else if (fmt == 5) { pl.k_q = up(kq); pl.k_scale = up(ks); pl.v_q4 = up(v4); }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
     // a q4_0 value: block d / 32 of the row, element j = d % 32 in the low nibble of byte j (j < 16), else the high
@@ -190,6 +225,19 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     // an NVFP4 value: decoded the way a reader does (nvfp4_oracle.hpp value_of, mirroring the gather/attention decode)
     auto f4v = [&](const std::vector<k::block_q4_0>& pool, int64_t row, int64_t d) {
         return nvfp4::value_of(pool[row * 8 + d / 32], (int) (d % 32));
+    };
+    // k8v5: Q8_0 K (d * s8 code) and Q5_1 V (d * code + m, 5-bit code = nibble + qh bit)
+    auto q80v = [&](const std::vector<k::block_q8_0_kv>& pool, int64_t row, int64_t d) {
+        const k::block_q8_0_kv& b = pool[row * 8 + d / 32];
+        return (double) b.qs[d % 32] * h2f(b.d);
+    };
+    auto q51v = [&](const std::vector<k::block_q5_1_kv>& pool, int64_t row, int64_t d) {
+        const k::block_q5_1_kv& b = pool[row * 8 + d / 32];
+        const int e = (int) (d % 32);
+        uint32_t qh = 0;
+        for (int j = 0; j < 4; ++j) qh |= (uint32_t) b.qh[j] << (8 * j);
+        const int code = ((b.qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) ((qh >> e) & 1u) << 4;
+        return (double) h2f(b.d) * code + h2f(b.m);
     };
     pl.page_table = up(table);
     const int32_t* d_ids = up(ids);
@@ -237,7 +285,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
                 double a = 0;
                 for (int64_t d = 0; d < HD; ++d) {
-                    const double kv = fmt == 3 ? f4v(kf4, row, d)
+                    const double kv = fmt == 5 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64])
+                                      : fmt == 4 ? q80v(k80, row, d)
+                                      : fmt == 3 ? f4v(kf4, row, d)
                                       : fmt == 2 ? q4v(k4, row, d)
                                       : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
                     a += (double) q[(i * NH + h) * HD + d] * kv;
@@ -251,7 +301,9 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
                 double a = 0;
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
-                    const double vv = fmt == 3 ? f4v(vf4, row, d)
+                    const double vv = fmt == 5 ? q4v(v4, row, d)
+                                      : fmt == 4 ? q51v(v51, row, d)
+                                      : fmt == 3 ? f4v(vf4, row, d)
                                       : fmt == 2 ? q4v(v4, row, d)
                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
                     a += sco[c] * vv;
@@ -425,12 +477,13 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         cudaFree(d_union);
         cudaFree(d_uscratch);
     }
-    const bool tc_bounds = fmt != 2;   // int8, fp16 and NVFP4 take the tensor-core bounds, q4_0 the looser 4-bit ones
+    const bool tc_bounds = true;   // every format runs a tensor-core (fp16 q/p) prompt kernel now; the old tighter q4_0
+                                   // bound belonged to the removed v2 mode-4 kernel (exact int8 codes, same fp32 q/p)
     const bool ok1 = tc_bounds ? err_new <= 1.5e-3 * ref_scale : err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale);
     const bool ok2 = (tc_bounds ? diff <= 2e-3 * scale : diff <= 1e-4 * scale) && same && gate_same;
     const bool okf = bad_new == 0 && bad_old == 0;   // every output sample must be finite to mean anything
     const uint64_t hash = fnv1a(nw.data(), nw.size() * sizeof(float));
-    const char* name = fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
+    const char* name = fmt == 5 ? "k8v4" : fmt == 4 ? "k8v5" : fmt == 3 ? "nvfp4" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16";
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); batch-independent %s; %.3f -> %.3f ms per chunk (%.2fx) hash 0x%016llx%s\n",
                 ok1 && ok2 && okf ? "PASS" : "FAIL", name,
@@ -446,6 +499,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
+    cudaFree((void*) pl.k_q80); cudaFree((void*) pl.v_q51);
     return ok1 && ok2 && okf && union_ok ? 0 : 1;
 }
 }  // namespace
@@ -462,10 +516,13 @@ int main(int argc, char** argv) {
     int fails = 0;
     fails += run(1, ctx, nq, reps);
     fails += run(0, ctx, nq, reps);   // FP16 KV
-    fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
+    fails += run(2, ctx, nq, reps);   // Q4_0 KV (v3 warp kernel)
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
     // NVFP4 KV: the v3 warp kernel, bounded by int8/fp16's thresholds.
     fails += run(3, ctx, nq, reps);
+    // K8V5 (Q8_0 K + Q5_1 V raw rows) and K8V4 (int8 K + q4_0 V raw rows): the v3 warp kernel.
+    fails += run(4, ctx, nq, reps);
+    fails += run(5, ctx, nq, reps);
     fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge

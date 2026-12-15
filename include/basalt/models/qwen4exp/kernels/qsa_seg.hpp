@@ -101,8 +101,8 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
 
-/// qsa_dec_attn over rows of different sequences: `mode` is kv_mode_of's (0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4);
-/// rotate_out un-turns each head's output before the gate for the rotated modes (5/6), so the merge can gate and
+/// qsa_dec_attn over rows of different sequences: `mode` is kv_mode_of's (0 FP16, 1 INT8, 3 K8V4, 5 Q4_0, 6 NVFP4);
+/// rotate_out un-turns each head's output before the gate for the rotated modes (3/5/6), so the merge can gate and
 /// write the q8_1 rows there too. Same outputs and scratch.
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,

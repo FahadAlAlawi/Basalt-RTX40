@@ -352,6 +352,10 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_checks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_dflash2_checks_test PRIVATE model_file artifact warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_checks_test COMMAND qwen4exp_dflash2_checks_test)
+  add_executable(qwen4exp_dflash2_proposal_test tests/models/qwen4exp/dflash2_proposal_test.cpp)
+  target_include_directories(qwen4exp_dflash2_proposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_dflash2_proposal_test COMMAND qwen4exp_dflash2_proposal_test)
   # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
   add_executable(qwen4exp_pin_plan_test tests/models/qwen4exp/pin_plan_test.cpp)
   target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -2142,6 +2146,11 @@ add_executable(kv_k8v5_parity tests/models/qwen4exp/kernels/kv_k8v5_parity.cpp)
 target_include_directories(kv_k8v5_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_k8v5_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_k8v5_parity COMMAND kv_k8v5_parity)
+# the turbo3 KV (TurboQuant port, docs/design/turboquant-kv-format.md T2): append/gather/rotate kernels vs the port core (GPU, synthetic).
+add_executable(kv_turbo3_parity tests/models/qwen4exp/kernels/kv_turbo3_parity.cpp)
+target_include_directories(kv_turbo3_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_turbo3_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_turbo3_parity COMMAND kv_turbo3_parity)
 # Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
 add_executable(kv_q4_parity tests/models/qwen4exp/kernels/kv_q4_parity.cpp)
 target_include_directories(kv_q4_parity PRIVATE ${_gpu_include_directories})
@@ -2488,6 +2497,15 @@ basalt_embed_manifest(ple_reader_concurrency_test)
 basalt_cpu_test(NAME ple_reader_concurrency_test COMMAND ple_reader_concurrency_test)
 # The test runs four callers itself; keep other CPU tests from competing with them, especially the close latency check.
 set_tests_properties(ple_reader_concurrency_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
+
+# A stdlib mirror of the serving core's split-pipeline teardown ordering: the real pipe is TU-local and
+# SessionRuntime needs a loaded model plus two cards, so the test re-creates the ownership graph itself.
+# No engine link, no GPU.
+add_executable(split_pipe_teardown_order_test tests/concurrency/split_pipe_teardown_order_test.cpp)
+target_link_libraries(split_pipe_teardown_order_test PRIVATE warnings Threads::Threads)
+basalt_embed_manifest(split_pipe_teardown_order_test)
+basalt_cpu_test(NAME split_pipe_teardown_order_test COMMAND split_pipe_teardown_order_test)
+set_tests_properties(split_pipe_teardown_order_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.

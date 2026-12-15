@@ -908,10 +908,10 @@ template <class KT>
 __global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict__ V, int64_t pos0,
                                  const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
                                  uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 basalt::kernels::KvHostPools host, basalt::kernels::KvHostPools stage) {
+                                 basalt::kernels::KvHostPools host, basalt::kernels::KvHostPools stage, int side) {
     const int64_t t = blockIdx.x;
-    const int kvh = blockIdx.y, g = blockIdx.z >> 1;
-    const bool is_v = (blockIdx.z & 1) != 0;
+    const int kvh = blockIdx.y, g = side >= 0 ? (int) blockIdx.z : (int) (blockIdx.z >> 1);
+    const bool is_v = side >= 0 ? side != 0 : (blockIdx.z & 1) != 0;
     const int d = g * 64 + threadIdx.x;
     const float x = ld_el((is_v ? V : K) + t * 512 + kvh * 256 + d);
     const int64_t pos = pos0 + t;
@@ -972,22 +972,25 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 template <class KT>
 void kv_append_t(const KT* K, const KT* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
+               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage,
+               int side) {
     if (T <= 0) return;
-    kv_append_kernel<KT><<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
+    kv_append_kernel<KT><<<dim3((unsigned) T, 2, side < 0 ? 8 : 4), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{});
+        host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{}, side);
     check("kv_append");
 }
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
-    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage,
+               int side) {
+    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, side);
 }
-void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
-               uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
-    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table,
+               int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale,
+               uint16_t* v_scale, void* stream, const basalt::kernels::KvHostPools* host,
+               const basalt::kernels::KvHostPools* stage, int side) {
+    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, side);
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;

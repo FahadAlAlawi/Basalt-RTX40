@@ -81,9 +81,11 @@ __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.com
 template <int KV_MODE> struct ChunkSmem {
     static constexpr int Q4_ROW = (HD / QK4_0) * sizeof(block_q4_0);
     static constexpr int ROW = KV_MODE == 0 ? HD * 2 : (KV_MODE == 5 || KV_MODE == 6) ? Q4_ROW : HD;
+    // hybrid K8V4: K is INT8 (HD bytes + scales) while V is rotated Q4_0 (Q4_ROW bytes, no separate scales)
+    static constexpr int VROW = KV_MODE == 0 ? HD * 2 : (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) ? Q4_ROW : HD;
     static constexpr int NS = (KV_MODE == 5 || KV_MODE == 6) ? 1 : NSC;
     alignas(16) unsigned char k[CHUNK][ROW];
-    alignas(16) unsigned char v[CHUNK][ROW];
+    alignas(16) unsigned char v[CHUNK][VROW];
     alignas(16) uint16_t ks[CHUNK][NS];
     alignas(16) uint16_t vs[CHUNK][NS];
     float sp[G][CHUNK];        // scores
@@ -160,7 +162,9 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     }
     const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[qi].slot].pools() : a.p;
     constexpr int ROW = ChunkSmem<KV_MODE>::ROW;
+    constexpr int VROW = ChunkSmem<KV_MODE>::VROW;
     constexpr int PER = ROW / 16;
+    constexpr int VPER = VROW / 16;
     const float* q = a.q + (size_t) qi * (size_t) (a.n_kv_heads * G) * HD;
     const int32_t* ids = a.ids + (size_t) qi * (size_t) a.cap;
     const int32_t* step = a.steps + (size_t) qi * kStepCount;
@@ -198,19 +202,30 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
                                : (KV_MODE == 5 || KV_MODE == 6) ? (const unsigned char*) pools.k_q4
                                                                 : (const unsigned char*) pools.k_q;
         const unsigned char* vb = KV_MODE == 0 ? (const unsigned char*) pools.v_pool
-                               : (KV_MODE == 5 || KV_MODE == 6) ? (const unsigned char*) pools.v_q4
-                                                                : (const unsigned char*) pools.v_q;
+                               : (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) ? (const unsigned char*) pools.v_q4
+                                                                                : (const unsigned char*) pools.v_q;
         for (int i = t; i < CHUNK * PER; i += THREADS) {
             const int c = i / PER, j = i % PER;
+            const long long r = sm.row[c];
+            if (r < 0) continue;
+            cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
+        }
+        for (int i = t; i < CHUNK * VPER; i += THREADS) {
+            const int c = i / VPER, j = i % VPER;
             const long long r = sm.row[c];
             if (r < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
                 *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
                 continue;
             }
-            cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
-            cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
+            cp_async16(&sm.v[c][j * 16], vb + r * VROW + j * 16);
         }
-        if constexpr (KV_MODE == 1) {
+        if constexpr (KV_MODE == 3) {   // hybrid: only K stages separate scales; V's scales sit in its raw blocks
+            if (t < CHUNK) {
+                const long long r = sm.row[t];
+                if (r >= 0) cp_async8(&sm.ks[t][0], pools.k_scale + r * NSC);
+                else *reinterpret_cast<uint2*>(&sm.ks[t][0]) = make_uint2(0, 0);
+            }
+        } else if constexpr (KV_MODE == 1) {
             if (t < 2 * CHUNK) {
                 const int c = t & (CHUNK - 1);
                 const long long r = sm.row[c];
@@ -296,7 +311,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     // A Q4_0 thread reads both nibbles of the same byte.
     if (t >= HD / 2) return;
     constexpr int Q4_BYTES = QK4_0 / 2;
-    const int d = (KV_MODE == 5 || KV_MODE == 6) ? (t / Q4_BYTES) * QK4_0 + t % Q4_BYTES : 2 * t;
+    const int d = (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) ? (t / Q4_BYTES) * QK4_0 + t % Q4_BYTES : 2 * t;
     float acc[G][2];
 #pragma unroll
     for (int i = 0; i < G; ++i) acc[i][0] = acc[i][1] = 0.0f;
@@ -306,7 +321,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         if constexpr (KV_MODE == 0) {
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
             v0 = f.x; v1 = f.y;
-        } else if constexpr (KV_MODE == 5 || KV_MODE == 6) {
+        } else if constexpr (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) {
             const auto* block = sm.v[c] + (t / Q4_BYTES) * sizeof(block_q4_0);
             const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(block);
             const uint8_t bits = block[sizeof(uint16_t) + t % Q4_BYTES];
@@ -346,7 +361,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
 #pragma unroll
     for (int i = 0; i < G; ++i) {
         float* out = &part_acc[((size_t) slot * G + i) * HD + d];
-        if constexpr (KV_MODE == 5 || KV_MODE == 6) {
+        if constexpr (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) {
             out[0] = acc[i][0];
             out[Q4_BYTES] = acc[i][1];
         } else {
@@ -1373,15 +1388,15 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
         basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported geometry, table or buffers");
         std::exit(1);
     }
-    if (mode != 0 && mode != 1 && mode != 5 && mode != 6) {
-        basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported mode %d (0 fp16, 1 int8, 5 q4_0, 6 nvfp4)", mode);
+    if (mode != 0 && mode != 1 && mode != 3 && mode != 5 && mode != 6) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported mode %d (0 fp16, 1 int8, 3 k8v4, 5 q4_0, 6 nvfp4)", mode);
         std::exit(1);
     }
-    if (rotate_out && mode != 5 && mode != 6) {
-        basalt::log::error("basalt", "qsa_dec_attn_seg: rotate_out is only for the rotated modes 5/6");
+    if (rotate_out && mode != 3 && mode != 5 && mode != 6) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: rotate_out is only for the rotated modes 3/5/6");
         std::exit(1);
     }
-    if (!rotate_out && (mode == 5 || mode == 6) && q_full != nullptr) {
+    if (!rotate_out && (mode == 3 || mode == 5 || mode == 6) && q_full != nullptr) {
         // the merge would read H·o; the gate is a function of the un-rotated value, so it cannot run there
         basalt::log::error("basalt", "qsa_dec_attn_seg: mode %d needs rotate_out to gate in the merge", mode);
         std::exit(1);
@@ -1416,6 +1431,10 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<8>(attn_chunk_v2<6, true>, bytes);
         launch_pdl(attn_chunk_v2<6, true>, grid, dim3(THREADS), bytes, st, a);
+    } else if (mode == 3) {   // K8V4: INT8 unrotated K + rotated Q4_0 V, the merge un-turns the output
+        constexpr size_t bytes = sizeof(ChunkSmem<3>);
+        opt_in<9>(attn_chunk_v2<3, true>, bytes);
+        launch_pdl(attn_chunk_v2<3, true>, grid, dim3(THREADS), bytes, st, a);
     } else if (mode == 5) {   // Q4_0: rotated keys too, its blocks staged the same way
         constexpr size_t bytes = sizeof(ChunkSmem<5>);
         opt_in<7>(attn_chunk_v2<5, true>, bytes);

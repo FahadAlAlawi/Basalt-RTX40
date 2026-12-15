@@ -95,10 +95,10 @@ template <bool FP4>
 __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
                                     const float* __restrict__ kcur, const float* __restrict__ vcur,
-                                    int kv_heads, int head_dim, int page_size, KvHostPools host) {
+                                    int kv_heads, int head_dim, int page_size, KvHostPools host, int side) {
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
-    const bool is_v = blockIdx.z == 1;
+    const bool is_v = side >= 0 ? side != 0 : blockIdx.z == 1;
     const float x = (is_v ? vcur : kcur)[h * head_dim + b * QK4_0 + t];
     uint8_t byte;
     const uint16_t d = FP4 ? fp4_group(x, t, byte) : q4_group(x, t, byte);
@@ -202,28 +202,29 @@ void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
 
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                        const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
-                       const KvHostPools* host, bool fp4) {
+                       const KvHostPools* host, bool fp4, int side) {
     need_256(s, "kv_append_q4");
-    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), 2);
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), side < 0 ? 2 : 1);
     const KvHostPools h = host ? *host : KvHostPools{};
     if (fp4)
         kv_append_q4_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
-            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
+            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h, side);
     else
         kv_append_q4_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
-            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h);
+            k_q4, v_q4, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h, side);
     check("kv_append_q4 launch");
 }
 
 void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T, const float* K,
                   const float* V, const QsaShapes& s, void* stream, const KvHostPools* host, const KvHostPools* stage,
-                  bool fp4) {
+                  bool fp4, int side) {
     if (T <= 0) return;
     need_256(s, "kv_append_q4");
     const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0));
     cudaStream_t cs = (cudaStream_t) stream;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
     for (int is_v = 0; is_v < 2; ++is_v) {
+        if (side >= 0 && is_v != side) continue;
         if (fp4)
             kv_append_q4_batch_kernel<true><<<grid, 32, 0, cs>>>(k_q4, v_q4, page_table, pos0, K, V, (int) s.n_head_kv,
                                                                  (int) s.head_dim, (int) s.page_size, is_v, h, st);
