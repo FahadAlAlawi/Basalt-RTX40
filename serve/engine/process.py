@@ -22,6 +22,7 @@ Protocol (one line each):
     nbytes of raw UTF-8: the engine tokenizes (control literals on; `plain` byte spans are text; pre-tokenizing starts
     afresh at each `cut` byte offset, an encoder's segment boundary) and answers like a GEN, with
     `PT <n> <max_new>` before the first PP line. `clip=1` cuts max_new to the room the context leaves after the prompt.
+    A held prompt or an id continuation also carries `clip=1` when its cap can follow a longer spelling in the cache.
     The slot and batch forms are SGENT and BGENT; the server uses only GENT.
   * held prompts (--batch): `PROMPT <nbytes> [plain=a:b,...] [cut=c,...]` + text (the engine tokenizes) or `PROMPTI [img] <ids>` ->
     `PROMPT <handle> <n>` at once, even while a request runs (or `PROMPT ERR <why>`). `PMATCH <handle>` -> `PMATCH
@@ -123,7 +124,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY, PromptText, kv_room_error, room_error
+from serve.prompt import CLIP_KEY, REPLY_KEY, PromptText, kv_room_error, room_error
 from serve.util import vram
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT, unstamp
@@ -1081,7 +1082,7 @@ class ProcessEngine:
         """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
         config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
         penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
-        keys = ""
+        keys = " clip=1" if sampling.get(CLIP_KEY) else ""
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
@@ -1580,6 +1581,8 @@ class ProcessEngine:
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon,
                           pin_session=False):
         keys = self.sampling_keys(sampling or {})
+        if isinstance(ids, PromptText) and ids.clip:
+            keys += " clip=1"
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
