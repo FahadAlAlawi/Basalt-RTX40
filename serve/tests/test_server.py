@@ -3298,6 +3298,34 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual((msg["reasoning_content"], msg["content"]), (self.engine.THOUGHT, "0" * 600))
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_repeated_thinking_phrase_yields_an_answer(self):
+        self.svc.thinking_cycle_tokens = 256
+        self.engine.THOUGHT = "Let me call the tool now. " * 30
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertTrue(msg["reasoning_content"].startswith(self.engine.THOUGHT[:256]))
+        self.assertLess(len(msg["reasoning_content"]), 300)
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_changing_thoughts_and_repeated_answer_are_preserved(self):
+        self.svc.thinking_cycle_tokens = 128
+        self.engine.THOUGHT = "".join(f"Let me try {i} again. " for i in range(30))
+        self.engine.ANSWER = "abcd" * 100
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["reasoning_content"], self.engine.THOUGHT)
+        self.assertEqual(msg["content"], self.engine.ANSWER)
+
+    def test_thinking_cycles_require_four_repeats_in_one_span(self):
+        from serve.service import _thinking_cycle
+        ids = list(range(80)) * 4
+        self.assertEqual(_thinking_cycle(ids, 240, 128), 0)
+        self.assertEqual(_thinking_cycle(ids, 320, 128), 80)
+        self.assertEqual(_thinking_cycle([1] * 320, 320, 128), 0)
+
     def test_the_loop_safeguard_can_be_turned_off(self):
         self.svc.thinking_loop_tokens = 0
         self.engine.THOUGHT = "Let me see. " + "0" * 400
