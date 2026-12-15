@@ -282,6 +282,8 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return 0;
     PfPart& p = pf_parts[0];
+    // Between parts of one prompt, kv_drain cannot unmap an idle slot while the read holds an expert loan.
+    if (!p.lent.empty()) return 0;
     const basalt::core::OnDevice on(p.dev);
     const int64_t want = serve_loans::one_card_chunks(tokens, read_cap(), true, o.prefill_auto_fit).first;
     const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
