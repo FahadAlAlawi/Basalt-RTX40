@@ -631,8 +631,8 @@ int main(int argc, char** argv) {
     if (a3b_gsq) {   // the pairs of ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B IQ3_XXS file (blk.40, its MTP layer, is not served)
         fmt[0] = {16, 17}; fmt[1] = {16, 21}; fmt[2] = {17, 18}; fmt[3] = {17, 21}; fmt[4] = {17, 22};
         fmt[5] = {18, 18}; fmt[6] = {18, 21}; fmt[7] = {21, 21}; fmt[8] = {21, 22}; fmt[9] = {22, 18};
-        fmt[10] = {22, 21}; fmt[11] = {22, 22}; fmt[12] = {29, 16};
-        auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}; stress_n = 0;
+        fmt[10] = {22, 21}; fmt[11] = {22, 22}; fmt[12] = {29, 16}; fmt[13] = {29, 21};
+        auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}; stress_n = 0;
     } else if (a3b_kq) {   // the pairs of Unsloth's Qwen4-35B-A3B Q4_K_M / Q4_K_XL / Q6_K / Q8_0 files
         fmt[0] = {12, 13}; fmt[1] = {23, 13}; fmt[2] = {12, 14}; fmt[3] = {13, 14}; fmt[4] = {14, 14}; fmt[5] = {8, 8};
         auto_layers = {0, 1, 2, 3, 4, 5}; stress_n = 0;
