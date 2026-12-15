@@ -23,14 +23,15 @@ constexpr int default_vram_reserve_mib(const VramReserveDefault& d, int cards) {
 inline constexpr VramReserveDefault kQwen4expReserve = {
     "qwen4exp", 700, 700,
     "the graphs, the hit scratch and the head, which the expert cache auto-size leaves out of its plan",
-    "700 on Flash-Next, which lowers it to 300 on a card with too few slots"};
+    "700 on Flash-Next, which lowers it to 300 on a small card that fails an allocation, not on a driver that pages"};
 
 /// Qwen4-35B-A3B's shape (kA3bShape) on a driver that fails an allocation past the end of the card.
 inline constexpr VramReserveDefault kQwen4A3bReserve = {
     "qwen4exp-a3b", 544, 544,
     "the graphs, the hit scratch and the head beside an expert cache that already counts what loads after it, where a "
     "full card fails an allocation; a driver that pages device memory keeps qwen4exp's",
-    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots"};
+    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory: a smaller given reserve is raised to 700 "
+    "and the 300 small-card reserve is not used), lowered to 300 on a card that fails an allocation"};
 
 /// The reserve an unset value shrinks to on a card the default leaves too few expert slots (qwen4exp).
 inline constexpr int kQwen4expSmallCardReserveMib = 300;

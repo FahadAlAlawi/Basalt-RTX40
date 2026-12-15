@@ -4,6 +4,7 @@
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -305,13 +306,18 @@ int cache_size(Context& context) {
         // A reserve given on the command line is kept.  No slot at all: the start stops, saying what is short and what
         // makes room.  A card the default reserve leaves that much is sized as before.
         constexpr int kSmallReserveMib = basalt::models::kQwen4expSmallCardReserveMib;
+        // A driver that pages device memory (Windows, WSL2) slides below qwen4exp's default 700 MiB reserve, so the
+        // small-card lowering stops at the platform's pages floor there (700 MiB) instead of going to 300 (issue #24).
+        const int small_reserve = basalt::platform::gpu_memory_pages()
+                                      ? std::max(kSmallReserveMib, basalt::models::kQwen4expReserve.mib)
+                                      : kSmallReserveMib;
         const int64_t min_chunk = o.prefill_auto ? 256 : explicit_loan_floor(o.prefill_chunk);
         const int64_t min_slots = (o.prefill_chunk > 0 && pf_borrow)
             ? ((int64_t) basalt::prefill::Prefill::bytes_needed(g, ss, min_chunk) + blob - 1) / blob + 128 : 1;
-        if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
+        if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > small_reserve) {
             // the largest reserve (in MiB) that still leaves min_slots
             const int64_t fit_mib = ((int64_t) free_b - draft_bind - late_b - min_slots * blob) / (1 << 20) - prefill_mib;
-            if (fit_mib >= kSmallReserveMib) {
+            if (fit_mib >= small_reserve) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 int64_t s2 = ((int64_t) free_b - (((int64_t) (r + prefill_mib) << 20) + draft_bind + late_b)) / blob;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
@@ -325,15 +331,15 @@ int cache_size(Context& context) {
         if (o.expert_cache == 0) {
             // what is short, and what makes room: the numbers a small card picks from
             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
-                                                            : std::min(o.vram_reserve_mib, kSmallReserveMib);
+                                                            : std::min(o.vram_reserve_mib, small_reserve);
             const int64_t need_b = ((at_reserve + prefill_mib) << 20) + draft_bind + late_b + min_slots * blob;
             const int64_t short_mib = std::max<int64_t>(1, (need_b - (int64_t) free_b + (1 << 20) - 1) >> 20);
             const int64_t session_mib =
                 (int64_t) (basalt::core::session_bytes(g, o.max_context, K, 0, multi_gpu ? (*context.split_at)[0] : g.n_layers) >> 20);
             const std::string reserve_tip =
-                o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib
+                o.vram_reserve_given && o.vram_reserve_mib > small_reserve
                     ? ", a smaller --vram-reserve-mib (" + std::to_string(o.vram_reserve_mib) + " now; " +
-                          std::to_string(kSmallReserveMib) + " is enough on a small card)"
+                          std::to_string(small_reserve) + " is enough on a small card)"
                     : std::string();
             basalt::log::error("basalt generate", "no VRAM is left for the expert cache: it needs at least %lld slots "
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
