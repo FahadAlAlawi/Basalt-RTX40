@@ -1,6 +1,6 @@
 # Design: TurboQuant KV formats for Basalt (`--kv turbo2/3/4`)
 
-Status: proposal, T0 study done on CPU (Pi); T1 done on the 4080 PC on captured Qwen4exp keys (below); T2+ pending
+Status: implemented in v0.3.11: `--kv turbo3` (K+V turbo3, 400 B/cell) on Qwen4exp (Qwen3.8-Flash-Next and Qwen4-35B-A3B); T0 CPU study and T1 real-key study below, T2/T3 implemented and verified on the official pack
 Source: arXiv 2504.19874 (TurboQuant, ICLR 2026) via **TheTom/llama-cpp-turboquant** (MIT, 2.4k
 stars, active Nov 2026). Basalt upstream is MIT → license-clean merge. Do NOT take code from
 0xSero/turboquant (GPL-3.0).
@@ -96,7 +96,7 @@ Comparison table, v0.3.10 tiers vs the turbo port (real keys, official pack; byt
 | q4_0 | 576 | 1.83x | 0.0938 | v0.3.10 |
 | K turbo3 + V q4_0 | 488 | 2.16x | 0.1837 | T2 target |
 | K turbo3 + V turbo4 | 464 | 2.28x | 0.1837 | T2 target |
-| K+V turbo3 | 400 | 2.64x | 0.1837 | T2 target |
+| K+V turbo3 | 400 | 2.64x | 0.1837 | v0.3.11 |
 | K+V turbo2 | 272 | 3.88x | 0.3437 | host tier candidate |
 
 Official pack confirmation (same day): `C:\basalt-ada\models\Qwen4-35B-A3B-NVFP4.basalt` (the
@@ -104,6 +104,11 @@ jesdga `main` 32.02 GiB one-copy download, official weights) reproduced the tabl
 displayed precision - post-RoPE turbo3 3.37e-02 / 0.1837, codebook-norot 3.33e-02, fwht+q4_0
 8.79e-03, turbo4 1.79e-02, turbo3@64 3.30e-02; pre-RoPE turbo3 3.46e-02; V turbo3 3.32e-02,
 q4_0 8.65e-03. The conclusions do not depend on the Unbound weights.
+
+Implemented result (v0.3.11, official `Qwen4-35B-A3B-NVFP4.basalt` pack, 262144 context): `--kv turbo3`
+runs at 6026 / 8556 / 8736 tok/s prefill at 8K / 16K / 32K and 178 / 433 / 142 tok/s decode (conv / struct / prose),
+with 1.42 GiB KV (400 B/cell/layer) and KLD 0.0544 on the 5,100-row wikitext check against int8's 0.0293.
+Full A/B table: [Qwen4 guide](../models/qwen4-35b-a3b.md#kv-speed-and-memory-ab-v0310-to-v0311).
 
 Host artifacts (PC scratch, not in the repo): captured rows + t1 study program
 `scratch/turboquant/{capture/, t1_study.cpp, t1_real_keys.txt}`; the parity studies build natively

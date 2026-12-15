@@ -90,7 +90,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | Setting | What it does here |
 | --- | --- |
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
-| `--kv` | `fp16` (default), `int8` (recommended), `nvfp4`, `q4_0`, `k8v4` (streams with `--kv-resident`), `k8v5` (one card). All six measured here on the GSQ-RCO IQ3_XXS pack, 262144 context, `--kv-resident 20480` for the streamed rows, EN 160 tok / AR 120 tok at temperature 0: `fp16` 257 / 234 t/s, `int8` 241 / 172, `nvfp4` 249 / 167, `q4_0` 235 / 172, `k8v4` 241 / 201, `k8v5` 226 / 170. One run each, cache hit 99.4-99.8%; decode follows draft acceptance inside a window, so the rows sit in one speed class. |
+| `--kv` | `fp16` (default), `int8` (recommended), `nvfp4`, `q4_0`, `k8v4` (streams with `--kv-resident`; resident shares batch windows), `k8v5` (one card), `turbo3` (one card; refuses `--kv-resident`). Speed and memory for all seven are in [KV speed and memory A/B](#kv-speed-and-memory-ab-v0310-to-v0311). The six older formats were measured on the GSQ-RCO IQ3_XXS pack, 262144 context, `--kv-resident 20480` for the streamed rows, EN 160 tok / AR 120 tok at temperature 0: `fp16` 257 / 234 t/s, `int8` 241 / 172, `nvfp4` 249 / 167, `q4_0` 235 / 172, `k8v4` 241 / 201, `k8v5` 226 / 170. One run each, cache hit 99.4-99.8%; decode follows draft acceptance inside a window, so the rows sit in one speed class. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default on one card and beside a peer) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
@@ -210,4 +210,20 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
-`--kv-resident N` streams the cache from pinned RAM. With `q4_0` and `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` still takes turns; streamed `k8v4` runs solo windows, because its attention has no shared-window kernel.
+`--kv-resident N` streams the cache from pinned RAM. With `q4_0` and `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Resident `k8v4` also shares batch windows (hybrid segment attention, INT8 K + rotated Q4_0 V); streamed `k8v4` and streamed `fp16` still take turns, because their streamed attention has no shared-window kernel. `k8v5` and `turbo3` refuse `--kv-resident` because every cell stays on the card.
+
+### KV speed and memory A/B (v0.3.10 to v0.3.11)
+
+Official `Qwen4-35B-A3B-NVFP4.basalt` pack, RTX 4080 16 GB, CUDA 13.4.92 build of v0.3.11 against the v0.3.10 release (CUDA 13.0.88). `basalt-bench -p 8192,16384,32768 -t conv,struct,prose -r 2 -o json`, engine flags `--resident-experts --ple-io direct --ram-reserve-mib 5120 --vram-reserve-mib 256 --pool-workers 23 --max-running 1 --max-context 262144`. Each cell is v0.3.10 -> v0.3.11; values are tok/s. KV size is the elastic pool at 262144 cells; expert slots are the planned GPU cache slots (the new build's CUDA 13.4 module leaves about 0.23 GiB less free VRAM, hence ~140 fewer slots with the same KV bytes).
+
+| KV | Bytes/cell/layer | KV at 262144 | P8K | P16K | P32K | Decode conv / struct / prose | Expert slots |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fp16 | 2048 | 5.44 GiB | 8145 -> 8009 | 11781 -> 11785 | 11736 -> 11721 | 183/495/165 -> 186/496/155 | 6671 -> 6531 |
+| int8 | 1056 | 3.01 GiB | 8064 -> 8079 | 11954 -> 11984 | 11931 -> 11929 | 195/516/165 -> 199/524/152 | 6693 -> 6553 |
+| q4_0 | 576 | 1.85 GiB | 6893 -> 7855 | 9992 -> 11924 | 10005 -> 12024 | 187/509/159 -> 191/511/156 | 6704 -> 6564 |
+| nvfp4 | 576 | 1.85 GiB | 7833 -> 7836 | 11756 -> 11777 | 11838 -> 11861 | 192/517/152 -> 192/512/155 | 6704 -> 6564 |
+| k8v4 | 816 | 2.44 GiB | 5819 -> 7858 | 8209 -> 11954 | 8356 -> 12058 | 183/482/153 -> 185/480/151 | 6699 -> 6558 |
+| k8v5 | 928 | 2.71 GiB | 6584 -> 7742 | 9303 -> 11621 | 9299 -> 11701 | 179/478/155 -> 181/478/146 | 6696 -> 6556 |
+| turbo3 | 400 | 1.42 GiB | 6026 | 8556 | 8736 | 178/433/142 | 6570 |
+
+q4_0, k8v4 and k8v5 prefill now join int8 and nvfp4 in the same class; k8v4 resident also uses batch windows. Decode is within run noise across formats except turbo3, which is slower on structured and prose turns. Peak VRAM is 15054-15060 MiB for every format in both builds. The int8 row is a repeated run: its first-run decode outlier (204/179 conv) did not reproduce.

@@ -33,7 +33,7 @@ The original Basalt project targets NVIDIA Blackwell GPUs. This fork brings its 
 
 - **Dedicated RTX 40-Series support** - Built specifically for Ada Lovelace GPUs (`sm_89`).
 - **Current model packs** - Loads modern model packs, including the 0.7.0+ layout with `dense_i8` projections, an int8 head, and FP8 hyper-connections.
-- **Six KV cache formats** - `fp16`, `int8`, `nvfp4`, `q4_0`, `k8v4` and `k8v5`, with `--kv-resident` streaming at long context (`k8v4` included since v0.3.7).
+- **Seven KV cache formats** - `fp16`, `int8`, `nvfp4`, `q4_0`, `k8v4`, `k8v5` and `turbo3`, with `--kv-resident` streaming at long context (`k8v4` included since v0.3.7; resident `k8v4` shares batch windows; `k8v5` and `turbo3` stay on the card).
 - **High-performance inference** - Optimized CUDA execution and speculative decoding for faster generation.
 - **Beyond VRAM limitations** - Utilize GPU VRAM, system RAM, and supported storage-backed memory tiers to run models larger than available graphics memory.
 - **Efficient MoE execution** - Optimized expert handling and memory management for Mixture-of-Experts models.
