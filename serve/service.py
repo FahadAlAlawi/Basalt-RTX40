@@ -102,6 +102,19 @@ class RamShort(ValueError):
                          f"{'the ' if floor else ''}{keep_mib} MiB {'floor ' if floor else ''}to keep")
 
 
+def _thinking_cycle(ids, span, limit):
+    """Width of an exact repeating suffix within this reasoning span, or zero."""
+    if span < max(limit, 64) or span % 16:
+        return 0
+    for width in range(2, min(128, span // 4) + 1):
+        if ids[-width - 1] != ids[-1]:
+            continue
+        size = max(limit, 64, 4 * width)
+        if ids[-size:-width] == ids[width - size:] and len(set(ids[-width:])) > 1:
+            return width
+    return 0
+
+
 class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
@@ -292,6 +305,7 @@ class Service:
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
+        self.thinking_cycle_tokens = 0
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
@@ -1907,6 +1921,7 @@ class Service:
                     closed_early = False                # the thinking was already closed once
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
+                    think_span = 0
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
                     think_fences, think_fence_carry = 0, ""  # ``` fences counted across token boundaries in reasoning
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
@@ -2035,8 +2050,9 @@ class Service:
                                 if parser.state == "reasoning":
                                     run_n = run_n + 1 if t == run_id else 1
                                     run_id = t
+                                    think_span += 1
                                 else:
-                                    run_n = 0
+                                    run_n = think_span = 0
                                 thinking_n += parser.state == "reasoning"
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -2083,6 +2099,10 @@ class Service:
                                     think_fence_carry = rem_f[-2:] if rem_f.endswith("`") else ""
                                     if (think_fences // 2) >= self.thinking_max_codeblocks and (think_fences % 2) == 0:
                                         think_stagnated = f"completed {think_fences // 2} code blocks"
+                                if self.thinking_cycle_tokens and not think_stagnated and think_span:
+                                    width = _thinking_cycle(raw_ids, think_span, self.thinking_cycle_tokens)
+                                    if width:
+                                        think_stagnated = f"repeated a {width}-token cycle"
                                 if (((self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens) or think_stagnated)
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
