@@ -239,11 +239,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     bool multi_gpu = split_mode && !split_same;
     constexpr int kPairMib0 = serve::kPipeReserveMib, kPairMibLater = 160;
     {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
-        // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
-        const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
+        // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's).  On a driver that
+        // pages device memory a reserve below qwen4exp's 700 MiB lets WDDM move decode allocations to host memory
+        // (the window_gpu gaps and PCIe traffic of issue #24), so the floor is that 700 MiB there.
+        const bool pages = basalt::platform::gpu_memory_pages();
+        const bool a3b_default = a3b_pack && !pages;
+        const int reserve_floor = pages ? std::max(vram_floor_mib(), basalt::models::kQwen4expReserve.mib)
+                                        : vram_floor_mib();
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
             o.vram_reserve_given, o.vram_reserve_mib,
-            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
+            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, reserve_floor);
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }
