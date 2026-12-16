@@ -221,6 +221,21 @@ def remote_reason(client_address, headers) -> str:
     return ""
 
 
+def loopback_request(client_address, headers) -> bool:
+    """A request from this machine with no proxy in front of it: a loopback peer, no forwarding header and one
+    Host only a client of this machine sends. The local half of remote_reason without its Origin rule: the
+    server's own page is a client of its own machine too."""
+    if not loopback_peer(peer_of(client_address)):
+        return False
+    if headers is None or headers.defects or headers.get_payload():
+        return False
+    names = [k.lower().replace("_", "-") for k in headers.keys()]
+    if any(n in FORWARDING_HEADERS or n.startswith(FORWARDING_PREFIXES) for n in names):
+        return False
+    hosts = headers.get_all("Host") or []
+    return len(hosts) == 1 and _loopback_host(hosts[0])
+
+
 def origins_of(value, key: str, wildcard: bool) -> list[str]:
     """An origin or list of origins (scheme://host[:port], no path); "*" only when `wildcard`; a bad entry raises."""
     if value is None or value == "" or value == []:
