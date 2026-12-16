@@ -81,14 +81,14 @@ class ShutdownGate(unittest.TestCase):
     def test_a_loopback_client_stops_the_server(self):
         code, body = self.post()
         self.assertEqual((code, body), (200, {"status": "stopping"}))
-        self.assertTrue(self.stop.is_set())
+        self.assertTrue(self.stop.wait(5), "POST /shutdown did not set the stop event")
 
     def test_a_configured_key_lets_a_remote_client_stop_it(self):
         self.svc.api_key = "s3cret"
         with mock.patch("serve.handler.loopback_request", return_value=False):
             code, _ = self.post({"Authorization": "Bearer s3cret"})
         self.assertEqual(code, 200)
-        self.assertTrue(self.stop.is_set())
+        self.assertTrue(self.stop.wait(5), "POST /shutdown did not set the stop event")
 
 
 if __name__ == "__main__":
