@@ -792,7 +792,7 @@ class Page(Base):
 
     def test_the_page_posts_routes_and_reads_values_the_server_has(self):
         picker, unload = (TOPBAR_JS.split(f"function {f}")[1].split("\n  }\n")[0] for f in ("modelPop", "unloadView"))
-        self.assertEqual(set(re.findall(r'control\("([^"]+)"', TOPBAR_JS)), {"v1/load", "v1/unload"})
+        self.assertEqual(set(re.findall(r'control\("([^"]+)"', TOPBAR_JS)), {"v1/load", "v1/unload", "shutdown"})
         self.engines["B"].fail = "boom"
         self.assertEqual(self.post("/v1/load", {"model": "B"})[0], 503)
         seen = {self.status("A"), self.status("B")}             # unloaded, failed
