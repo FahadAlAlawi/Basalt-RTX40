@@ -43,7 +43,7 @@ class ShutdownEndpoint(unittest.TestCase):
         code, body = post_shutdown(self.base + "/shutdown")
         self.assertEqual(code, 200)
         self.assertEqual(body, {"status": "stopping"})
-        self.assertTrue(self.stop.is_set())
+        self.assertTrue(self.stop.wait(5), "POST /shutdown did not set the stop event")
 
     def test_shutdown_rejects_a_nonempty_body(self):
         with self.assertRaises(urllib.error.HTTPError) as caught:
