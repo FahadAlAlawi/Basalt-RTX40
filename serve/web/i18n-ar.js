@@ -299,7 +299,7 @@ window.BASALT_LOCALES.ar = {
   "ui.stopping": "جارٍ الإيقاف…",
   "ui.stopFailed": "فشل الإيقاف",
   "ui.stoppedTitle": "تم إيقاف الخادم",
-  "ui.stoppedNote": "انتهت عملية serve وتم تحرير GPU. شغّلها من جديد ثم أعد تحميل هذه الصفحة.",
+  "ui.stoppedNote": "توقّف خادم serve وتم تحرير GPU. أعد تشغيل الخادم بالطريقة المعتادة ثم أعد تحميل هذه الصفحة.",
   "ui.sleepFailed": "فشل السكون",
   "ui.wakeFailed": "فشل الإيقاظ",
   "topbar.unloadAsk": "تفريغ؟",
