@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "it", "ru", "tr", "zh"]);
+assert.deepEqual(codes, ["ar", "en", "es", "it", "ru", "tr", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "it", "ru", "tr", "zh"]) {
+for (const code of ["ar", "es", "it", "ru", "tr", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
