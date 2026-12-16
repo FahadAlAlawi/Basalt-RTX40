@@ -366,7 +366,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                     bk::moe_plan(ids_ + (size_t) r0 * k, rb, k, NE, blobs, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, st);
                     bk::native_expert_grouped(L, ex_ptr_, ex_start_, ex_ng_, ex_dst_, ex_tok_, std::min(pb, NE), pb,
                                               (const uint8_t*) xq_ + (size_t) r0 * (E / 32) * 36, ex_scr_,
-                                              ex_ + (size_t) r0 * E, st);
+                                              ex_ + (size_t) r0 * k * E, st);   // a row is one token's k pairs: k * E floats
                 }
             }
             if (staging_) {   // the buffer is free for the layer after the next
