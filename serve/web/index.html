@@ -125,5 +125,14 @@
   <span class="tot mon-keys"><b>j</b> <b>k</b> <span data-i18n="static.monitor.move">move</span> · <b>1</b>–<b>4</b> <span data-i18n="static.monitor.tabs">tabs</span> · <b>c</b> <span data-i18n="static.monitor.copyHint">copy</span></span>
 </footer>
 
+
+<!-- shown after POST /shutdown answered (topbar.js): nothing left to reconnect until the server starts again -->
+<div class="stopped" id="stopped" role="alert" hidden>
+  <div class="sbox">
+    <div class="sic"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/></svg></div>
+    <h2 data-i18n="ui.stoppedTitle">Server stopped</h2>
+    <p data-i18n="ui.stoppedNote">The serve process exited and released the GPU. Start it again with your launcher, then reload this page.</p>
+  </div>
+</div>
 </body>
 </html>

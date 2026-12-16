@@ -75,6 +75,7 @@ const BTBar = (function () {
     sleep: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`,
     wake: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.8"/><path d="M8 1.5v1.8M8 12.7v1.8M1.5 8h1.8M12.7 8h1.8M3.4 3.4l1.3 1.3M11.3 11.3l1.3 1.3M3.4 12.6l1.3-1.3M11.3 4.7l1.3-1.3"/></svg>`,
     power: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v5.5"/><path d="M4.6 4.2a5 5 0 1 0 6.8 0"/></svg>`,
+    stop: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><rect x="4.5" y="4.5" width="7" height="7" rx="1.5"/></svg>`,
     alert: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.8v3.8M8 11v.2"/></svg>`,
     eye: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1.5"/><circle cx="8.5" cy="10" r="1.5"/><path d="m4 17 5-4 4 3 3-2.5 4 3.5"/></svg>`,   // the landing page's Images icon
     film: `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="1.5"/><path d="m16 10.5 5-3v9l-5-3z"/></svg>`,   // and its Video icon
@@ -83,22 +84,30 @@ const BTBar = (function () {
   };
 
   let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
-  let open = null, confirm = false, copied = false, confirmTimer = 0, copyTimer = 0;
+  let open = null, confirm = false, confirmStop = false, copied = false, confirmTimer = 0, stopTimer = 0, copyTimer = 0;
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
   const ACT = () => ({ "v1/load": [t("ui.loadingEllipsis"), t("ui.loadFailed")], "v1/unload": [t("ui.unloading"), t("ui.unloadFailed")],
-                       "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")] });
+                       "sleep": [t("ui.goingToSleep"), t("ui.sleepFailed")], "wake": [t("ui.wakingUp"), t("ui.wakeFailed")],
+                       "shutdown": [t("ui.stopping"), t("ui.stopFailed")] });
+
+  // POST /shutdown answered: the server is leaving, so cover the page; no stale figure may read as live
+  function stopScreen() {
+    const el = document.getElementById("stopped");
+    if (el) el.hidden = false;
+  }
 
   function control(path, id) {
     if (pending) return;
     const p = pending = { path, id, ok: false };
     render();
     fetch(path, { method: "POST", headers: { "Content-Type": "application/json", ...(key() ? { Authorization: `Bearer ${key()}` } : {}) },
-                  body: JSON.stringify(path === "sleep" || path === "wake" ? {} : { model: id }) })   // sleep and wake take the loaded model
+                  body: JSON.stringify(path === "sleep" || path === "wake" || path === "shutdown" ? {} : { model: id }) })   // control posts take no model but load
       .then(async r => {
         if (!r.ok) throw new Error(await r.json().then(j => (j.error || {}).message, () => null) || `HTTP ${r.status}`);
         p.ok = true;           // the next reading of the models list settles it
+        if (path === "shutdown") stopScreen();
       })
       .catch(e => { if (pending === p) pending = null; failed = { path, message: e.message, until: Date.now() + 8000 }; render(); });
   }
@@ -227,6 +236,12 @@ const BTBar = (function () {
     }
     const sv = v.off ? { hidden: true } : sleepView(v.models, v.live);
     if (!sv.hidden) un = `${un || '<div class="hr"></div>'}<button type="button" class="mi un" data-k="s:${sv.act}" data-act="${sv.act}"${sv.disabled ? " disabled" : ""} title="${esc(sv.title)}">${ICO[sv.act]}<span class="tx">${esc(sv.label)}</span></button>`;
+    if (!v.off) {
+      const stop = confirmStop
+        ? `<div class="mi stop cf1" data-k="x:ask">${ICO.stop}<span class="tx">${esc(t("topbar.stopAsk"))}</span><button type="button" class="ckb" data-k="x:ok" data-act="stop" aria-label="${esc(t("topbar.stopConfirm"))}" title="${esc(t("topbar.stopConfirm"))}">${ICO.check}</button></div>`
+        : `<button type="button" class="mi stop" data-k="x:ask" data-act="askStop">${ICO.stop}<span class="tx">${esc(t("topbar.stopServer"))}</span></button>`;
+      un = un + (un ? '<div class="hr"></div>' : "") + stop;
+    }
     return pp(" r", `<div class="lab">${esc(t("topbar.address"))}</div><div class="fld"><span>${esc(location.host)}</span>`
       + `<button type="button" data-k="copy" data-act="copy" class="${copied ? "ok" : ""}" aria-label="${esc(t("topbar.copyAddress"))}" title="${esc(t("topbar.copyAddress"))}">${copied ? ICO.check : ICO.copy}</button></div>`
       + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}${un}`, t("topbar.menu"));
@@ -266,7 +281,7 @@ const BTBar = (function () {
     top.innerHTML = h;
     if (was) { const el = top.querySelector(`[data-k="${CSS.escape(was)}"]`); if (el && !el.disabled) el.focus(); }
   }
-  function closeAll() { if (open || confirm) { open = null; confirm = false; clearTimeout(confirmTimer); render(); } }
+  function closeAll() { if (open || confirm || confirmStop) { open = null; confirm = false; confirmStop = false; clearTimeout(confirmTimer); clearTimeout(stopTimer); render(); } }
 
   function copyText(text) {
     return (async () => {
@@ -283,12 +298,12 @@ const BTBar = (function () {
     const el = e.target.closest("[data-dd],[data-model],[data-lang],[data-act]");
     if (!el) { if (!e.target.closest(".pp")) closeAll(); return; }
     if (el.getAttribute("aria-disabled") === "true" || el.disabled) return;
-    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; confirm = false; clearTimeout(confirmTimer); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp .mi:not(:disabled)"); if (f) f.focus(); } return; }
+    if (el.dataset.dd) { open = open === el.dataset.dd ? null : el.dataset.dd; confirm = false; confirmStop = false; clearTimeout(confirmTimer); clearTimeout(stopTimer); render(); if (open) { const f = top.querySelector(".pp [aria-checked=true]:not(:disabled), .pp .mi:not(:disabled)"); if (f) f.focus(); } return; }
     if (el.dataset.model) { open = null; render(); control("v1/load", el.dataset.model); return; }
     // a language pick closes the menu like any other pick; the switch then redraws the console in place
     if (el.dataset.lang) { open = null; BTI18N.setLang(el.dataset.lang); render(); return; }
     const a = el.dataset.act;
-    if (a === "ask") { confirm = true; clearTimeout(confirmTimer); confirmTimer = setTimeout(() => { confirm = false; render(); }, 3000); render(); const f = top.querySelector('[data-k="u:ok"]'); if (f) f.focus(); }
+    if (a === "ask") { confirm = true; confirmStop = false; clearTimeout(stopTimer); clearTimeout(confirmTimer); confirmTimer = setTimeout(() => { confirm = false; render(); }, 3000); render(); const f = top.querySelector('[data-k="u:ok"]'); if (f) f.focus(); }
     else if (a === "unload") {
       const u = M ? unloadView(M.models || [], M.live || {}) : { hidden: true };
       confirm = false; clearTimeout(confirmTimer); open = null; render();
@@ -299,6 +314,8 @@ const BTBar = (function () {
       open = null; render();
       if (!sv.hidden && !sv.disabled && sv.act === a) control(a, "");
     }
+    else if (a === "askStop") { confirmStop = true; confirm = false; clearTimeout(confirmTimer); clearTimeout(stopTimer); stopTimer = setTimeout(() => { confirmStop = false; render(); }, 3000); render(); const f = top.querySelector('[data-k="x:ok"]'); if (f) f.focus(); }
+    else if (a === "stop") { confirmStop = false; clearTimeout(stopTimer); open = null; render(); control("shutdown", null); }
     else if (a === "copy") {
       copyText(location.host).then(ok => { if (!ok) return; copied = true; render(); clearTimeout(copyTimer); copyTimer = setTimeout(() => { copied = false; render(); }, 1500); });
     }

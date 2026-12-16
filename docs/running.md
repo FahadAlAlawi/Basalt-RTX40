@@ -253,7 +253,7 @@ Send an empty JSON object (`{}`), with `Content-Type: application/json` and the 
 same-origin/trusted-origin checks as `/load`. `200 {"status": "stopping"}` confirms the request, and the server then
 takes Ctrl+C's own exit path: the router stops, every engine gets its QUIT and is joined, and the process ends with
 `[server] stopped` - the same graceful stop a console Ctrl+C or a SIGTERM produces, so no engine outlives the server.
-A non-empty body is a `400`. Unlike `/sleep`, this ends the process: VRAM, RAM and the listening socket all go with it.
+A non-empty body is a `400`. Unlike `/sleep`, this ends the process: VRAM, RAM and the listening socket all go with it. Without a configured API key, `/shutdown` answers only a loopback client (a request from this machine, with a loopback `Host` and no forwarding header): a client that can reach the port from elsewhere cannot end the server. The web console's `...` menu offers the same control as **Stop server**, behind a confirmation click; the page then shows a stopped screen.
 
 ## Lending VRAM: `POST /v1/vram`
 

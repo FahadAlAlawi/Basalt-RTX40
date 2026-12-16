@@ -34,7 +34,8 @@ from serve.frontend import anthropic_to_messages, forced_call, openai_to_message
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import CTX_SLACK, PromptText, primed
-from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
+from serve.security import (host_allowed, host_names_for, key_matches, loopback_request, origin_allowed, peer_of,
+                           remote_reason)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
 from serve.router import POOL_PREFIX_CHARS, Router
@@ -679,6 +680,11 @@ def make_handler(target: Service | Router):
             # own page and JSON only before reading any body: a form POST from any site must not control the server
             own_what = OWN_PAGE_ROUTES.get(path)
             if own_what is not None and not self._own_page(own_what):
+                return
+            # Without an API key /shutdown answers only this machine: any client that can reach the port could
+            # otherwise end the process, and nothing could start it again remotely.
+            if path == "/shutdown" and not shared.api_key and not loopback_request(self.client_address, self.headers):
+                self._json(403, {"error": {"message": "/shutdown needs the configured API key unless the request comes from this machine (loopback)"}})
                 return
             if path in ("/unload", "/load", "/api/monitor/clear") and not self._control_body():
                 return
