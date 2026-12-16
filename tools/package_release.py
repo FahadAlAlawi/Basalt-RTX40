@@ -7,8 +7,9 @@ the requirements, the licences and the docs. No CUDA libraries and no Python env
 
     python tools/package_release.py --tag Basalt-RTX40-v0.1.0 --platform linux-x64 [--root DIR] [--out DIR]
 
-This line's tags are `Basalt-RTX40-v<major>.<minor>.<patch>` and must equal `version-rtx40.txt` (the string the
-binaries report); the archive is `basalt-rtx40-v<major>.<minor>.<patch>-<platform>`. An older upstream-style tag
+This line's tags are `Basalt-RTX40-v<major>.<minor>.<patch>` (an optional pre-release suffix such as `-beta.1` is
+allowed) and must equal `version-rtx40.txt` (the string the binaries report); the archive is
+`basalt-rtx40-v<major>.<minor>.<patch>[-<suffix>]-<platform>`. An older upstream-style tag
 (`v0.3.1`, `v0.5.7-rtx40.0.3`) still packs as `basalt-<tag>-<platform>` against project()'s version.
 
 Prints the archive's path.
@@ -23,7 +24,7 @@ import zipfile
 from pathlib import Path
 
 EXECUTABLES = ("basalt", "basalt-bench", "basalt-vision")
-RTX40_TAG = re.compile(r"Basalt-RTX40-(v\d+\.\d+\.\d+)")        # this line's releases
+RTX40_TAG = re.compile(r"Basalt-RTX40-(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)")   # this line's releases, optional -pre-release suffix
 LEGACY_TAG = re.compile(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?")     # upstream-style tags from before the RTX40 names
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py",
          "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py")   # the converter's own imports
