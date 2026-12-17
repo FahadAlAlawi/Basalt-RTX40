@@ -97,9 +97,13 @@ int run() {
     // (a complement allocated through host VMM is page-locked by construction; the range-backed path is the one that
     // must stay unpinned until the reads have landed)
     LoadPlan reads;
-    require(src.plan_cache_complement(reads, cache, err, true, {}, -1, 0), err);
-    require(src.complement_allocation_pinned() ||
-                (src.pinned_bytes() == 0 && src.locked_bytes() == 0 && !registered(src.blob(0, held))),
+    // Back one prompt-loan slot in RAM as well. Its separate file read must count even though the GPU copy is filled.
+    require(src.plan_cache_complement(reads, cache, err, true, {}, cache.slots() - 1, 0), err);
+    require(src.resident_lent_slots() == 1, "one prompt-loan slot is backed in RAM");
+    require(reads.counted() == (uint64_t) (layers * (experts - held) + 1) * blob,
+            "the bar counts every expert the complement reads, including the prompt-loan copy");
+    require(src.pinned_bytes() == 0 && src.locked_bytes() == 0 &&
+                (src.complement_allocation_pinned() || !registered(src.blob(0, held))),
             "pinned before its reads");
     require(src.complement_allocation_pinned() || src.pin_pending() > 0, "the registration after the reads is pending");
     Loader loader;
