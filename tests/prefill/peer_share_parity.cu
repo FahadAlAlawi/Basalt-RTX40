@@ -390,7 +390,7 @@ int main() {
             d.launch_rows = 2048;
             basalt::prefill::PeerShare share;
             std::string err;
-            if (!share.open(0, 1, d, err)) throw std::runtime_error(err);
+            if (!share.open(0, peer_dev, d, err)) throw std::runtime_error(err);
             basalt::prefill::PeerShare::Layer Lz = L;
             Lz.zero_copy = (mmq::read_past_bytes(kGu, N) == 0 && mmq::read_past_bytes(kDown, FF) == 0);
             cudaEvent_t a, b;
