@@ -9,7 +9,8 @@
 //   3. no call overflowed, and the hit/miss counters add up;
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool;
 //   5. that ring saved back (kv_ring_save) over a second host copy gives the first's bytes.
-// INT8, FP16 and Q4_0 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
+// INT8, FP16, Q4_0, NVFP4 pools and the hybrid K8V4 (INT8 K + rotated Q4_0 V). Then the batch windows' form,
+// kv_stream_resolve_seg (run_segments).
 //
 //     build/kv_stream_parity [--bench]
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -34,6 +35,14 @@
 namespace k = basalt::kernels;
 
 namespace {
+// The test's own code for NVFP4: the same packed 18-byte 4-bit block layout as Q4_0, with the E4M3 scales and E2M1
+// codes (kv_q4.hpp), selected per pool and per append by the `fp4` flag and by attention mode 6.  `k::kKvQ4` stays the
+// fork's Q4_0 format (mode 5): both live in one pool layout, so the engine's KvFormat is kKvQ4 for either.
+constexpr int kNvfp4 = 5;   // outside k::KvFormat (kKvF16..kKvHybrid = 0..4)
+inline bool q4_packed(int fmt) { return fmt == k::kKvQ4 || fmt == kNvfp4; }
+inline bool fp4_packed(int fmt) { return fmt == kNvfp4; }
+inline int engine_fmt(int fmt) { return fmt == kNvfp4 ? k::kKvQ4 : fmt; }   // the fmt the engine's pool helpers take
+
 int g_fail = 0;
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
@@ -55,14 +64,16 @@ template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the dev
 
 struct Pools {   // one K/V pool set of `pages` pages
     k::KvHostPools p;   // reused as a plain pointer bundle
+    bool fp4 = false;   // the packed 4-bit pools hold NVFP4 blocks (else Q4_0 blocks)
     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
+        fp4 = fp4_packed(fmt);
         if (fmt == k::kKvHybrid) {
             p.k_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
             p.k_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
             const size_t qb = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
             p.v_q4 = host ? halloc<uint8_t>(qb) : dalloc<uint8_t>(qb);
-        } else if (fmt == k::kKvQ4) {
+        } else if (q4_packed(fmt)) {
             const size_t b = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
             p.k_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
             p.v_q4 = host ? halloc<uint8_t>(b) : dalloc<uint8_t>(b);
@@ -80,6 +91,7 @@ struct Pools {   // one K/V pool set of `pages` pages
         k::QsaAttnPools a;
         a.k_pool = p.k_pool; a.v_pool = p.v_pool; a.k_q = p.k_q; a.v_q = p.v_q; a.k_scale = p.k_scale;
         a.v_scale = p.v_scale; a.k_q4 = p.k_q4; a.v_q4 = p.v_q4; a.page_table = table;
+        a.kv_fp4 = fp4 && p.k_q4 != nullptr;   // the packed pool holds NVFP4 blocks
         return a;
     }
 };
@@ -92,7 +104,8 @@ void append(const Pools& pl, const int32_t* table, const int32_t* step, const fl
         k::kv_append_q8_step(pl.p.k_q, pl.p.k_q, pl.p.k_scale, pl.p.k_scale, table, step, kc, kc, s, nullptr,
                              host ? &hk : nullptr);
         k::kv_append_q4_step(pl.p.v_q4, pl.p.v_q4, table, step, vc, vc, s, nullptr, host ? &hv : nullptr);
-    } else if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host);
+    } else if (q4_packed(fmt))
+        k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host, fp4_packed(fmt));
     else if (fmt == k::kKvInt8) k::kv_append_q8_step(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, step, kc, vc, s, nullptr, host);
     else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host);
 }
@@ -136,7 +149,7 @@ std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, cons
                 {host_of(x.p.k_scale), host_of(y.p.k_scale), sc},
                 {host_of(x.p.v_q4), host_of(y.p.v_q4), q4}};
     }
-    if (fmt == k::kKvQ4) {
+    if (q4_packed(fmt)) {
         const size_t n = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
         return {{host_of(x.p.k_q4), host_of(y.p.k_q4), n}, {host_of(x.p.v_q4), host_of(y.p.v_q4), n}};
     }
@@ -150,7 +163,10 @@ std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, cons
 }
 
 bool run(int fmt) {
-    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
+    const char* name = fmt == k::kKvHybrid ? "k8v4"
+                     : fmt == k::kKvQ4 ? "q4_0"
+                     : fmt == kNvfp4 ? "nvfp4"
+                     : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
@@ -218,7 +234,7 @@ bool run(int fmt) {
         ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
         ck(cudaMemcpy(q, hq.data(), hq.size() * 4, cudaMemcpyHostToDevice), "q");
         k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, n_q, nullptr);
-        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, n_q, cap, s, nullptr);
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, engine_fmt(fmt), ids, steps, n_q, cap, s, nullptr);
         k::qsa_decode_attn_batch(q, slots.attn(m.page_table), ids, steps, cap, s, scratch, out_str, n_q, nullptr);
         ck(cudaDeviceSynchronize(), "batch");
         ck(cudaMemcpy(a.data(), out_ref, (size_t) n_q * NH * D * 4, cudaMemcpyDeviceToHost), "a");
@@ -236,13 +252,11 @@ bool run(int fmt) {
         // the map inverts itself
         ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
         ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
-        int64_t resident = 0;
         for (int64_t bk = 0; bk < n_blocks; ++bk) {
             if (pt[bk] < -1 || pt[bk] >= n_slots || (pt[bk] >= 0 && sb[pt[bk]] != bk)) {
                 if (bad++ < 5) std::fprintf(stderr, "  map broken at block %lld (table %d)\n", (long long) bk, pt[bk]);
                 break;
             }
-            resident += pt[bk] >= 0;
         }
         for (int64_t sl = 0; sl < n_slots; ++sl)
             if (sb[sl] >= 0 && pt[sb[sl]] != sl) { if (bad++ < 5) std::fprintf(stderr, "  slot %lld not in the table\n", (long long) sl); break; }
@@ -261,7 +275,7 @@ bool run(int fmt) {
         ring.alloc(R, s, fmt, false);
         int32_t* rt = dalloc<int32_t>(n_blocks);
         k::kv_ring_table(rt, n_blocks, R, nullptr);
-        k::kv_ring_restore(ring.attn(rt), host.p, fmt, b0, b1, R, s, nullptr);
+        k::kv_ring_restore(ring.attn(rt), host.p, engine_fmt(fmt), b0, b1, R, s, nullptr);
         const int64_t width = cap;
         std::vector<int32_t> hids((size_t) cap), hst = {(int32_t) (N - 1), (int32_t) N, (int32_t) (N / 4), (int32_t) width};
         for (int64_t i = 0; i < width; ++i) hids[i] = (int32_t) (N - width + i);   // the window's last cells
@@ -278,7 +292,7 @@ bool run(int fmt) {
         // 5. the ring saved back over a second host copy: blocks [b0, b1) byte-equal to the first's (on the CPU)
         Pools back;
         back.alloc(n_blocks, s, fmt, true);
-        k::kv_ring_save(ring.attn(rt), back.p, fmt, b0, b1, R, s, nullptr);
+        k::kv_ring_save(ring.attn(rt), back.p, engine_fmt(fmt), b0, b1, R, s, nullptr);
         ck(cudaDeviceSynchronize(), "ring save");
         bool same = true;
         for (const auto& [x, y, len] : host_arrays(host, back, fmt, s))
@@ -304,18 +318,18 @@ bool run(int fmt) {
 // --bench: the segment resolve against one solo resolve per slot, in steady state and cold (every block missing).
 bool run_segments(bool bench, int fmt) {
     const int NS = 4, RESIDENT = NS - 1;
-    const char* fname = fmt == k::kKvQ4 ? "q4_0" : "int8";
-    const int mode = fmt == k::kKvQ4 ? 5 : 1;   // the segment attention's K/V mode code
+    const char* fname = fmt == kNvfp4 ? "nvfp4" : fmt == k::kKvQ4 ? "q4_0" : "int8";
+    const int mode = fmt == kNvfp4 ? 6 : fmt == k::kKvQ4 ? 5 : 1;   // the segment attention's K/V mode code
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 24000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAXR = k::kQsaSegMaxRows;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     const size_t codes = (size_t) (H * s.page_size * D), scales = (size_t) (H * s.page_size * (D / k::KV_Q8_GROUP) * 2);
     const size_t q4_len = (size_t) (H * s.page_size) * k::kv_q4_bytes_per_head((int) s.head_dim);
-    const int NR = fmt == k::kKvQ4 ? 2 : 4;   // the pool arrays of the format
-    const size_t run_len[4] = {fmt == k::kKvQ4 ? q4_len : codes, fmt == k::kKvQ4 ? q4_len : codes, scales, scales};
+    const int NR = q4_packed(fmt) ? 2 : 4;   // the pool arrays of the format
+    const size_t run_len[4] = {q4_packed(fmt) ? q4_len : codes, q4_packed(fmt) ? q4_len : codes, scales, scales};
     auto arrays = [&](const k::KvHostPools& p) {   // the format's arrays, in run_len's order
-        return fmt == k::kKvQ4 ? std::array<const void*, 4>{p.k_q4, p.v_q4, nullptr, nullptr}
+        return q4_packed(fmt) ? std::array<const void*, 4>{p.k_q4, p.v_q4, nullptr, nullptr}
                                : std::array<const void*, 4>{p.k_q, p.v_q, p.k_scale, p.v_scale};
     };
     std::mt19937 rng(91);
@@ -340,7 +354,7 @@ bool run_segments(bool bench, int fmt) {
     auto seg_slot = [](const Pools& p, int32_t* table) {
         k::QsaSegSlot e;
         e.k_q = p.p.k_q; e.v_q = p.p.v_q; e.k_scale = p.p.k_scale; e.v_scale = p.p.v_scale; e.page_table = table;
-        e.k_q4 = p.p.k_q4; e.v_q4 = p.p.v_q4;
+        e.k_q4 = p.p.k_q4; e.v_q4 = p.p.v_q4; e.kv_fp4 = p.fp4;
         return e;
     };
     std::vector<Pools> ref(NS), pool(NS), twin(NS), host(NS);
@@ -430,7 +444,7 @@ bool run_segments(bool bench, int fmt) {
     auto solo = [&](int j) {   // segment j through the current kernel, on its slot's twin
         const k::QsaSeg& g = segs[(size_t) j];
         if (g.slot == RESIDENT) return;
-        k::kv_stream_resolve(tmaps[g.slot], twin[g.slot].attn(tmaps[g.slot].page_table), host[g.slot].p, fmt,
+        k::kv_stream_resolve(tmaps[g.slot], twin[g.slot].attn(tmaps[g.slot].page_table), host[g.slot].p, engine_fmt(fmt),
                              ids + (size_t) g.first * cap, steps + (size_t) g.first * 4, g.len, cap, s, nullptr);
     };
     auto solo_attn = [&](int j, float* out) {   // segment j's rows through the solo attention, its slot's twin alone
@@ -544,7 +558,7 @@ bool run_segments(bool bench, int fmt) {
         ck(cudaEventCreate(&e0), "event");
         ck(cudaEventCreate(&e1), "event");
         constexpr int kIters = 50;
-        const uint64_t blk = k::kv_block_bytes(s, fmt);
+        const uint64_t blk = k::kv_block_bytes(s, engine_fmt(fmt));
         for (const bool cold : {false, true}) {
             double us_seg = 0, us_solo = 0;
             uint64_t misses = 0;
@@ -585,9 +599,9 @@ bool run_segments(bool bench, int fmt) {
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
-    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), h = run(k::kKvHybrid),
-               d = run_segments(bench, k::kKvInt8), e = run_segments(false, k::kKvQ4);
-    if (!a || !b || !c || !h || !d || !e) ++g_fail;
+    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), h = run(k::kKvHybrid), n4 = run(kNvfp4),
+               d = run_segments(bench, k::kKvInt8), e = run_segments(false, k::kKvQ4), f = run_segments(false, kNvfp4);
+    if (!a || !b || !c || !h || !n4 || !d || !e || !f) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

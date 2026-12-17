@@ -3,7 +3,8 @@
 
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
 executables, the server and the Python files it imports, the expert profiles, draft vocabularies and bench fixtures,
-the requirements, the licences and the docs. No CUDA libraries and no Python environment are packed.
+pyproject.toml and uv.lock (`uv sync` in the unpacked folder makes the server's environment), the licences and the docs.
+No CUDA libraries and no Python environment are packed.
 
     python tools/package_release.py --tag Basalt-RTX40-v0.1.0 --platform linux-x64 [--root DIR] [--out DIR]
 
@@ -23,12 +24,12 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-EXECUTABLES = ("basalt", "basalt-bench", "basalt-vision")
+EXECUTABLES = ("basalt", "basalt-bench", "basalt-device", "basalt-vision")
 RTX40_TAG = re.compile(r"Basalt-RTX40-(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)")   # this line's releases, optional -pre-release suffix
 LEGACY_TAG = re.compile(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?")     # upstream-style tags from before the RTX40 names
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py",
          "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py")   # the converter's own imports
-FILES = ("requirements.txt", "LICENSE", "THIRD_PARTY_LICENSES", "README.md")
+FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs", "tools/convert")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc", ".dll", ".lib", ".exp", ".pdb")           # build artifacts of the converter's optional DLL

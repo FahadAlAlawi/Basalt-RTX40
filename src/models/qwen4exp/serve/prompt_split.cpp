@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
+#include "slot_read.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -187,7 +188,9 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
     // came in (the card before writes it again two chunks later, and not at all for the last); after its last
     // chunk, every stage's state to the main session and the slots' experts back, while the main card reads
     // its own last chunk
-    const int64_t first_cell = rt_.mtp_on ? std::max<int64_t>(0, rt_.mtp.first_needed()) : INT64_MAX;
+    const int owner = rt_.mtp_store_for_slot(slot_);
+    const int64_t first_needed = rt_.mtp.prompt_first_needed(this->last + 1);
+    const int64_t first_cell = rt_.mtp_on ? std::max<int64_t>(0, first_needed) : INT64_MAX;
     bool given = false;
     int64_t given_at = -1;   // the cell the stages' state came back up to
     double ms_copy = 0;
@@ -334,7 +337,8 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         for (int64_t t = 0; t < rl.n; ++t) nxt[(size_t) t] = (int32_t) ids[(size_t) (rl.cell0 + t + 1)];
         // Ada fork: the host prefill is the drafter's prompt path (the batched draft_kv form stalls the first
         // verify window on sm_89; the two forms write the same K/V)
-        ok = e.empty() && rt_.mtp.prefill(rl.rows, nxt.data(), rl.n, rl.cell0, e);
+        ok = e.empty() && drafter_prefill_at_base(rt_.vis_sel_off_, [&](int32_t off) { rt_.vis_table_shift(off); },
+                [&] { return rt_.mtp.prefill_store(owner, rl.rows, nxt.data(), rl.n, rl.cell0, e, first_needed); });
     }
     relays.clear();
     const double ms_draft = std::chrono::duration<double, std::milli>(Clock::now() - td).count();

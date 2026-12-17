@@ -74,36 +74,6 @@ def check(community, *flags):
     return r.returncode, r.stdout
 
 
-CHUNK = 50  # Windows caps a command line at 32,767 characters; 50 real run paths stay near 3,500
-
-
-def run_ids(items):
-    """--ids in chunks, concatenated in order: one id per file regardless of how deep the checkout sits."""
-    out, err = [], []
-    for i in range(0, len(items), CHUNK):
-        ran = subprocess.run([exe, "--ids", *items[i:i + CHUNK]], capture_output=True, text=True)
-        if ran.returncode != 0:
-            return ran
-        out.append(ran.stdout)
-        err.append(ran.stderr)
-    return subprocess.CompletedProcess([exe, "--ids"], 0, "".join(out), "".join(err))
-
-
-def run_dup(items):
-    """--dup over each chunk and every pair of chunks. A duplicate pair spans two chunks at most, so this reports
-    exactly what one call over the whole list reports, without the command line that call needs."""
-    parts = [items[i:i + CHUNK] for i in range(0, len(items), CHUNK)]
-    out, err = [], []
-    for i, part in enumerate(parts):
-        for group in [part] + [part + other for other in parts[i + 1:]]:
-            ran = subprocess.run([exe, "--dup", *group], capture_output=True, text=True)
-            if ran.returncode != 0:
-                return ran
-            out.append(ran.stdout)
-            err.append(ran.stderr)
-    return subprocess.CompletedProcess([exe, "--dup"], 0, "".join(out), "".join(err))
-
-
 with tempfile.TemporaryDirectory() as d:
     # the bench's file is the checker's house format, at the checker's path
     for case in ("plain", "odd"):
@@ -125,10 +95,10 @@ with tempfile.TemporaryDirectory() as d:
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
-    ran = run_ids(files)
+    ran = subprocess.run([exe, "--ids", "-"], input="\n".join(files) + "\n", capture_output=True, text=True, encoding="utf-8")
     want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
     report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
-    ran = run_dup(real_files)
+    ran = subprocess.run([exe, "--dup", "-"], input="\n".join(real_files) + "\n", capture_output=True, text=True, encoding="utf-8")
     report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that
