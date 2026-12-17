@@ -155,7 +155,7 @@ Make sure you have:
 - CUDA Toolkit 13, including the CUDA libraries required by the release
   (`cublas64_13.dll` and `cublasLt64_13.dll` on Windows).
 - Windows x64 or a supported Linux environment.
-- Python 3.12 or newer for the local server.
+- Python 3.12 or newer and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the local server (run `uv sync` in the archive to make its `.venv`).
 - Enough system RAM and storage for your selected model.
 
 **Important:** The release archive does not include the CUDA libraries.

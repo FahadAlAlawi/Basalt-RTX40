@@ -24,7 +24,7 @@ environment and installs a Python 3.12+ where there is none.
 
 Each release carries `basalt-vX.Y.Z-linux-x64.tar.gz`, `basalt-vX.Y.Z-linux-arm64.tar.gz` (Ada builds on Arm hosts) and
 `basalt-vX.Y.Z-windows-x64.zip`: `bin/` (`basalt`, `basalt-bench`, `basalt-device`,
-`basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `requirements.txt` and the licences.
+`basalt-vision`), `serve/`, `tools/` (what the server imports), `data/`, `docs/`, `pyproject.toml`, `uv.lock` and the licences.
 They hold no CUDA libraries and no Python environment. Needs:
 
 - An NVIDIA driver of the R580 branch or newer. The x64 and Linux Arm64 archives are built with CUDA 13.0.2, whose Linux minimum is
