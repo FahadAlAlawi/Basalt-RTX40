@@ -209,7 +209,14 @@ int main() {
         std::printf("peer_share_parity: no CUDA device, skipped\n");
         return 77;
     }
-    const int peer_dev = n_dev > 1 ? 1 : 0;
+    int peer_dev = 0;   // a second Ada card only; otherwise the share runs on card 0
+    for (int d = 1; d < n_dev; ++d) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, d) == cudaSuccess && prop.major == 8 && prop.minor == 9) {
+            peer_dev = d;
+            break;
+        }
+    }
     std::printf("peer_share_parity: the share on card %d (%d cards)\n", peer_dev, n_dev);
     try {
         std::mt19937 rng(7);

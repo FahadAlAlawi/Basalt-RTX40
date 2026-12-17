@@ -118,12 +118,16 @@ struct PrefillFusedRefusalTest {
                     const char* name;
                     bool (*call)(Prefill::Run::Chunk::Experts&);
                 };
-                const Path paths[] = {
-                    {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }},
-                    {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }},
-                    {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }},
-                };
-                for (const Path& path : paths) {
+                // the flat NVFP4 path exists only where the cards have FP4 tensor cores (12.0+); below it the prompt
+                // experts run on MMQ, so there is no path to drive here
+                Path paths[3];
+                int n_paths = 0;
+                paths[n_paths++] = {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }};
+                if (basalt::prefill::fp4_tensor_cores())
+                    paths[n_paths++] = {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }};
+                paths[n_paths++] = {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }};
+                for (int pi = 0; pi < n_paths; ++pi) {
+                    const Path& path = paths[pi];
                     err.clear();
                     const bool got = path.call(e);
                     if (got || err != want) {

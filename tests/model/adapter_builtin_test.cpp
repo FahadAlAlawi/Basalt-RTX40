@@ -233,7 +233,7 @@ int main(int argc, char** argv) {
         std::vector<std::string> experimental;
     };
     const std::vector<KvExpect> kv_expect = {
-        {"qwen4exp", {"fp16", "int8", "nvfp4", "k8v4", "k8v5"}, {"k8v5"}},
+        {"qwen4exp", {"fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "turbo3"}, {"k8v5", "turbo3"}},
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
