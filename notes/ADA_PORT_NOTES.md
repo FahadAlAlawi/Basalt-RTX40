@@ -836,3 +836,42 @@ review, the host build and the PR's CI:
 Verified: builds sm_89 qwen4exp with `BUILD_TESTING=ON` (basalt + basalt-bench), ctest cpu labels pass, and the
 Qwen4-35B-A3B-Unbound v1.2 pack serves (session ready + a completed chat completion). The PR's CI caught the
 two #177-D kernels and the dead workflow tests; both are fixed and pushed, and the PR's CI is now green.
+
+## The v0.8.0 merge onto the Ada fork (Dec 2026)
+
+Upstream `upstream/main` (`8d3b9c4b4`, v0.8.0-230) merged into `main` as `29763f643`; follow-ups: `57a8e3f2a`
+(line gate split, flag table stamp, uv docs), `d9b84696b` (platform docs, single-card peer test),
+`2b62eb60e` (GPU test adaptations for Ada and Windows). 126 conflicted files resolved; fork features re-layered:
+
+- cmake 0.8.0 modules adopted; `cmake/target_arch.cmake` keeps sm_89 forced; version test reads
+  `BASALT_REPORTED_VERSION`; `pdl_order` gated >= 90; glm5next oracle parity registrations dropped;
+  `model_qwen4exp_moe_fused` links `model_qwen4exp_kernels`.
+- Ada guards restored in upstream's split kernels: dense_ops rows, inkling2 `attn_window` (trap stub,
+  `INK_CLUSTER_DIMS`), deepseek41 `attn_index_window`/`attn_index_score` (trap stub, block kernel, BF16
+  ldmatrix instead of MXFP4 asm), `hc_fused`, `dense_tc`, `dec_moe`, `verify_kernels` splits,
+  `sampler_greedy` AM_CLUSTER 0, ernie55 prefetch removal, inkling2 `side_reads`/`fp4_cores`/dspark pick,
+  gqa i64 helpers, dense session `window_cap()`.
+- Fork KV formats kept: q4_0, k8v4, k8v5, turbo3 in qwen4exp `flags.cpp` `KvFormats`, engine_run and
+  memory_plan setters, kv_batch rules, kv_q4 staging.
+- Server: the stop-server endpoint (loopback gate) in handler/server plus `WEB_PATHS`; `thinking-cycle-tokens`
+  added to `data/flags.toml` and regenerated files; console adopts upstream's rewrite with fork Stop-server
+  control, its 11 keys across all 8 locales (including ko), Arabic RTL; `index.html` script order fixed;
+  `app.css` and `test_convert.py` trimmed to 1000 lines.
+- `draft_kv.cpp` stays deleted; `mtp_store_span_test` drops its call; fork deltas kept in convert tools and
+  tests.
+- Oversized files split under the 0.8.0 `tools/check_file_lines.py` gate: `hc_fused_ada.cu` +
+  `hc_fused_ada_stages.cuh`, `fp4_dense.cu` + `fp4_dense_device.cuh`, `mid_chain_parity.cpp` +
+  `mid_chain_parity_common.inc`. `flag_table.inc` regenerated from LF `data/flags.toml` so its stamp
+  matches after a Windows autocrlf checkout.
+- Tests adapted to the platform, never to a second GPU: adapter_builtin_test expects the fork KV list;
+  prefill_fused_refusal_test skips the flat NVFP4 path when `fp4_tensor_cores()` is false (Ada);
+  kv_arena_test/elastic_array_test skip the `cudaMemGetInfo` free-VRAM deltas on Windows WDDM while the
+  exact reservoir owned/free counters still assert floor behavior; prefill_hc_up_mix_q_test uses a 4e-3 bound
+  for FP8 on sm_89 (Ada FP8 mma keeps ~14 accumulator bits; int8 stays 1e-4); peer_share_parity picks a
+  second card only when it is also sm_89, else card 0; kv_q4_parity uses mapped pinned host pools.
+
+Verified on the RTX 4080 only (CUDA_VISIBLE_DEVICES=0): 1552-target build green; GPU suite 228 tests,
+212 passed and 16 skipped after the test fixes; CPU ctest 185/186 (the lone failure is the Windows
+temp-file cleanup race in `tools/convert/test_verify_pack.py`); serve pytest 2423 passed with 11
+Windows-environment failures (symlink privilege, temp file lock, timing flake); tools pytest 168 passed;
+node web i18n passed; `basalt doctor` clean; flags and line gates pass.
