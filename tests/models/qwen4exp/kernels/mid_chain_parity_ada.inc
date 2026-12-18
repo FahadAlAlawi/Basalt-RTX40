@@ -1,84 +1,7 @@
+// Compute capability 8.9 test arm for mid_chain_parity (included by mid_chain_parity.cpp).
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+
 namespace {
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, S = 128, HV = 48, HK = 16;
-constexpr int C = 2 * HK * S + HV * S, ZV = HV * S, NQ = 10240, NZ = 6144, NO_IN = 6144, TM = K::kMidChainMaxT;
-constexpr size_t XQ_BYTES = (size_t) TM * (ZV / 32) * 36;   // holds the read's rows and the recurrence's output rows
-
-#define CK(x) do { cudaError_t e_ = (x); if (e_) { std::printf("CUDA %s @%d\n", cudaGetErrorString(e_), __LINE__); std::exit(1); } } while (0)
-
-uint16_t bf16(float x) { uint32_t u; std::memcpy(&u, &x, 4); return (uint16_t) ((u + 0x7fff + ((u >> 16) & 1)) >> 16); }
-uint16_t sane_half(std::mt19937& r) { const uint32_t v = r(); return (uint16_t) (((v >> 31) << 15) | ((5u + (v >> 10) % 5u) << 10) | (v & 0x3ffu)); }
-float half_to_float(uint16_t h) {
-    const int e = (h >> 10) & 31, m = h & 1023;
-    const float v = e == 0 ? std::ldexp((float) m, -24) : std::ldexp((float) (m + 1024), e - 25);
-    return (h >> 15) ? -v : v;
-}
-template <typename V> V* upload(const std::vector<V>& h) {
-    V* d;
-    CK(cudaMalloc(&d, h.size() * sizeof(V) + 64));
-    CK(cudaMemcpy(d, h.data(), h.size() * sizeof(V), cudaMemcpyHostToDevice));
-    return d;
-}
-std::vector<float> randn(size_t n, float sd, std::mt19937& r) {
-    std::normal_distribution<float> nd(0.f, sd);
-    std::vector<float> v(n);
-    for (auto& x : v) x = nd(r);
-    return v;
-}
-int sb_bytes(int type) { return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 21 ? 110 : type == 8 ? 272 : 136; }
-// random super-blocks of a type with finite scales (d, and dmin for Q4_K / Q5_K; Q6_K's d is its last 2 bytes)
-std::vector<uint8_t> rand_type_host(int type, size_t nb, std::mt19937& r) {
-    const int sb = sb_bytes(type);
-    std::vector<uint8_t> w(nb * sb);
-    for (auto& v : w) v = (uint8_t) (r() & 0xff);
-    for (size_t k = 0; k < nb; ++k) {
-        const uint16_t h = sane_half(r), h2 = sane_half(r);
-        if (type == 8) { for (int j = 0; j < 8; ++j) { const uint16_t hj = sane_half(r); std::memcpy(&w[k * sb + 34 * j], &hj, 2); } }   // eight Q8_0 blocks
-        else if (type == 14) std::memcpy(&w[k * sb + 208], &h, 2);
-        else { std::memcpy(&w[k * sb], &h, 2); if (type == 12 || type == 13) std::memcpy(&w[k * sb + 2], &h2, 2); }
-    }
-    return w;
-}
-// one Q8_0 super-block (eight blocks of a half scale and 32 values)'s 256 values
-void deq_q80(const uint8_t* b, float* y) {
-    for (int j = 0; j < 8; ++j) {
-        uint16_t dh;
-        std::memcpy(&dh, b + 34 * j, 2);
-        for (int i = 0; i < 32; ++i) y[32 * j + i] = half_to_float(dh) * (int8_t) b[34 * j + 2 + i];
-    }
-}
-// one Q6_K super-block's 256 values
-void deq_q6k(const uint8_t* b, float* y) {
-    const uint8_t *ql = b, *qh = b + 128;
-    const int8_t* sc = (const int8_t*) (b + 192);
-    uint16_t dh;
-    std::memcpy(&dh, b + 208, 2);
-    const float d = half_to_float(dh);
-    for (int n = 0; n < 256; n += 128) {
-        for (int l = 0; l < 32; ++l) {
-            const int is = l / 16;
-            const int q1 = (int) ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32, q2 = (int) ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-            const int q3 = (int) ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32, q4 = (int) ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-            y[n + l] = d * sc[is] * q1; y[n + l + 32] = d * sc[is + 2] * q2; y[n + l + 64] = d * sc[is + 4] * q3; y[n + l + 96] = d * sc[is + 6] * q4;
-        }
-        ql += 64; qh += 32; sc += 8;
-    }
-}
-
-struct Hc {   // the two reads' weights (shared by every layer)
-    uint16_t *wd[2], *wu[2], *wi[2], *wr;
-    float* wn[2];
-};
-struct Layer {
-    uint8_t *wq, *wz, *wo;
-    K::DecRecArgs rec;
-    int tq, tz, to;
-    std::vector<uint8_t> hq, hz, ho;   // host copies (CPU reference)
-};
-struct Bufs {
-    float *R0, *R, *boM, *injB0, *injA, *injB, *mixed1, *mixed2, *lo, *rs, *xn, *qkv, *z, *hh, *gate, *beta, *yrec, *bo2, *logits, *wts;
-    uint8_t *xq1, *xq2, *yq;
-    int32_t* ids;
-};
 
 // Compute capability 8.9: the mid chain's kernel there against the engine's unfused sequence it runs
 // (native_quantize_q8_1, dense_tc qkv, native_mmvq z, gdn_conv_l2_multi, gdn_ab_multi, gdn_step_norm_multi,
@@ -244,5 +167,28 @@ int ada_main(int iters) {
     K::mid_chain_ada_enable(true, false);
     std::printf(bad == 0 ? "mid_chain_parity (sm_89): bitwise\n" : "mid_chain_parity (sm_89): %d differing\n", bad);
     return bad != 0;
+}
+
+// Returns true on sm_89 (handling --hold and the Ada arm); false leaves the caller on the sm_90+ path.
+// The a3b parity arm also needs dense_tc_pair (bulk copies, sm_90+); on sm_89 report it as skipped.
+bool mid_chain_a3b_skip() {
+    if (K::dense_tc_pair_supported(14, 14, 2048)) return false;
+    std::printf("mid_chain_parity --a3b-parity: dense_tc_pair needs bulk copies (sm_90+)\n");
+    return true;
+}
+
+bool mid_chain_ada_dispatch(int iters, int hold_ms, int& rc) {
+    int dev = 0, major = 0, minor = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+    if (major != 8 || minor != 9) return false;
+    if (hold_ms >= 0) {
+        std::printf("mid_chain_parity --hold: not on compute capability 8.9\n");
+        rc = 77;
+        return true;
+    }
+    rc = ada_main(iters);
+    return true;
 }
 }  // namespace
