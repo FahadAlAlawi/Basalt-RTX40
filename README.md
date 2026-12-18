@@ -39,7 +39,7 @@ RTX 40-Series hardware.
 | **RTX 40-Series support**  | Adapted for NVIDIA Ada Lovelace (`sm_89`) GPUs.                                                                     |
 | **Flexible KV cache**      | **6 cache formats** let you balance memory use, precision and performance on supported models.                      |
 | **Speculative decoding**   | Supports model-specific drafting paths, including DFlash 2, MTP and other supported drafters.                       |
-| **Modern model support**   | Supports Qwen, Gemma, DeepSeek, Inkling, GLM, ERNIE and other model families.                                       |
+| **Modern model support**   | Supports Qwen, Gemma, DeepSeek, Mistral, Inkling, GLM, ERNIE and other model families.                              |
 | **Complete serving stack** | OpenAI-compatible and Anthropic-compatible APIs, tool calling, thinking controls, vision and supported video input. |
 | **Arabic web console**     | Built-in Arabic interface with right-to-left layout, alongside English and other languages.                                             |
 | **Local inference**        | Run models on your own hardware rather than relying on a hosted inference service.                                  |
