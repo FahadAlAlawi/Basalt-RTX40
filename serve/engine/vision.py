@@ -232,6 +232,8 @@ class Vision:
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
         self.cache_bytes = 0
+        cache_mib = cfg.get("cache_mib")
+        self.cache_limit_bytes = (max(1, int(cache_mib)) << 20) if cache_mib is not None else None
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
@@ -693,8 +695,11 @@ class Vision:
             self.videos.pop(key, None)
 
     def _evict(self) -> None:
+        limit = getattr(self, "cache_limit_bytes", None)
+        if limit is None:
+            limit = VISION_CACHE_BYTES
         for k in [k for k in self.cache if k not in self.pinned]:
-            if self.cache_bytes <= VISION_CACHE_BYTES:
+            if self.cache_bytes <= limit:
                 break
             getattr(self, "_media_handles", {}).pop(k, None)
             getattr(self, "_verified_blobs", {}).pop(k, None)
@@ -744,6 +749,8 @@ class EngineVision(Vision):
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
+        cache_mib = cfg.get("cache_mib")
+        self.cache_limit_bytes = (max(1, int(cache_mib)) << 20) if cache_mib is not None else None
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}

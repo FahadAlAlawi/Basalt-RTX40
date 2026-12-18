@@ -214,6 +214,16 @@ class VisionCache(unittest.TestCase):
                 self.assertEqual(v.cache_bytes, 10 * len(SVE))
                 self.assertEqual(len([p for p in v.dir.glob("*.sve") if not p.name.startswith("req-")]), 10)
 
+    def test_vision_cache_mib_overrides_the_budget(self):
+        v = EngineVision({"cache_mib": 2})
+        self.addCleanup(lambda: shutil.rmtree(v.dir, ignore_errors=True))
+        self.assertEqual(v.cache_limit_bytes, 2 << 20)
+        for path in self.each_path():
+            path.cache_limit_bytes = 4 * len(SVE)
+            path.encode(blobs(f"c{n}" for n in range(12)))
+            self.assertEqual(len(path.cache), 4)
+            self.assertEqual(path.cache_bytes, 4 * len(SVE))
+
     def test_concurrent_requests_with_overlapping_images(self):
         # A pauses between encoding its images and copying them while B, sharing some, fills the cache twice over
         for v in self.each_path():
