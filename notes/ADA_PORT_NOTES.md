@@ -905,3 +905,49 @@ The wave adds the Windows WDDM VRAM/host-VMM fixes, qwen4exp shared-expert tile 
 sampled-window ordering, int8-row multi-matrix tiles, Codex tool-search support, CPU pool
 yielding/L3 balancing, and the associated tests. `tools/check_file_lines.py` now classifies
 `.ps1`/`.bat` so the packaged benchmark scripts are line-gated. Nothing pushed.
+
+## Upstream 0.9.0 wave (2026-12-19)
+
+Merged `upstream/main` at `e43be87c4` (v0.9.0 + 43 commits; 138 commits, 230 files, +18,525/-1,367) on
+`sync/upstream-0.9.0` in the worktree `C:/basalt-sync09`; merge commit `00f22ac3f`. 12 conflicts:
+- `include/basalt/core/cuda_cc.hpp` and `src/program/gpu_select.cpp`: kept the fork's sm_89 selector and tests,
+  added `cuda_cc_peer_compiled` (one compiled capability on this fork: 8.9). `PEER_ADA` and `PEER_AMPERE` are the
+  already inert options.
+- `src/kernels/cuda/iq_kernels.cu`: combined the two independent gates (`ACT != Act::Relu2` and the fork's
+  `stream_ok()`).
+- `src/prefill/moe_mxfp8.cu`: adopted upstream's `W4` (E2M1 weights) and `BF4` template paths; the Ada body runs
+  below sm_100 by converting E2M1 codes to f16 and reading the staged MXFP4 row scales at 0/17/34/51.
+- `data/flags.toml`, generated `flag_table.inc`, schema and docs/configuration index: merged fork KV formats plus
+  Mistral 5 rows, then `tools/flags/gen.py` regenerated them; `README.md`, `CONTRIBUTING.md`,
+  `docs/configuration/gpus.md`, `docs/models/index.md` kept the fork layout with the Mistral 5 entries added.
+- `tests/model/memory_plan_test.cpp`: adapted the new peer capability expectations to the sm_89-only build.
+
+Mistral 5 Ada port:
+- `src/models/mistral5/kernels/streams.cu`: the sm_90 cluster `step_kernel` is removed; every row count uses
+  `step_rows_kernel` (same sum order, bitwise identical per its test).
+- `src/models/mistral5/kernels/ops.cu`: `gdp_scan_prompt` reads rows from global memory directly, without the bulk
+  copy / mbarrier ring; the arithmetic order is unchanged (parity vs FP64 1.66e-7).
+- `src/models/mistral5/kernels/sdsa.cu`: the indexer's block-scaled e4m3 mma is sm_100-only. On sm_89 the plain
+  `mma.sync...e4m3.e4m3.f32` was NOT equivalent: Ada's FP8 MMA accumulator is reduced precision (`idx_scores`
+  max rel err 7.7e-3). Converting E4M3 codes to f16 and running two m16n8k16 f16 mma (as `mxfp8_ada` does) gives
+  1.5e-6 (commit `717e0af17`).
+- `src/models/mistral5/session_mtp.cpp` + `draft_pick` in `kernels/ops.cu`: the batched drafter's mapped head
+  needs `sample_greedy_top_prob`'s cluster kernel (sm_90+); on Ada a block-per-row `draft_pick` falls back to the
+  same greedy pick with the map and probability instead of throwing "needs thread-block clusters".
+
+Verification on the RTX 4080 only (CUDA_VISIBLE_DEVICES=0):
+- build: 1,599 targets, `BUILD OK`, `bin/basalt.exe --version` = `Basalt-RTX40-v0.3.13`.
+- CPU ctest: 193/193 passed (1 skipped: `inkling2_tokenizer_test`).
+- GPU ctest: 230 tests, 213 passed, 17 skipped, 0 failed (660 s), including `mistral5_kernels_parity`.
+- tools/convert: 567 tests OK (7 skipped); flags `--check`, line gate, model metadata, node web i18n pass.
+- Pack smoke `E:/basalt-ada/models/Mistral-5-Nano-Preview-MXFP4.basalt` (55.15 GiB): loads with `--max-context
+  8192` both with `--spec 0` (44.1 GiB weights: 4.2 GiB card, 39.9 GiB RAM) and default `--spec 4` (44.2 GiB:
+  4.3 GiB card, 39.9 GiB RAM). With 64 GB RAM the engine leaves 1,988 experts (the 6.2 GiB floor) or 2,523 with
+  MTP on SSD and logs the warning; requests answered correctly ("17 + 25" -> 42; capital of Oman -> Muscat),
+  MTP accepted 5 of 7 drafts, ~60-79 tok/s decode with the SSD-backed expert tail.
+
+Environment pitfall: ctest's `convert_tests` invokes `python` by PATH; on this box the Hermes Python came first
+and lacked `regex`, and `PYTHONPATH` pointed at the Hermes venv, which also broke the doctor version check. Run the
+suites with the project `.venv/Scripts` first in PATH and `PYTHONPATH`/`PYTHONHOME` unset.
+
+Nothing pushed.
