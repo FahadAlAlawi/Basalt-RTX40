@@ -36,19 +36,23 @@ find /work -type f \( -name "*.sh" -o -name "*.py" -o -name "*.cjs" -o -name "*.
 # The lint gates are "git grep" based, so the snapshot must be a repository: .git is not shipped in (it is large and
 # untracked state would confuse the counts), a single commit of the working tree is what they read.
 git init -q && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -qm "ci snapshot"
-python3 -m pip install --break-system-packages -q -r requirements.txt
+python3 -m pip install --break-system-packages -q uv==0.12.19
+UV_PROJECT_ENVIRONMENT=/work/.venv uv sync --locked --inexact --group test
+PY=/work/.venv/bin/python
 
 step_lint() {
   echo "== lint: the gates the CI runs before building"
   tools/check_platform_boundary.sh
   tools/check_stderr_logging.sh
   tools/check_cu_includes.sh
+  python3 tools/check_file_lines.py
+  python3 tools/flags/gen.py --check
 }
 step_build() {
   echo "== configure (WERROR=ON, CUDA 89, all models) + build"
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWERROR=ON -DBASALT_MODELS=all -DBUILD_TESTING=ON \
         -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-        -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DPython3_EXECUTABLE="$(python3 -c "import sys;print(sys.executable)")"
+        -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DPython3_EXECUTABLE="$PY"
   cmake --build build -j "$JOBS" -- -k 0
 }
 step_tests() {
