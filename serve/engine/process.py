@@ -367,13 +367,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
-            loading.set()                               # the narrator stops and the log handle goes back
-            if log and self.log not in (None, subprocess.DEVNULL):
-                try:
-                    self.log.close()
-                except OSError:
-                    pass
-                self.log = None
             # Name the binary: a Windows OSError carries no filename ("[WinError 2] The system cannot find the file
             # specified"), so the caller would otherwise not learn which program is missing.
             raise EngineStartError(f"the engine could not be started: {engine_bin} ({e})", log) from e
