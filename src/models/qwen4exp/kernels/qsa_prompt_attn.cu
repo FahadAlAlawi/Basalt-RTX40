@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
 
 #include <cstdio>
