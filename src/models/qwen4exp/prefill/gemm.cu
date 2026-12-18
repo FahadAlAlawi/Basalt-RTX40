@@ -192,7 +192,10 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
     else thin_kernel<false><<<grid, 128, TH_SMEM, s>>>(X, sg, (int) T, (int) K, beta);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
+        size_t fb = 0, tb = 0;
+        cudaMemGetInfo(&fb, &tb);
+        basalt::log::error("basalt", "prefill gemm: thin product (T=%lld K=%lld): %s; %.2f GiB free on the device",
+                           (long long) T, (long long) K, cudaGetErrorString(e), (double) fb / 1073741824.0);
         std::exit(1);
     }
 }

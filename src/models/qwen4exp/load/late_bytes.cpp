@@ -63,4 +63,12 @@ uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, i
     return b;
 }
 
+int64_t auto_slots_with_prompt_room(int64_t free_b, int64_t reserved_b, int64_t slot_bytes, int64_t prompt_bytes,
+                                    int64_t own_headroom) {
+    if (slot_bytes <= 0 || prompt_bytes < 0 || own_headroom < 0) return 0;
+    const int64_t need = reserved_b + own_headroom + prompt_bytes;
+    if (free_b <= need) return 0;
+    return (free_b - need) / slot_bytes;
+}
+
 }  // namespace basalt::models::qwen4exp::generate

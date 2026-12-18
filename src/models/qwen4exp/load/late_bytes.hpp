@@ -66,4 +66,11 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
 /// granules of `gran`. Counted beside `LateBytes::first`.
 uint64_t batch_first_bytes(bool slot_windows, int rows, uint64_t graph_budget, int batch, uint64_t ring_set, uint64_t gran);
 
+/// The slots an auto-sized cache may hold on a one-card start whose profile fills every expert, so the prompt path can
+/// still keep its own chunk buffers: `reserved_b` is what the start keeps for the reserve, draft bind and late
+/// allocations; `prompt_bytes` and `own_headroom` are the prompt path's own-buffer need and floor (cache_size.cpp).
+/// 0 when the card has no room for both.
+int64_t auto_slots_with_prompt_room(int64_t free_b, int64_t reserved_b, int64_t slot_bytes, int64_t prompt_bytes,
+                                    int64_t own_headroom);
+
 }  // namespace basalt::models::qwen4exp::generate

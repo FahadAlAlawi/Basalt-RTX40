@@ -103,6 +103,10 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 
 ## Memory and cards
 
+- **24 GB cards:** let `--expert-cache` stay auto, or leave room beside an explicit cache for the prompt path's
+  buffers (for example `--expert-cache 5120 --vram-reserve-mib 4096` on an RTX 4090 with the NVFP4 pack). A cache
+  filled with every expert leaves too little free VRAM for the prompt path's chunk buffers; auto sizing now keeps
+  that headroom when every expert would fit.
 - **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they
   are needed (`--ple-io ram` locks the table in RAM instead, which reads its rows faster and takes the RAM).
 - **16 GB cards:** the experts that do not fit stay in RAM in the shared expert tier, with the adaptive swaps placing the
