@@ -27,7 +27,9 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
 - The assistant drafter's projections and head FP8 the same way.
 - Vision tower and its projection into the text model's width: BF16 and F32 as stored (`vision/mmproj`, 1.1 GiB). The 12B
   (Gemma 4 Unified) has no tower but a patch embedder straight into the text model, and an audio projection: neither is
-  converted, so its pack reads text only.
+  converted, so its pack reads text only. A checkpoint without `processor_config.json` keeps its tower: patch size and
+  pooling come from `config.json`'s `vision_config`, with no normalisation (as the official checkpoint's processor sets it)
+  and a warning; `--no-vision` builds a text-only pack.
 
 ## Architecture
 

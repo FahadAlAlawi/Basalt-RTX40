@@ -22,6 +22,7 @@ python3 tools/convert/convert.py --checkpoint quasar --drafter dflash2 --out Qwe
   instead (tensor scale amax / (6 x 448), per 16 values the UE4M3 scale with the least squared error among half to four times
   amax / 6), a smaller head with more error ([precision](../precision/qwen38-27b.md#quality-against-bf16)).
 - `vision/mmproj`: the BF16 tower written as llama.cpp's clip GGUF (`qwen3vl_merger`); `vision/text_vocab` beside it.
+  The tower needs the checkpoint's `preprocessor_config.json` (its image mean and std); `--no-vision` writes a text-only pack.
 - The drafter's feature projection is stored as one block per target layer (`dflash.fc.N`), so the engine projects each
   layer's rows as the layer ends. The engine refuses a 27B pack
   whose MLP and head are NVFP4 in ggml blocks (type 40) and asks for a re-conversion.

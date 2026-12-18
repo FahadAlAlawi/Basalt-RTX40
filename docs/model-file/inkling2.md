@@ -4,7 +4,9 @@ The packs (`Inkling-2-Mini-NVFP4-DQ8.basalt` and `Inkling-2-Mini-NVFP4-MX8.basal
 ([thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), Apache-2.0): both safetensors files
 (`model` and the DSpark drafter `mtp`), `config.json`, `hf_quant_config.json`, the tokenizer files and the chat template. No other
 input. [checkpoint_inkling2.py](../../tools/convert/checkpoint_inkling2.py) is what `convert.py --checkpoint` runs on a checkpoint of
-model type `inkling2_loop`; `--drafter` and `--head` do not apply (the drafter is in the release).
+model type `inkling2_loop`; `--drafter` and `--head` do not apply (the drafter is in the release). `processor_config.json`
+(its `image_mean` and `image_std`) is optional: without it the tower takes 0.5 and 0.5, with a warning, and `--no-vision`
+writes a text-only pack.
 
 ```sh
 hf download thinkingmachines/Inkling-2-Mini --local-dir Inkling-2-Mini

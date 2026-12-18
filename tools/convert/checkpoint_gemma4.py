@@ -762,19 +762,49 @@ def has_vision(ck: C.Checkpoint) -> bool:
     return bool(ck.config.get("vision_config")) and VISION + "patch_embedder.input_proj.weight" in ck.t
 
 
-def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
-    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's gemma4v layout)."""
+def vision_params(ck: C.Checkpoint) -> tuple[dict, dict, int, int, int]:
+    """The vision tower's config.json vision_config and image processor (processor_config.json's image_processor), its
+    hidden width, patch size and pooling. A checkpoint that omits processor_config.json is converted with patch size and
+    pooling from vision_config and no normalisation, with a warning: that is the processor Google's checkpoint ships."""
     vc = ck.config["vision_config"]
-    pp = json.loads((ck.dir / "processor_config.json").read_text(encoding="utf-8")).get("image_processor", {})
     for k, want in (("model_type", "gemma4_vision"), ("hidden_activation", "gelu_pytorch_tanh"), ("attention_bias", False),
                     ("use_clipped_linears", False), ("standardize", True)):
         if vc.get(k) != want:
             raise S.ConvertError(f"config.json: vision_config.{k} = {vc.get(k)!r}; the engine runs {want!r}")
     h, patch, pool = int(vc["hidden_size"]), int(vc["patch_size"]), int(vc["pooling_kernel_size"])
-    if int(pp.get("patch_size", patch)) != patch or int(pp.get("pooling_kernel_size", pool)) != pool or pp.get("do_normalize"):
-        raise S.ConvertError("processor_config.json: an image processor other than the tower's (patch, pooling, no normalisation)")
     if int(vc["num_attention_heads"]) * int(vc["head_dim"]) != h or vc.get("rope_parameters", {}).get("rope_type") != "default":
         raise S.ConvertError("config.json: a vision tower whose heads do not tile its width, or a rope other than the default")
+    pp_file = ck.dir / "processor_config.json"
+    if pp_file.is_file():
+        try:
+            pp = json.loads(pp_file.read_text(encoding="utf-8")).get("image_processor", {})
+        except (OSError, ValueError, AttributeError) as e:
+            raise S.ConvertError(f"processor_config.json: {e}")
+    else:
+        pp = {}
+        print(f"warning: {ck.dir} has no processor_config.json; the vision tower takes patch {patch} and pooling {pool} from "
+              "config.json and no normalisation (image_mean [0, 0, 0], image_std [1, 1, 1])", flush=True)
+    if int(pp.get("patch_size", patch)) != patch or int(pp.get("pooling_kernel_size", pool)) != pool or pp.get("do_normalize"):
+        raise S.ConvertError("processor_config.json: an image processor other than the tower's (patch, pooling, no normalisation)")
+    return vc, pp, h, patch, pool
+
+
+def check_vision_tensors(ck: C.Checkpoint, vc: dict, h: int, patch: int) -> None:
+    """Every vision tensor has a place in the pack, and the patch embedding is the tower's [hidden, 3 x patch x patch]."""
+    used = {VISION + "patch_embedder.input_proj.weight", *VISION_GLOBAL}
+    used |= {f"{VISION}encoder.layers.{l}.{k}" for l in range(int(vc["num_hidden_layers"])) for k in VISION_BLOCK}
+    left = [k for k in ck.t if k.startswith((VISION, "model.embed_vision.")) and k not in used]
+    if left:
+        raise S.ConvertError("vision tensors with no pack counterpart: " + ", ".join(left[:8]))
+    shape = ck.t[VISION + "patch_embedder.input_proj.weight"][3]
+    if shape != [h, 3 * patch * patch]:
+        raise S.ConvertError(f"the patch embedding has shape {shape}")
+
+
+def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str, params: tuple | None = None) -> None:
+    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's gemma4v layout)."""
+    vc, pp, h, patch, pool = params or vision_params(ck)
+    check_vision_tensors(ck, vc, h, patch)
     w = GGUFWriter()
     for k, v, t in (("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
                     ("general.name", name + " (mmproj)", "string"), ("clip.has_vision_encoder", True, "bool"),
@@ -801,14 +831,7 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
             a = np.ascontiguousarray(x, dtype="<f4")
             w.add_raw(gname, list(reversed(a.shape)), "F32", a.tobytes())
 
-    used = {VISION + "patch_embedder.input_proj.weight", *VISION_GLOBAL}
-    used |= {f"{VISION}encoder.layers.{l}.{k}" for l in range(int(vc["num_hidden_layers"])) for k in VISION_BLOCK}
-    left = [k for k in ck.t if k.startswith((VISION, "model.embed_vision.")) and k not in used]
-    if left:
-        raise S.ConvertError("vision tensors with no pack counterpart: " + ", ".join(left[:8]))
     pw = ck.values(VISION + "patch_embedder.input_proj.weight")   # [out, (row, column, channel)]
-    if pw.shape != (h, 3 * patch * patch):
-        raise S.ConvertError(f"the patch embedding has shape {list(pw.shape)}")
     put("v.patch_embd.weight", pw.reshape(h, patch, patch, 3).transpose(0, 3, 1, 2), "F32")
     for k, (g, ty) in VISION_GLOBAL.items():
         put(g, ck.values(k), ty)
@@ -852,7 +875,11 @@ def build(a, Job, fingerprint, die) -> None:
         experts = Experts(ck, frozenset(parse_layers(a.experts_mxfp8))) if plan.moe else None
         name = a.name or "Gemma 4"
         kv = model_kv(ck, dr, name)
-        vision = has_vision(ck)
+        vision = has_vision(ck) and not getattr(a, "no_vision", False)
+        vp = None
+        if vision:   # every vision check runs here, before the experts and the gguf section are written
+            vp = vision_params(ck)
+            check_vision_tensors(ck, vp[0], vp[2], vp[3])
         for k in ("vision_config", "audio_config"):   # the towers the pack does not carry
             if ck.config.get(k) and not (k == "vision_config" and vision):
                 print(f"not converted: the checkpoint's {ck.config[k].get('model_type')} (the pack reads text only)",
@@ -883,7 +910,7 @@ def build(a, Job, fingerprint, die) -> None:
             job._report("gguf", w.entries[-1][2], time.time() - t)
             if vision:
                 mp = pathlib.Path(tmp) / "mmproj.gguf"
-                mmproj(ck, mp, name)
+                mmproj(ck, mp, name, vp)
                 job.file("vision/mmproj", mp)
             tens = {}
             for n, off in zip(names, offs):

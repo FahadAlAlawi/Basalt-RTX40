@@ -44,7 +44,7 @@ def q8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
 
 
 class Fixture:
-    def __init__(self, d: Path):
+    def __init__(self, d: Path, processor: bool = True):
         self.rng = np.random.default_rng(5)
         self.v, self.tens, self.mtp = {}, {}, {}
         self.nv, self.mx = {}, {}
@@ -156,7 +156,8 @@ class Fixture:
                   {"weight_transform": "mxfp8_nearest", "tensors": [f"{L}{LAYERS - 1}.mlp.experts.{w}_weight" for w in ("w13", "w2")]}]
         (d / "hf_quant_config.json").write_text(json.dumps({"model": {"parameter_groups": groups}}))
         (d / "generation_config.json").write_text(json.dumps({"temperature": 1.0}))
-        (d / "processor_config.json").write_text(json.dumps({"image_processor": {"image_mean": [0.5] * 3, "image_std": [0.5] * 3}}))
+        if processor:
+            (d / "processor_config.json").write_text(json.dumps({"image_processor": {"image_mean": [0.5] * 3, "image_std": [0.5] * 3}}))
         (d / "README.md").write_text("---\nlicense: apache-2.0\n---\n# card\n")
         (d / "chat_template.jinja").write_text("{{ messages }}")
         vocab = {t: i for i, t in enumerate(TOKENS[:16])}
@@ -489,6 +490,67 @@ class DFlash2ConvertTest(unittest.TestCase):
             self.assertEqual((t["type"], t["shape"]), ("BF16", [MRANK, len(TOKENS)]))
             got = (np.frombuffer(raw, "<u2").astype(np.uint32) << 16).view(np.float32).reshape(len(TOKENS), MRANK)
             np.testing.assert_array_equal(got, self.dv[src][:len(TOKENS)])
+
+
+@needs_regex
+class VisionInputsTest(unittest.TestCase):
+    """The vision tower's inputs on --checkpoint: processor_config.json is optional with the 0.5 defaults, --no-vision
+    builds a text-only pack, and bad vision inputs fail before any section is written."""
+
+    def convert(self, t: Path, processor: bool = True, extra: tuple = (), mutate=None):
+        ck = t / "ck"
+        ck.mkdir()
+        Fixture(ck, processor=processor)
+        if mutate:
+            mutate(ck)
+        out = t / "x.basalt"
+        r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(ck), "--out", str(out),
+                            "--workers", "1", *extra], capture_output=True, text=True)
+        return r, out
+
+    def test_missing_processor_config_uses_the_defaults(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            r, out = self.convert(t, processor=False)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("no processor_config.json", r.stdout)
+            mf = ModelFile(str(out))
+            self.assertIsNotNone(json.loads(mf.read("meta"))["vision"])
+            p = t / "mmproj.gguf"
+            p.write_bytes(mf.read("vision/mmproj"))
+            md = GGUFFile(p).metadata
+            self.assertEqual(md["clip.vision.projector_type"], "inkling2v")
+            self.assertEqual((md["clip.vision.image_mean"], md["clip.vision.image_std"]), ([0.5] * 3, [0.5] * 3))
+
+    def test_no_vision_makes_a_text_only_pack(self):
+        for processor in (True, False):
+            with self.subTest(processor=processor), tempfile.TemporaryDirectory() as td:
+                t = Path(td)
+                r, out = self.convert(t, processor=processor, extra=("--no-vision",))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("not converted: the checkpoint's vision tower", r.stdout)
+                mf = ModelFile(str(out))
+                self.assertIsNone(json.loads(mf.read("meta"))["vision"])
+                self.assertNotIn("vision/mmproj", mf.sections)
+
+    def test_bad_vision_inputs_fail_before_writing(self):
+        def bad_vc(d):
+            cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+            cfg["vision_config"]["projector_bias"] = True
+            (d / "config.json").write_text(json.dumps(cfg))
+
+        def bad_pp(d):
+            (d / "processor_config.json").write_text(json.dumps({"image_processor": {"image_mean": "nope"}}))
+
+        for msg, mutate in (("projector with biases", bad_vc), ("processor_config.json", bad_pp)):
+            with self.subTest(msg), tempfile.TemporaryDirectory() as td:
+                t = Path(td)
+                r, out = self.convert(t, mutate=mutate)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(msg, r.stderr + r.stdout)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertNotIn("writing sections:", r.stdout)
+                self.assertEqual(sorted(p.name for p in t.iterdir()), ["ck"])
 
 
 if __name__ == "__main__":

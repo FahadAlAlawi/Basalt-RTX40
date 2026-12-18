@@ -68,7 +68,7 @@ def q8_values(blob: bytes, rows: int, cols: int):
 class Fixture:
     """Writes the checkpoint and keeps the values it holds."""
 
-    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False):
+    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False, preprocessor: bool = True):
         self.ct = ct                            # compressed-tensors: every projection NVFP4, the head BF16
         self.rng = np.random.default_rng(7)
         self.v: dict[str, np.ndarray] = {}      # BF16 / F32 tensors as float32
@@ -156,8 +156,9 @@ class Fixture:
         (d / "config.json").write_text(json.dumps(cfg))
         (d / "generation_config.json").write_text(json.dumps({"top_k": 20, "top_p": 0.95, "temperature": 0.6}))
         (d / "README.md").write_text("---\nlicense: apache-2.0\nbase_model:\n- Qwen/Qwen3.8-27B\n---\n# card\n")
-        (d / "preprocessor_config.json").write_text(json.dumps(
-            {"image_mean": [0.5, 0.5, 0.5], "image_std": [0.25, 0.25, 0.25]}))
+        if preprocessor:
+            (d / "preprocessor_config.json").write_text(json.dumps(
+                {"image_mean": [0.5, 0.5, 0.5], "image_std": [0.25, 0.25, 0.25]}))
         vocab = {t: i for i, t in enumerate(TOKENS[:12])}
         (d / "tokenizer.json").write_text(json.dumps({
             "model": {"type": "BPE", "vocab": vocab, "merges": [["a", "b"], ["c", "d"]]},
@@ -887,6 +888,65 @@ class UBTreeDrafterTest(unittest.TestCase):
             write_safetensors(draft / "model.safetensors", tensors)
             with self.assertRaisesRegex(S.ConvertError, "missing UBTree tensor"):
                 Q.Drafter(draft, ck)
+
+
+@needs_regex
+class VisionInputsTest(unittest.TestCase):
+    """The vision tower's inputs on --checkpoint: preprocessor_config.json and vision_config are checked before any
+    section is written, and --no-vision builds a text-only pack."""
+
+    def convert(self, t: Path, fix, *extra: str):
+        ck = t / "ck"
+        ck.mkdir()
+        fix(ck)
+        out = t / "x.basalt"
+        r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(ck), "--out", str(out),
+                            "--workers", "1", *extra], capture_output=True, text=True)
+        return r, out
+
+    def test_missing_preprocessor_config_fails_before_writing(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            r, out = self.convert(t, lambda d: Fixture(d, preprocessor=False))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("no preprocessor_config.json", r.stderr + r.stdout)
+            self.assertIn("--no-vision", r.stderr + r.stdout)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertNotIn("writing sections:", r.stdout)
+            self.assertEqual(sorted(p.name for p in t.iterdir()), ["ck"])
+
+    def test_bad_vision_config_or_preprocessor_fails_before_writing(self):
+        def bad_vc(d):
+            Fixture(d)
+            cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+            cfg["vision_config"]["deepstack_visual_indexes"] = [3]
+            (d / "config.json").write_text(json.dumps(cfg))
+
+        def bad_pp(d):
+            Fixture(d)
+            (d / "preprocessor_config.json").write_text(json.dumps({"image_mean": [0.5] * 3}))
+
+        for msg, make in (("deepstack", bad_vc), ("preprocessor_config.json", bad_pp)):
+            with self.subTest(msg), tempfile.TemporaryDirectory() as td:
+                t = Path(td)
+                r, out = self.convert(t, make)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(msg, r.stderr + r.stdout)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertNotIn("writing sections:", r.stdout)
+                self.assertEqual(sorted(p.name for p in t.iterdir()), ["ck"])
+
+    def test_no_vision_makes_a_text_only_pack(self):
+        for preprocessor in (True, False):
+            with self.subTest(preprocessor=preprocessor), tempfile.TemporaryDirectory() as td:
+                t = Path(td)
+                r, out = self.convert(t, lambda d: Fixture(d, preprocessor=preprocessor), "--no-vision")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("not converted: the checkpoint's vision tower", r.stdout)
+                mf = ModelFile(str(out))
+                self.assertIsNone(json.loads(mf.read("meta"))["vision"])
+                for s in ("vision/mmproj", "vision/text_vocab"):
+                    self.assertNotIn(s, mf.sections)
 
 
 if __name__ == "__main__":

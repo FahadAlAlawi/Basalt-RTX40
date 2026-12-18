@@ -32,7 +32,9 @@ python3 tools/convert/convert.py --checkpoint gemma4-31b --drafter gemma4-31b-as
 - `vision/mmproj`: the vision tower as llama.cpp's clip GGUF (projector `gemma4v`): the patch embedding as the F32 convolution,
   the column and row position tables, the norms and the standardisation F32, the products and the embedding projection
   (`mm.input_projection.weight`) BF16 as stored. The 12B's patch embedder and audio projection are not converted (the
-  converter says so): its pack has no `vision/mmproj`.
+  converter says so): its pack has no `vision/mmproj`. A checkpoint without `processor_config.json` keeps its tower:
+  patch size and pooling come from `config.json`'s `vision_config` and the image processor's no-normalisation defaults
+  (`image_mean` 0, `image_std` 1), with a warning; `--no-vision` writes a text-only pack.
 - `tokenizer/*`: the checkpoint's SentencePiece-style BPE as the engine's tables: a token's bytes are its text with U+2581 as a
   space, spelled in GPT-2's byte alphabet; the byte-fallback tokens keep their `<0xNN>` text and type 6. The engine starts a
   piece from its characters (the fallback bytes for a character the vocabulary lacks) and merges by rank, as the checkpoint's
