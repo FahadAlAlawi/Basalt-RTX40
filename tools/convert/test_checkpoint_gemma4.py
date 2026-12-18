@@ -6,6 +6,7 @@ planes on tiny synthetic checkpoints.
 import concurrent.futures
 import json
 import multiprocessing
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,7 +24,8 @@ import checkpoint_qwen35 as Q  # noqa: E402
 import fp4q_cuda  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
-from test_checkpoint import write_safetensors  # noqa: E402
+from model_file import ModelFile  # noqa: E402
+from test_checkpoint import needs_regex, write_safetensors  # noqa: E402
 
 VH, VHEADS, VHD, VFF, PATCH, POOL, TABLE, TEXT_H = 8, 2, 4, 12, 2, 3, 5, 16
 rng = np.random.default_rng(5)
@@ -135,6 +137,30 @@ class VisionTower(unittest.TestCase):
     def test_clipped_linears_are_refused(self):
         with self.assertRaisesRegex(S.ConvertError, "use_clipped_linears"):
             build({"vision_cfg": {"use_clipped_linears": True}})
+
+    def test_missing_processor_config_uses_the_towers_geometry_and_no_normalisation(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            Fixture(d)
+            (d / "processor_config.json").unlink()
+            out = d / "mmproj.gguf"
+            with mock.patch("builtins.print") as pr:
+                G.mmproj(C.Checkpoint(d), out, "Tiny")
+            self.assertIn("no processor_config.json", " ".join(str(c.args[0]) for c in pr.call_args_list))
+            md = GGUFFile(out).metadata
+            self.assertEqual((md["clip.vision.patch_size"], md["clip.vision.projector.scale_factor"]), (PATCH, POOL))
+            self.assertEqual((md["clip.vision.image_mean"], md["clip.vision.image_std"]), ([0.0] * 3, [1.0] * 3))
+
+    def test_a_processor_config_with_another_geometry_is_refused(self):
+        for key, value in (("patch_size", PATCH + 1), ("pooling_kernel_size", POOL + 1), ("do_normalize", True)):
+            with tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                Fixture(d)
+                pp = json.loads((d / "processor_config.json").read_text(encoding="utf-8"))
+                pp["image_processor"][key] = value
+                (d / "processor_config.json").write_text(json.dumps(pp))
+                with self.assertRaisesRegex(S.ConvertError, "processor_config.json"):
+                    G.mmproj(C.Checkpoint(d), d / "mmproj.gguf", "Tiny")
 
 
 def _ref_f8_job(op: str, u16: np.ndarray, K: int, row0: int, rows: int, sc):
@@ -506,6 +532,138 @@ class TextNvfp4AndMxfp8(unittest.TestCase):
             c, sc = Q.fp4q_rows(mat, gs)
             want = c.tobytes() + Q.nvfp4_scale_tiles(sc).tobytes()
             self.assertEqual(got, want)
+
+
+class Gemma4Conversion(unittest.TestCase):
+    """convert.py --checkpoint on a tiny dense gemma4 checkpoint, with and without processor_config.json."""
+    TH, TFF, TVOCAB, TNQ, TNKV, THD = 256, 256, 260, 2, 1, 128
+
+    def checkpoint(self, d: Path, processor: bool = True, pp_patch: int = PATCH, extra: dict | None = None) -> Path:
+        d.mkdir()
+        tens = {}
+        P, L = G.TEXT, G.TEXT + "layers.0."
+        for name, shape in [
+            (P + "embed_tokens.weight", (self.TVOCAB, self.TH)), (P + "norm.weight", (self.TH,)),
+            (L + "input_layernorm.weight", (self.TH,)),
+            (L + "self_attn.q_proj.weight", (self.TNQ * self.THD, self.TH)),
+            (L + "self_attn.k_proj.weight", (self.TNKV * self.THD, self.TH)),
+            (L + "self_attn.v_proj.weight", (self.TNKV * self.THD, self.TH)),
+            (L + "self_attn.o_proj.weight", (self.TH, self.TNQ * self.THD)),
+            (L + "self_attn.q_norm.weight", (self.THD,)), (L + "self_attn.k_norm.weight", (self.THD,)),
+            (L + "post_attention_layernorm.weight", (self.TH,)), (L + "pre_feedforward_layernorm.weight", (self.TH,)),
+            (L + "mlp.gate_proj.weight", (self.TFF, self.TH)), (L + "mlp.up_proj.weight", (self.TFF, self.TH)),
+            (L + "mlp.down_proj.weight", (self.TH, self.TFF)), (L + "post_feedforward_layernorm.weight", (self.TH,)),
+            (L + "layer_scalar", (1,)),
+        ] + self.vision_shapes():
+            v = bf16_values(shape)
+            tens[name] = ("BF16", shape, (v.view(np.uint32) >> 16).astype("<u2").tobytes())
+        tens.update(extra or {})
+        write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+        tc = {"model_type": "gemma4_text", "num_hidden_layers": 1, "hidden_size": self.TH, "intermediate_size": self.TFF,
+              "vocab_size": self.TVOCAB, "num_attention_heads": self.TNQ, "num_key_value_heads": self.TNKV,
+              "num_global_key_value_heads": self.TNKV, "head_dim": self.THD, "global_head_dim": self.THD,
+              "layer_types": ["sliding_attention"], "enable_moe_block": False, "attention_k_eq_v": False,
+              "attention_bias": False, "hidden_size_per_layer_input": 0, "num_kv_shared_layers": 0,
+              "use_double_wide_mlp": False, "hidden_activation": "gelu_pytorch_tanh", "tie_word_embeddings": True,
+              "max_position_embeddings": 1024, "rms_norm_eps": 1e-6, "sliding_window": 128,
+              "final_logit_softcapping": 30.0,
+              "rope_parameters": {"full_attention": {"rope_type": "proportional", "rope_theta": 10000.0,
+                                                     "partial_rotary_factor": 0.25},
+                                  "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0}}}
+        vc = {"model_type": "gemma4_vision", "hidden_activation": "gelu_pytorch_tanh", "attention_bias": False,
+              "use_clipped_linears": False, "standardize": True, "hidden_size": VH, "patch_size": PATCH,
+              "pooling_kernel_size": POOL, "num_attention_heads": VHEADS, "head_dim": VHD, "intermediate_size": VFF,
+              "num_hidden_layers": 1, "rms_norm_eps": 1e-6, "position_embedding_size": TABLE,
+              "default_output_length": 280, "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"}}
+        (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc, "vision_config": vc,
+                                                   "image_token_id": 5}))
+        (d / "generation_config.json").write_text(json.dumps({"top_k": 20, "top_p": 0.95, "temperature": 0.6}))
+        (d / "README.md").write_text("---\nlicense: gemma\n---\n# tiny\n", encoding="utf-8")
+        if processor:
+            (d / "processor_config.json").write_text(json.dumps({"image_processor": {
+                "patch_size": pp_patch, "pooling_kernel_size": POOL, "do_normalize": False,
+                "image_mean": [0.0] * 3, "image_std": [1.0] * 3, "max_soft_tokens": 280}}))
+        vocab = {f"<0x{b:02X}>": b for b in range(256)}
+        vocab.update({"a": 256, "b": 257, "ab": 258, "<eos>": 259})
+        (d / "tokenizer.json").write_text(json.dumps({
+            "model": {"type": "BPE", "byte_fallback": True, "vocab": vocab, "merges": [["a", "b"]]},
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "▁"},
+            "added_tokens": [{"id": 259, "content": "<eos>", "special": True}]}))
+        (d / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<eos>", "chat_template": "{{ messages }}"}))
+        (d / "chat_template.jinja").write_text("{{ messages }}", encoding="utf-8")
+        return d
+
+    def vision_shapes(self):
+        V, B = G.VISION, G.VISION + "encoder.layers.0."
+        shapes = {V + "patch_embedder.input_proj.weight": (VH, 3 * PATCH * PATCH),
+                  V + "patch_embedder.position_embedding_table": (2, TABLE, VH),
+                  V + "std_bias": (VH,), V + "std_scale": (VH,),
+                  "model.embed_vision.embedding_projection.weight": (self.TH, VH)}
+        for k in G.VISION_BLOCK:
+            if k in ("self_attn.q_norm.weight", "self_attn.k_norm.weight"):
+                shape = (VHD,)
+            elif k.startswith("mlp."):
+                shape = (VH, VFF) if "down_proj" in k else (VFF, VH)
+            elif k.endswith(".linear.weight"):
+                shape = (VH, VH)
+            else:
+                shape = (VH,)
+            shapes[B + k] = shape
+        return list(shapes.items())
+
+    def convert(self, ck: Path, out: Path, *extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(ck), "--out", str(out),
+                               "--workers", "1", *extra], capture_output=True, text=True)
+
+    def test_a_missing_processor_config_keeps_the_vision_tower(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            ck = self.checkpoint(t / "ck", processor=False)
+            out = t / "x.basalt"
+            r = self.convert(ck, out)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("no processor_config.json", r.stdout)
+            mf = ModelFile(str(out))
+            meta = json.loads(mf.read("meta"))
+            self.assertEqual(meta["vision"]["projector"], "gemma4v")
+            self.assertIn("vision/mmproj", mf.sections)
+            mp = t / "mmproj.gguf"
+            mp.write_bytes(mf.read("vision/mmproj"))
+            md = GGUFFile(mp).metadata
+            self.assertEqual((md["clip.vision.patch_size"], md["clip.vision.projector.scale_factor"]), (PATCH, POOL))
+            self.assertEqual((md["clip.vision.image_mean"], md["clip.vision.image_std"]), ([0.0] * 3, [1.0] * 3))
+
+    def test_no_vision_makes_a_text_only_pack(self):
+        for processor in (False, True):
+            with self.subTest(processor=processor), tempfile.TemporaryDirectory() as td:
+                t = Path(td)
+                ck = self.checkpoint(t / "ck", processor=processor)
+                out = t / "x.basalt"
+                r = self.convert(ck, out, "--no-vision")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("no processor_config.json", r.stdout)
+                mf = ModelFile(str(out))
+                meta = json.loads(mf.read("meta"))
+                self.assertIsNone(meta["vision"])
+                self.assertNotIn("vision/mmproj", mf.sections)
+
+    def test_bad_vision_inputs_fail_before_any_section_is_written(self):
+        cases = [
+            ("processor_config.json", lambda d: self.checkpoint(d, pp_patch=PATCH + 1)),
+            ("no pack counterpart", lambda d: self.checkpoint(d, extra={G.VISION + "encoder.layers.0.layer_scalar":
+                                                                        ("BF16", (1,), b"\0\0")})),
+        ]
+        for msg, make in cases:
+            with self.subTest(msg), tempfile.TemporaryDirectory() as td:
+                t = Path(td)
+                ck = make(t / "ck")
+                out = t / "x.basalt"
+                r = self.convert(ck, out)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(msg, r.stdout + r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertNotIn("writing sections:", r.stdout)
+                self.assertEqual(sorted(p.name for p in t.iterdir()), ["ck"])
 
 
 if __name__ == "__main__":

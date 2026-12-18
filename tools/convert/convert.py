@@ -156,7 +156,10 @@ Options
   --name NAME        the model's name, reported by the server
   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
                      meta.conversions)
-  --no-vision        leave out the vision projector
+  --no-vision        leave out the vision projector (with a gemma4, qwen35 or inkling2 --checkpoint: a text-only
+                     pack; a gemma4 or inkling2 checkpoint without processor_config.json keeps its tower with defaults
+                     from config.json and a warning, a qwen35 checkpoint needs preprocessor_config.json unless
+                     --no-vision)
   --force            overwrite --out
 
 Every mode writes a version 2 file; its `hc8` section is computed from the file's own hyper-connection matrices

@@ -699,12 +699,56 @@ def model_kv(ck: C.Checkpoint, name: str | None, dflash2: Dflash2 | None = None)
     return kv
 
 
-def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
-    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's inkling2v layout)."""
-    vc = ck.config["vision_config"]
-    if vc.get("model_type") != "inkling2_vision" or int(vc.get("temporal_patch_size", 2)) != 2:
+def vision_params(ck: C.Checkpoint) -> tuple[dict, dict]:
+    """The vision tower's config.json vision_config and image processor (processor_config.json's image_processor). A
+    checkpoint that omits processor_config.json takes the processor's own defaults (image_mean and image_std 0.5), with
+    a warning."""
+    vc = ck.config.get("vision_config")
+    if not isinstance(vc, dict) or vc.get("model_type") != "inkling2_vision" or int(vc.get("temporal_patch_size", 2)) != 2:
         raise S.ConvertError("config.json: the vision tower is not Inkling 2's")
-    pp = json.loads((ck.dir / "processor_config.json").read_text(encoding="utf-8")).get("image_processor", {})
+    if vc.get("projector_bias"):
+        raise S.ConvertError("config.json: a vision projector with biases")
+    try:
+        for k in ("text_hidden_size", "native_patch_size", "posemb_grid_size", "hidden_size", "num_hidden_layers",
+                  "num_attention_heads", "adapter_merge_size", "layer_norm_eps"):
+            float(vc[k])
+    except (KeyError, TypeError, ValueError) as e:
+        raise S.ConvertError(f"config.json: vision_config: {e}")
+    pp_file = ck.dir / "processor_config.json"
+    if pp_file.is_file():
+        try:
+            pp = json.loads(pp_file.read_text(encoding="utf-8")).get("image_processor", {})
+            for k in ("image_mean", "image_std"):
+                if k in pp:
+                    [float(x) for x in pp[k]]
+        except (OSError, ValueError, TypeError, AttributeError) as e:
+            raise S.ConvertError(f"processor_config.json: {e}")
+    else:
+        pp = {}
+        print(f"warning: {ck.dir} has no processor_config.json; the vision tower takes image_mean [0.5, 0.5, 0.5] and "
+              "image_std [0.5, 0.5, 0.5]", flush=True)
+    return vc, pp
+
+
+def check_vision_tensors(ck: C.Checkpoint, vc: dict) -> None:
+    """The tower's tensors the mmproj writer reads: present, BF16 or F32, and the patch embedding [hidden, 3 x patch x patch]."""
+    h, patch = int(vc["hidden_size"]), int(vc["native_patch_size"])
+    names = ["model.visual.backbone.embeddings.patch_embedding.weight", *VISION_GLOBAL]
+    names += [f"model.visual.backbone.layers.{l}.{k}" for l in range(int(vc["num_hidden_layers"])) for k in VISION_BLOCK]
+    for k in names:
+        if k not in ck.t:
+            raise S.ConvertError(f"the vision tower has no {k}")
+        if ck.t[k][2] not in ("BF16", "F32"):
+            raise S.ConvertError(f"{k} is {ck.t[k][2]}")
+    shape = ck.t["model.visual.backbone.embeddings.patch_embedding.weight"][3]
+    if shape != [h, 3 * patch * patch]:
+        raise S.ConvertError(f"the patch embedding has shape {shape}")
+
+
+def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str, params: tuple | None = None) -> None:
+    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's inkling2v layout)."""
+    vc, pp = params or vision_params(ck)
+    check_vision_tensors(ck, vc)
     h, patch, grid = int(vc["hidden_size"]), int(vc["native_patch_size"]), int(vc["posemb_grid_size"])
     w = GGUFWriter()
     for k, v, t in (("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
@@ -721,8 +765,6 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
         w.add(k, v, t)
     w.add("clip.vision.image_mean", [float(x) for x in pp.get("image_mean", [0.5] * 3)], "array:f32")
     w.add("clip.vision.image_std", [float(x) for x in pp.get("image_std", [0.5] * 3)], "array:f32")
-    if vc.get("projector_bias"):
-        raise S.ConvertError("config.json: a vision projector with biases")
 
     def put(gname, x, ty):
         if ty == "BF16":
@@ -733,8 +775,6 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
             w.add_raw(gname, list(reversed(a.shape)), "F32", a.tobytes())
 
     pw = ck.values("model.visual.backbone.embeddings.patch_embedding.weight")   # [out, (py, px, c)]
-    if pw.shape != (h, 3 * patch * patch):
-        raise S.ConvertError(f"the patch embedding has shape {list(pw.shape)}")
     put("v.patch_embd.weight", pw.reshape(h, patch, patch, 3).transpose(0, 3, 1, 2), "F32")
     for k, (g, ty) in VISION_GLOBAL.items():
         put(g, ck.values(k), ty)
@@ -766,6 +806,13 @@ def build(a, Job, fingerprint, die) -> None:
         experts = Experts(ck)
         name = a.name or "Inkling 2 Mini"
         kv = model_kv(ck, name, dflash2=dflash2)
+        vision = not getattr(a, "no_vision", False)
+        vp = None
+        if vision:   # the vision tower's inputs and tensors: checked before any pack section is written
+            vp = vision_params(ck)
+            check_vision_tensors(ck, vp[0])
+        elif ck.config.get("vision_config"):
+            print("not converted: the checkpoint's vision tower (the pack reads text only)", flush=True)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -789,9 +836,10 @@ def build(a, Job, fingerprint, die) -> None:
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
-            job.file("vision/mmproj", mp)
+            if vision:
+                mp = pathlib.Path(tmp) / "mmproj.gguf"
+                mmproj(ck, mp, name, vp)
+                job.file("vision/mmproj", mp)
             tens = {}
             every = dict(plan.tensors, **(dflash2.tensors if dflash2 else {}))
             for n, off in zip(names, offs):
@@ -809,7 +857,7 @@ def build(a, Job, fingerprint, die) -> None:
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
                 "hf_config": ck.config,
-                "vision": {"projector": "inkling2v", "source": "the checkpoint's BF16 vision tower"},
+                "vision": {"projector": "inkling2v", "source": "the checkpoint's BF16 vision tower"} if vision else None,
                 "dspark": {"source": "mtp.safetensors", "form": "BF16 and F32 as stored"} if (not dflash2 and ck.config.get("mtp_config")) else None,
                 **({"dflash2": {"source": pathlib.Path(dflash2_dir).name, "files": [source_entry(p) for p in dflash2.files],
                                 "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16 (padded vocabulary rows dropped)"}}

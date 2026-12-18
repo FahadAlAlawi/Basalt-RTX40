@@ -127,8 +127,12 @@ def from_checkpoint(a) -> None:
     draft_vocab = qwen4_draft_vocab(len(kv["tokenizer.ggml.tokens"])) if ck_mtp is not None else None
     if vision:
         import checkpoint_qwen35 as Q35
-        if not (ck.dir / "preprocessor_config.json").is_file():
-            die(f"{ck.dir} has a vision tower and no preprocessor_config.json (its image mean and std); --no-vision leaves the tower out")
+        vp = None
+        try:
+            vp = Q35.vision_params(ck)
+            Q35.check_vision_tensors(ck, vp[0])
+        except S.ConvertError as e:
+            die(str(e))
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -193,7 +197,7 @@ def from_checkpoint(a) -> None:
                     job.bytes("mtp/draft_vocab", draft_vocab)
             if vision:   # no BASE: the vision tower from the checkpoint, as the clip GGUF the encoder reads
                 mp, tv = Path(tmp) / "mmproj.gguf", Path(tmp) / "text_vocab.gguf"
-                Q35.mmproj(ck, mp, a.name or ck.dir.name)
+                Q35.mmproj(ck, mp, a.name or ck.dir.name, vp)
                 # (the n-gram hash constants are 64-bit: the vocabulary sidecar has no use for them)
                 Q35.text_vocab({k: v for k, v in kv.items() if not k.startswith("qwen4exp.ple.")}, tv)
                 job.file("vision/mmproj", mp)

@@ -579,12 +579,51 @@ VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5"
                 "qwen4_exp_vision")
 
 
-def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
-    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
-    vc = ck.config["vision_config"]
-    if vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
+def vision_params(ck: C.Checkpoint) -> tuple[dict, dict]:
+    """The vision tower's config.json vision_config and preprocessor_config.json (image_mean, image_std): every check
+    the mmproj writer makes on them, so a bad checkpoint fails before any pack section is written."""
+    vc = ck.config.get("vision_config")
+    if not isinstance(vc, dict) or vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
         raise S.ConvertError("config.json: the vision tower is not the Qwen3-VL one without deepstack layers")
-    pp = json.loads((ck.dir / "preprocessor_config.json").read_text(encoding="utf-8"))
+    if vc.get("hidden_act") != "gelu_pytorch_tanh" or int(vc.get("temporal_patch_size", 0)) != 2:
+        raise S.ConvertError("config.json: the vision tower's activation or temporal patch differs from Qwen3-VL's")
+    try:
+        for k in ("out_hidden_size", "patch_size", "hidden_size", "intermediate_size", "depth", "num_heads",
+                  "spatial_merge_size"):
+            int(vc[k])
+    except (KeyError, TypeError, ValueError) as e:
+        raise S.ConvertError(f"config.json: vision_config: {e}")
+    pp_file = ck.dir / "preprocessor_config.json"
+    if not pp_file.is_file():
+        raise S.ConvertError(f"{ck.dir} has a vision tower and no preprocessor_config.json (its image mean and std); "
+                             "--no-vision leaves the tower out")
+    try:
+        pp = json.loads(pp_file.read_text(encoding="utf-8"))
+        [float(x) for x in pp["image_mean"]]
+        [float(x) for x in pp["image_std"]]
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        raise S.ConvertError(f"preprocessor_config.json: {e}")
+    return vc, pp
+
+
+def check_vision_tensors(ck: C.Checkpoint, vc: dict) -> None:
+    """The tower's tensors the mmproj writer reads: present, BF16 or F32, and the patch embedding [out, 3, 2, 16, 16]."""
+    names = ["model.visual.patch_embed.proj.weight", *VISION_GLOBAL]
+    names += [f"model.visual.blocks.{l}.{k}" for l in range(int(vc["depth"])) for k in VISION_BLOCK]
+    for k in names:
+        if k not in ck.t:
+            raise S.ConvertError(f"the vision tower has no {k}")
+        if ck.t[k][2] not in ("BF16", "F32"):
+            raise S.ConvertError(f"{k} is {ck.t[k][2]}")
+    shape = ck.t["model.visual.patch_embed.proj.weight"][3]
+    if len(shape) != 5 or shape[2] != 2:
+        raise S.ConvertError(f"model.visual.patch_embed.proj.weight has shape {shape}")
+
+
+def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str, params: tuple | None = None) -> None:
+    """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
+    vc, pp = params or vision_params(ck)
+    check_vision_tensors(ck, vc)
     w = GGUFWriter()
     for k, v, t in (("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
                     ("general.name", name + " (mmproj)", "string"), ("clip.has_vision_encoder", True, "bool"),
@@ -600,8 +639,6 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
         w.add(k, v, t)
     w.add("clip.vision.image_mean", [float(x) for x in pp["image_mean"]], "array:f32")
     w.add("clip.vision.image_std", [float(x) for x in pp["image_std"]], "array:f32")
-    if vc.get("hidden_act") != "gelu_pytorch_tanh" or int(vc["temporal_patch_size"]) != 2:
-        raise S.ConvertError("config.json: the vision tower's activation or temporal patch differs from Qwen3-VL's")
 
     def put(gname, src, ty):
         x = ck.values(src)
@@ -618,8 +655,6 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     for k, (g, ty) in VISION_GLOBAL.items():
         put(g, k, ty)
     pw = ck.values("model.visual.patch_embed.proj.weight")     # [out, 3, t=2, 16, 16]
-    if pw.ndim != 5 or pw.shape[2] != 2:
-        raise S.ConvertError(f"model.visual.patch_embed.proj.weight has shape {list(pw.shape)}")
     for t, g in ((0, "v.patch_embd.weight"), (1, "v.patch_embd.weight.1")):
         a = np.ascontiguousarray(pw[:, :, t], dtype="<f4")      # [out, 3, 16, 16] -> ne [16, 16, 3, out]
         w.add_raw(g, list(reversed(a.shape)), "F32", a.tobytes())
@@ -829,6 +864,13 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         drafter = Drafter(a.drafter, ck) if getattr(a, "drafter", None) else None
         if drafter:
             kv.update(drafter.kv())
+        vision = not getattr(a, "no_vision", False)
+        vp = None
+        if vision:   # the vision tower's inputs and tensors: checked before any pack section is written
+            vp = vision_params(ck)
+            check_vision_tensors(ck, vp[0])
+        elif ck.config.get("vision_config"):
+            print("not converted: the checkpoint's vision tower (the pack reads text only)", flush=True)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -858,12 +900,13 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
-            job.file("vision/mmproj", mp)
-            tv = pathlib.Path(tmp) / "text_vocab.gguf"
-            text_vocab(kv, tv)
-            job.file("vision/text_vocab", tv)
+            if vision:
+                mp = pathlib.Path(tmp) / "mmproj.gguf"
+                mmproj(ck, mp, name, vp)
+                job.file("vision/mmproj", mp)
+                tv = pathlib.Path(tmp) / "text_vocab.gguf"
+                text_vocab(kv, tv)
+                job.file("vision/text_vocab", tv)
             extra = plan.write_sections(job, w, pool)
             tens = {}
             every = dict(plan.tensors, **(drafter.tensors if drafter else {}))
@@ -885,7 +928,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},
                 **extra,
-                "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"},
+                "vision": {"projector": "qwen3vl_merger", "source": "the checkpoint's BF16 vision tower"} if vision else None,
                 "mtp": {"layers": int(ck.text.get("mtp_num_hidden_layers", 0)), "source": "the checkpoint's BF16 mtp.*, Q8_0"},
                 **({"dflash": {"source": pathlib.Path(a.drafter).name, "files": [source_entry(p) for p in drafter.files],
                                "form": "projections Q8_0 from BF16, norms and conv base kernels F32, selector BF16"}}
