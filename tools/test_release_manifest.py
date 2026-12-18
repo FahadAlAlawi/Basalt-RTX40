@@ -18,16 +18,20 @@ def test_package_includes_bench_device_helper(tmp_path, windows):
     (tmp_path / "bin").mkdir()
     for name in set(package.EXECUTABLES) | {"basalt-device"}:
         (tmp_path / "bin" / (name + suffix)).touch()
-    for rel in package.FILES + package.TOOLS:
+    for rel in package.FILES + package.TOOLS + package.WINDOWS_FILES:
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     for tree in package.TREES:
         (tmp_path / tree).mkdir(parents=True, exist_ok=True)
 
-    executables = {rel for _, rel, exe in package.members(tmp_path, windows) if exe}
+    entries = package.members(tmp_path, windows)
+    executables = {rel for _, rel, exe in entries if exe}
+    names = {rel for _, rel, _ in entries}
     assert f"bin/basalt-bench{suffix}" in executables
     assert f"bin/basalt-device{suffix}" in executables
+    for rel in package.WINDOWS_FILES:
+        assert (rel in names) == windows
 
 
 def folder(tmp_path):

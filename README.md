@@ -235,6 +235,18 @@ notes](https://github.com/FahadAlAlawi/Basalt-RTX40/releases/tag/Basalt-RTX40-v0
 
 ------------------------------------------------------------------------
 
+## Offline benchmark (Windows)
+
+The Windows release archive includes `Run-Basalt-RTX40-Bench.bat` and
+`Basalt-RTX40-offline-bench-v1.ps1` at its root. Double-click the
+batch file to pick a model from `models\` and a KV format detected from
+the engine itself. It runs the fixed 8K/16K/32K prefill and
+`conv`/`struct`/`prose` decode workload for 3 passes, seed 1, and writes
+raw JSON, a GitHub Markdown table and an X post draft into `benchmarks\`.
+
+See [Offline benchmark](docs/offline-benchmark.md) for parameters,
+non-interactive use and output details.
+
 ## Extended benchmark results
 
 The tables below preserve the earlier extended benchmark run using a
@@ -403,6 +415,7 @@ Refer to each source for pack availability and licensing.
 | [Models](docs/models/index.md)                           | Model packs, capabilities and compatibility. |
 | [Model Files](docs/model-file.md)                        | Model file formats and conversion.           |
 | [Building from Source](docs/building.md)                 | Build Basalt-RTX40 yourself.                 |
+| [Offline Benchmark](docs/offline-benchmark.md)           | Windows benchmark runner and its outputs.    |
 
 ## Project background
 
