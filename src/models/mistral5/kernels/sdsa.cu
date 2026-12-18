@@ -7,6 +7,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -143,22 +144,31 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 }
 
 // m16n8k32 e4m3 x e4m3 -> f32 with both scales 2^0 (unit): the products exact, the sums the tensor core's. The
-// block-scaled mma is sm_100 only; Ada runs the plain e4m3 mma, the same products and sums since the scales are 1.
+// block-scaled mma is sm_100 only; Ada converts the E4M3 codes to f16 (every E4M3 value is an f16) and runs two
+// m16n8k16 f16 mma (as mxfp8_ada does), which keeps the sums in fp32 without the reduced-precision FP8 accumulator.
+__device__ __forceinline__ unsigned e4m3x2_h2(unsigned v) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (v & 0xffffu), __NV_E4M3);
+    return (unsigned) h.x | ((unsigned) h.y << 16);
+}
+__device__ __forceinline__ void mma_f16_acc(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                            unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short z = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};
-"
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
-#else
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};
-"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    mma_f16_acc(c, e4m3x2_h2(a[0]), e4m3x2_h2(a[1]), e4m3x2_h2(a[0] >> 16), e4m3x2_h2(a[1] >> 16),
+                e4m3x2_h2(b0), e4m3x2_h2(b0 >> 16));
+    mma_f16_acc(c, e4m3x2_h2(a[2]), e4m3x2_h2(a[3]), e4m3x2_h2(a[2] >> 16), e4m3x2_h2(a[3] >> 16),
+                e4m3x2_h2(b1), e4m3x2_h2(b1 >> 16));
 #endif
 }
 
