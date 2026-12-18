@@ -233,13 +233,11 @@ int main() {
         const auto same = [&] {
             return r.cells() == plain.cells() && r.mapped_bytes() == plain.mapped_bytes() && r.grow_bytes(8 * kGrid) == plain.grow_bytes(8 * kGrid);
         };
-#ifdef _WIN32
-        // WDDM accounts a VMM page in cudaMemGetInfo when it is mapped, not when the reservoir creates it, so the
-        // free-VRAM delta is not a creation counter there; owned_bytes/free_bytes below are.
-        const auto near = [](size_t, size_t) { return true; };
-#else
-        const auto near = [](size_t x, size_t y) { return (x > y ? x - y : y - x) <= (4u << 20); };
-#endif
+        // The free-VRAM delta is not a creation counter on a paging driver (WDDM accounts a VMM page when mapped);
+        // owned_bytes/free_bytes below are the check there. Use the platform predicate instead of a raw OS macro.
+        const auto near = [&](size_t x, size_t y) {
+            return !check_free_vram || (x > y ? x - y : y - x) <= (4u << 20);
+        };
         const auto free_beside = [&] { return free_vram() + (size_t) plain.mapped_bytes(); };   // the free VRAM without `plain`'s cells
         if (!r.map(kGrid, err) || !plain.map(kGrid, err) || !same()) return fail("map before the floor", err);
         if (res.owned_bytes() != r.mapped_bytes() || res.free_bytes() != 0) return fail("the arena's pages are the reservoir's");
