@@ -17,7 +17,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, QueueFull, QueueTimeout, ServerStarting)
+                                 ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
 from serve.security import (frame_ancestors, host_allowed, host_names_for, key_matches, loopback_request, origin_allowed,
                             page_origin, peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
@@ -66,6 +66,7 @@ OWN_PAGE_ROUTES = {
     "/api/monitor/clear": "the request monitor can be cleared",
     "/sleep": "the model can be put to sleep or woken",
     "/wake": "the model can be put to sleep or woken",
+    "/pause": "the server can be paused and resumed",
     "/unload": "the model can be loaded or unloaded",
     "/load": "the model can be loaded or unloaded",
     "/v1/load": "the model can be loaded or unloaded",
@@ -102,7 +103,7 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
-    "/load", "/unload", "/sleep", "/wake", "/models/load", "/models/unload",
+    "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear", "/shutdown",
 })
 WEB_PREFIXES = ("/web/", "/fonts/")
@@ -612,6 +613,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineStuck, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                except ServerPaused as e:
+                    self._starting(e)
                 except (QueueFull, QueueTimeout) as e:
                     self._queue_refused(e)
                 except ClientGone:
@@ -650,6 +653,16 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     stop = getattr(self.server, "stop_request", None)
                     if stop is not None:
                         stop.set()      # main() raises KeyboardInterrupt on its own loop: Ctrl+C's exit path
+                    return
+                if path == "/pause":                             # refuse new requests at once; unload if asked
+                    if req and set(req) != {"unload"}:
+                        raise ValueError('send an empty JSON object, or {"unload": true|false}')
+                    unload = req.get("unload", False)
+                    if not isinstance(unload, bool):
+                        raise ValueError("unload: true or false")
+                    result = router.pause(unload)
+                    self._json(200, {"status": "paused"} if result == "paused"
+                                else {"status": "paused", "unload": result})
                     return
                 if path.startswith("/v1/responses/"):        # nothing is stored
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
@@ -837,6 +850,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             except ModelBusy as e:
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except ServerStarting as e:
+                self._starting(e)
+            except ServerPaused as e:                         # the pause's refusal carries Retry-After
                 self._starting(e)
             except (QueueFull, QueueTimeout) as e:
                 self._queue_refused(e)

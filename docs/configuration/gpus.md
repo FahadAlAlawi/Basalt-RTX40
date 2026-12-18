@@ -136,7 +136,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
-| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
+| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; on this fork the peer is an Ada card | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
@@ -328,5 +328,5 @@ What such a peer does:
   every message that names a capability names sm_89, and a Blackwell card is refused outright
   (`gpu 1: GPU 1 (RTX 5090) is sm_120; this fork builds for sm_89 (Ada); Blackwell cards are served by upstream`).
 
-Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
-welcome ([community](../community.md)).
+Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
+are welcome ([community](../community.md)).
