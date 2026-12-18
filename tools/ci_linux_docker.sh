@@ -35,8 +35,8 @@ find /work -type f \( -name "*.sh" -o -name "*.py" -o -name "*.cjs" -o -name "*.
 # The lint gates are "git grep" based, so the snapshot must be a repository: .git is not shipped in (it is large and
 # untracked state would confuse the counts), a single commit of the working tree is what they read.
 git init -q && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -qm "ci snapshot"
-python3 -m pip install --break-system-packages -q uv==0.12.19
-UV_PROJECT_ENVIRONMENT=/work/.venv uv sync --locked --inexact --group test
+python3 -m pip install --break-system-packages -q --timeout 20 --retries 3 uv==0.12.19
+UV_HTTP_TIMEOUT=60 UV_HTTP_RETRIES=5 UV_PROJECT_ENVIRONMENT=/work/.venv uv sync --locked --inexact --group test
 PY=/work/.venv/bin/python
 
 step_lint() {
