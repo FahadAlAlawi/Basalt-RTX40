@@ -32,8 +32,8 @@ def report(name, ok, *details):
 
 def row(odd=False):
     r = {"submitter": "tester", "date": "2026-10-24", "commit": "abc1234", "preset": "community-1", "model": "Qwen3.8-Flash-Next",
-         "gpus": [{"name": "RTX 5090", "vram_gib": 32, "power_w": 400, "pcie": "5.0 x16", "h2d_gbps": 55.3},
-                  {"name": "RTX 5060 Ti", "vram_gib": 16, "power_w": 180, "pcie": "5.0 x8", "h2d_gbps": 27.9}],
+         "gpus": [{"name": "RTX 5090", "vram_gib": 32, "power_w": 400, "pcie": "5.0 x16", "h2d_gbps": 55.3, "sm_mhz": 2910, "mem_mhz": 14001},
+                  {"name": "RTX 5060 Ti", "vram_gib": 16, "power_w": 180, "pcie": "5.0 x8", "h2d_gbps": 27.9, "sm_mhz": 2572, "mem_mhz": 14001}],
          "ram_gib": 64, "cpu": "Test CPU 9, 16 cores", "ram_gbps": 78.2, "os": "Linux", "quant": "NVFP4", "kv": "int8",
          "prefill_16k_tps": 1234.5, "prefill_64k_tps": 2345.6, "decode_tps": 345.7,
          "decode_conv_tps": 400.1, "decode_struct_tps": 500.3, "decode_prose_tps": 300.2,
@@ -74,36 +74,6 @@ def check(community, *flags):
     return r.returncode, r.stdout
 
 
-CHUNK = 50  # Windows caps a command line at 32,767 characters; 50 real run paths stay near 3,500
-
-
-def run_ids(items):
-    """--ids in chunks, concatenated in order: one id per file regardless of how deep the checkout sits."""
-    out, err = [], []
-    for i in range(0, len(items), CHUNK):
-        ran = subprocess.run([exe, "--ids", *items[i:i + CHUNK]], capture_output=True, text=True)
-        if ran.returncode != 0:
-            return ran
-        out.append(ran.stdout)
-        err.append(ran.stderr)
-    return subprocess.CompletedProcess([exe, "--ids"], 0, "".join(out), "".join(err))
-
-
-def run_dup(items):
-    """--dup over each chunk and every pair of chunks. A duplicate pair spans two chunks at most, so this reports
-    exactly what one call over the whole list reports, without the command line that call needs."""
-    parts = [items[i:i + CHUNK] for i in range(0, len(items), CHUNK)]
-    out, err = [], []
-    for i, part in enumerate(parts):
-        for group in [part] + [part + other for other in parts[i + 1:]]:
-            ran = subprocess.run([exe, "--dup", *group], capture_output=True, text=True)
-            if ran.returncode != 0:
-                return ran
-            out.append(ran.stdout)
-            err.append(ran.stderr)
-    return subprocess.CompletedProcess([exe, "--dup"], 0, "".join(out), "".join(err))
-
-
 with tempfile.TemporaryDirectory() as d:
     # the bench's file is the checker's house format, at the checker's path
     for case in ("plain", "odd"):
@@ -125,10 +95,10 @@ with tempfile.TemporaryDirectory() as d:
     odd = os.path.join(d, "odd.json")
     cb.write_text(odd, cb.canonical_row(row(True)))
     files = real_files + [odd]
-    ran = run_ids(files)
+    ran = subprocess.run([exe, "--ids", "-"], input="\n".join(files) + "\n", capture_output=True, text=True, encoding="utf-8")
     want = [cb.row_id(json.loads(cb.read_text(f))) for f in files]
     report(f"ids of {len(files)} files match row_id", ran.returncode == 0 and ran.stdout.split() == want, ran.stdout[:200], ran.stderr)
-    ran = run_dup(real_files)
+    ran = subprocess.run([exe, "--dup", "-"], input="\n".join(real_files) + "\n", capture_output=True, text=True, encoding="utf-8")
     report("the real runs hold no duplicate setup", ran.returncode == 0 and ran.stdout.strip() == "" and check(os.path.join(root, "docs", "community"))[0] == 0, ran.stdout)
 
     # the setup rule: (name, change, same setup?); C++ and Python agree on each, and the checker refuses the pairs that
@@ -144,7 +114,7 @@ with tempfile.TemporaryDirectory() as d:
     variants = [
         ("identical", edit(), True), ("submitter case", edit(submitter="TESTer"), True), ("kv", edit(kv="fp16"), True),
         ("numbers and notes", edit(decode_tps=1.5, prefill_16k_tps=2.5, date="2026-11-01", commit="def5678", notes="n"), True),
-        ("link figures", gpu(0, pcie="4.0 x8", h2d_gbps=1.5), True), ("ram_gbps", edit(ram_gbps=1.5), True),
+        ("link figures", gpu(0, pcie="4.0 x8", h2d_gbps=1.5, sm_mhz=2400, mem_mhz=12000), True), ("ram_gbps", edit(ram_gbps=1.5), True),
         ("cpu missing", drop("cpu", "ram_gbps"), True),
         ("submitter", edit(submitter="other"), False), ("model", edit(model="DeepSeek-V4.1-Flash"), False), ("quant", edit(quant="IQ4_XS"), False),
         ("gpu power", gpu(0, power_w=401), False), ("gpu vram", gpu(1, vram_gib=17), False), ("gpu name", gpu(1, name="RTX 5070"), False),

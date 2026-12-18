@@ -1,6 +1,7 @@
 // src/core/device.cu - the CUDA side of the runtime core.
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/build_archs.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
@@ -93,6 +94,16 @@ bool device_pci_bus_id(int ordinal, std::string& id) {
     return true;
 }
 
+bool device_is_integrated(int ordinal) {
+    if (ordinal < 0) return false;
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return integrated != 0;
+}
+
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
     std::string bus;
@@ -118,10 +129,7 @@ DeviceRates device_rates(int ordinal) {
         // an integrated GPU hangs off no PCIe link, yet its driver answers generation 1 at width x1, both with
         // NVML_SUCCESS: a plan built on that 0.25 GB/s "link" is worse off than on nothing, which is what a card
         // NVML cannot open leaves as unknown.
-        int integrated = 0;
-        const bool asked = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, ordinal) == cudaSuccess;
-        if (!asked) cudaGetLastError();   // a probe that failed leaves its code for whatever reads the last error next
-        const bool on_link = !asked || integrated == 0;
+        const bool on_link = !device_is_integrated(ordinal);
         if (on_link && gen && width && gen(h, &g) == 0 && width(h, &w) == 0 && g >= 1 && g <= 6)
             r.link_bytes = kLaneBytes[g] * w;
         if (clk && clk(h, 1 /* NVML_CLOCK_SM */, &mhz) == 0) r.sm_hz = (double) sms * mhz * 1e6;
@@ -188,6 +196,12 @@ bool devices_allocate(const std::vector<int>& ordinals, std::string& why) {
 }
 
 double device_h2d_gbps(int ordinal) {
+    // The timed rate does not change in a run: probe once per card.
+    static std::atomic<double> cached[64];
+    if (ordinal >= 0 && ordinal < 64) {
+        const double rate = cached[ordinal].load(std::memory_order_relaxed);
+        if (rate > 0.0) return rate;
+    }
     constexpr size_t kBytes = 256ull << 20;
     constexpr int kCopies = 6;
     int prev = 0;
@@ -225,6 +239,7 @@ double device_h2d_gbps(int ordinal) {
     if (host) cudaFreeHost(host);
     cudaGetLastError();
     cudaSetDevice(prev);
+    if (best > 0.0 && ordinal >= 0 && ordinal < 64) cached[ordinal].store(best, std::memory_order_relaxed);
     return best;
 }
 
@@ -272,11 +287,9 @@ DeviceInfo device_info(int ordinal) {
     check(cudaDriverGetVersion(&d.driver_version), "cudaDriverGetVersion");
     check(cudaRuntimeGetVersion(&d.runtime_version), "cudaRuntimeGetVersion");
 
-    // Ada fork: the binary holds code for compute capability 8.9 only; a card of another capability is refused
-    // here rather than failing at its first kernel launch. (Blackwell's 12.0 branch is dropped on purpose -
-    // upstream serves those cards; the same check keeps the build_has_arch gate below as the single source.)
-    const bool cc_ok = (d.cc_major == 8 && d.cc_minor == 9);
-    if (!cc_ok) {
+    // The binary holds code for one compute capability only (Ada fork: 8.9); a card of another capability is
+    // refused here rather than failing at its first kernel launch.
+    if (!cuda_cc_is_ours(d.cc_major, d.cc_minor)) {
         throw CudaError("device " + d.name + " reports compute capability " + std::to_string(d.cc_major) + "." +
                             std::to_string(d.cc_minor) + "; this fork needs an NVIDIA GPU of compute capability 8.9 (Ada)",
                         -1);

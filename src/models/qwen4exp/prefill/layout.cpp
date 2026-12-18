@@ -52,7 +52,7 @@ bool fused_ring() {
     // buffers; its covered layers still take the fused kernels.
     static const bool all = [&lay] {
         for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
+            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type, (int) f.n_embd, (int) f.n_ff)) return false;
         return !lay.fmt.empty();
     }();
     return all;
@@ -132,7 +132,7 @@ uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
 // kernels' fallbacks.
 bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaShapes& s, int64_t cap) {
     const core::QsaState& q = ss.qsa_states[ss.qsa_primary()];
-    return !q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5 && !q.kv_turbo3 && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
+    return !q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5 && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
            s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
 }
 // The bytes of `attn`: the attention's FP32 rows, or on the BF16 path (`bf`) the union tiles; in both the partitioned
@@ -170,7 +170,7 @@ const MmqPlan& mmq_plan() {
     static const MmqPlan plan = [] {
         MmqPlan p;
         const auto& lay = basalt::kernels::cpu::expert_layout();
-        // Prefill::peer_bytes calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
+        // Prefill::peer_memory calls mmq_plan() during cache sizing before sync_dims(g) updates N/FF.
         const auto& sh = basalt::models::qwen4exp::active_shape();
         const int64_t plan_n = sh.embd;
         const int64_t plan_ff = lay.native && !lay.fmt.empty() ? lay.fmt[0].n_ff : sh.ff;

@@ -18,10 +18,9 @@ command -v docker >/dev/null || { echo "docker not found" >&2; exit 1; }
 docker info >/dev/null 2>&1 || { echo "Docker Desktop is not running" >&2; exit 1; }
 
 echo "== image $IMAGE, steps=$STEPS, jobs=$JOBS"
-# The tree goes in over stdin as a tar (tracked files plus the workflows), not as a bind mount: an NTFS mount makes a
-# 1,200-target CUDA build several times slower, and build-* / models / .venv must not travel anyway.
-tar --exclude='./build*' --exclude='./.git' --exclude='./.venv' --exclude='./models' --exclude='./bin' \
-    --exclude='./gate' --exclude='./local_bench' -cf - . \
+# Only tracked files travel, exactly like a GitHub checkout; local ignored state (models, notes, configs,
+# build trees, bin copies, .api_key) must not enter the snapshot or trip the file-classification gate.
+git ls-files -z | tar --null -T - -cf - \
 | docker run --rm -i -e STEPS="$STEPS" -e JOBS="$JOBS" -w / "$IMAGE" bash -lc '
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C
@@ -36,19 +35,23 @@ find /work -type f \( -name "*.sh" -o -name "*.py" -o -name "*.cjs" -o -name "*.
 # The lint gates are "git grep" based, so the snapshot must be a repository: .git is not shipped in (it is large and
 # untracked state would confuse the counts), a single commit of the working tree is what they read.
 git init -q && git add -A && git -c user.name=ci -c user.email=ci@localhost commit -qm "ci snapshot"
-python3 -m pip install --break-system-packages -q -r requirements.txt
+python3 -m pip install --break-system-packages -q --timeout 20 --retries 3 uv==0.12.19
+UV_HTTP_TIMEOUT=60 UV_HTTP_RETRIES=5 UV_PROJECT_ENVIRONMENT=/work/.venv uv sync --locked --inexact --group test
+PY=/work/.venv/bin/python
 
 step_lint() {
   echo "== lint: the gates the CI runs before building"
   tools/check_platform_boundary.sh
   tools/check_stderr_logging.sh
   tools/check_cu_includes.sh
+  python3 tools/check_file_lines.py
+  python3 tools/flags/gen.py --check
 }
 step_build() {
   echo "== configure (WERROR=ON, CUDA 89, all models) + build"
   cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWERROR=ON -DBASALT_MODELS=all -DBUILD_TESTING=ON \
         -DCMAKE_CUDA_ARCHITECTURES=89 -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-        -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DPython3_EXECUTABLE="$(python3 -c "import sys;print(sys.executable)")"
+        -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DPython3_EXECUTABLE="$PY"
   cmake --build build -j "$JOBS" -- -k 0
 }
 step_tests() {

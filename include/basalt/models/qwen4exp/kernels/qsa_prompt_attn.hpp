@@ -11,14 +11,14 @@
 //   * q.k and p.v are m16n8k16 FP16 MMAs with FP32 accumulation over the 12 query heads of the KV head (+4 pad rows);
 //   * the stored values enter exactly: int8 codes are exact in FP16 and their per-64 scales are applied in FP32
 //     (to the q.k partial of each 64-dim group, and folded into p for p.v); FP16 KV is used as is;
-//   * Q4_0 KV: q and p are split into FP16 hi + lo parts (two MMAs each), so they keep ~22 bits: the
+//   * K8V4 and NVFP4: q and p are split into FP16 hi + lo parts (two MMAs each), so they keep ~22 bits: the
 //     result differs from the FP32 kernel by summation order and the exp2 rounding, not by an FP16 cast.
 //   * int8 and fp16 KV: one FP16 MMA with FP32 accumulation (q and p rounded to FP16; int8's V scale folded into the
 //     FP16 B operand, fp16 K and V used as stored). Each warp owns whole 16-cell tiles with its own online softmax and
 //     the four are merged once at the end, so there are no block syncs in the cell loop.
 // Not bitwise equal to `qsa_decode_attn_batch`; `qsa_prompt_attn_parity` bounds the difference and the prompt
-// quality gate (needles, teacher-forced top-1) checks it end to end. Q4_0 KV (mode 4): each block's codes enter
-// exactly as int8 and its scale (one per 32 values) in FP32, as int8 KV's do (PROMPT_ATTN_Q4=0: the old kernel).
+// quality gate (needles, teacher-forced top-1) checks it end to end. K8V4 values use Q4_0 blocks;
+// NVFP4 uses its own E2M1 codes and E4M3 scales in the packed block layout.
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
@@ -31,6 +31,13 @@ namespace basalt::kernels {
 /// geometry is not 24 heads / 2 KV heads / 256: the caller then uses the old kernel.
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
+
+/// Split-decode tensor-core attention for the warp-supported quantized KV formats (Q4_0, K8V4, NVFP4, K8V5):
+/// writes per-chunk partials into part_acc/part_m/part_l for attn_merge_kernel. Returns false
+/// (nothing launched) for other formats or unsupported geometry, and the caller keeps the scalar decode kernel.
+bool qsa_decode_attn_mma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int64_t n_q,
+                         int n_chunks, int64_t stride, void* stream);
 
 /// `qsa_prompt_attn_batch` followed by the prompt path's output gate in one kernel: out16 = FP16 bits of
 /// attn * sigmoid(gate), the gate being the second half of each head's 2 x head_dim row in q_full (the same
@@ -62,6 +69,9 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
                                 int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
                                 void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
                                 float* q_scales = nullptr);
+
+/// Whether the direct-decode NVFP4 BF16 gated union kernel can launch on the active CUDA device.
+bool qsa_prompt_union_nvfp4_ready();
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void qsa_prompt_union_warm();

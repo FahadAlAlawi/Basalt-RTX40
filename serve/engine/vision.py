@@ -16,7 +16,6 @@ from typing import NamedTuple
 
 from serve.engine import lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
-from serve.engine.process import frame_pipes
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -233,6 +232,8 @@ class Vision:
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
         self.cache_bytes = 0
+        cache_mib = cfg.get("cache_mib")
+        self.cache_limit_bytes = (max(1, int(cache_mib)) << 20) if cache_mib is not None else None
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
@@ -296,6 +297,8 @@ class Vision:
             self.proc = None
 
     def _start(self):
+        from serve.engine.process import frame_pipes  # keep the server dependencies out of config parsing
+
         args, log, env = self.spawn
         t0 = time.time()
         proc = lifeline.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
@@ -427,7 +430,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds
@@ -692,8 +695,11 @@ class Vision:
             self.videos.pop(key, None)
 
     def _evict(self) -> None:
+        limit = getattr(self, "cache_limit_bytes", None)
+        if limit is None:
+            limit = VISION_CACHE_BYTES
         for k in [k for k in self.cache if k not in self.pinned]:
-            if self.cache_bytes <= VISION_CACHE_BYTES:
+            if self.cache_bytes <= limit:
                 break
             getattr(self, "_media_handles", {}).pop(k, None)
             getattr(self, "_verified_blobs", {}).pop(k, None)
@@ -743,6 +749,8 @@ class EngineVision(Vision):
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
+        cache_mib = cfg.get("cache_mib")
+        self.cache_limit_bytes = (max(1, int(cache_mib)) << 20) if cache_mib is not None else None
         self.media_cache = bool(cfg.get("media_cache", False))
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}

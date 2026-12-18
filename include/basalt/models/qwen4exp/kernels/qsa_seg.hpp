@@ -49,8 +49,8 @@ struct QsaSegSlot {
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0;
     int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
-    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4/Q4_0 pools; the host 4-bit copies travel in `host`
-    bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16), not Q4_0
+    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
+    bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;

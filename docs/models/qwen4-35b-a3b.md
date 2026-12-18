@@ -78,7 +78,7 @@ both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `g
 ## Images and video
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
-VRAM between images. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
+VRAM between images. If too few expert-cache slots are available, the encoder can first reclaim spare KV backing while preserving resident tokens and active decode windows. The encode still needs enough spare memory to fit. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
@@ -90,9 +90,9 @@ Given on the command line or in a config file ([configuration](../configuration/
 | Setting | What it does here |
 | --- | --- |
 | `--ple-io direct` or `ram` | `direct` (the default) reads the n-gram table's rows from the SSD, so it takes no RAM of its own; `ram` locks the table in RAM at start and reads its rows faster. A rotational disk needs `ram`. |
-| `--kv` | `fp16` (default), `int8` (recommended), `nvfp4`, `q4_0`, `k8v4` (streams with `--kv-resident`; resident shares batch windows), `k8v5` (one card), `turbo3` (one card; refuses `--kv-resident`). Speed and memory for all seven are in [KV speed and memory A/B](#kv-speed-and-memory-ab-v0310-to-v0311). The six older formats were measured on the GSQ-RCO IQ3_XXS pack, 262144 context, `--kv-resident 20480` for the streamed rows, EN 160 tok / AR 120 tok at temperature 0: `fp16` 257 / 234 t/s, `int8` 241 / 172, `nvfp4` 249 / 167, `q4_0` 235 / 172, `k8v4` 241 / 201, `k8v5` 226 / 170. One run each, cache hit 99.4-99.8%; decode follows draft acceptance inside a window, so the rows sit in one speed class. |
+| `--kv` | `fp16` (default), `int8` (recommended), `nvfp4`, `q4_0`, `k8v4` (streams with `--kv-resident`; resident shares batch windows), `k8v5` (one card; refuses `--kv-resident`). Speed and memory for all six are in [KV speed and memory A/B](#kv-speed-and-memory-ab-v0310-to-v0311). The six formats were measured on the GSQ-RCO IQ3_XXS pack, 262144 context, `--kv-resident 20480` for the streamed rows, EN 160 tok / AR 120 tok at temperature 0: `fp16` 257 / 234 t/s, `int8` 241 / 172, `nvfp4` 249 / 167, `q4_0` 235 / 172, `k8v4` 241 / 201, `k8v5` 226 / 170. One run each, cache hit 99.4-99.8%; decode follows draft acceptance inside a window, so the rows sit in one speed class. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
-| `--drafter`, `--spec` | `dflash2` (the default on one card and beside a peer) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
+| `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
@@ -112,12 +112,12 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
-  and are admitted as the pool has room.
+  and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
 - **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
   (up to 8) take the same flags as there. A peer also takes the experts the elastic KV pushes off the
   main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not
-  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). The DFlash 2 drafter runs beside a peer as on one card
-  (the main card runs the whole stack); with a layer split the MTP drafts, as the block drafter does not run there. The server's
+  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). The DFlash 2 drafter runs beside a peer and
+  with a layer split as on one card (on a split it sits on the main card and reads the tapped layers over mapped host memory). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
 
@@ -129,27 +129,55 @@ n-gram residency and drafting settings changed together. In a separate native de
 structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 [Both configurations, per-run measurements and reproduction steps](https://github.com/jemo19/basalt/tree/5ecca56057ccebaf23d373755b5a5ff0f76513e1)
 
+### Direct n-gram row cache
+
+With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.
+The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
+Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader
+releases it. Set the limit to zero to skip caching.
+
 ## Drafting
 
-On by default (`--spec` default 8; `--spec 0` turns it off): on one card or beside a peer with the pack's DFlash 2 block drafter when it has
-one (below), else, and with a layer split, with its MTP drafter. Greedy output is bitwise the same
+On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DFlash 2 block drafter when it has
+one (below), else with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
-lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
-head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
+lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
+through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is
+slower.
+`--draft-vocab FILE` replaces the pack's list at load, without converting again. FILE holds int32 token ids in the
+converter's `--draft-vocab` form: a base tier in strictly ascending order, then optionally an added tier in strictly
+ascending order, no id twice, and at least 1,024 vocabulary tokens left out. It is read and checked once at start (a
+malformed file is refused even with drafting off). The MTP scores the base tier and its 512 context rows, and the added
+tier too for 32 rounds after a window holds one of its tokens; the block drafters (DFlash 2, DMTP) score the base tier
+and their 1,024 context rows. A drafter whose head scores the whole vocabulary (a block drafter without the int8 head,
+the MTP's whole-head diagnostic modes) refuses the flag. Each draft step reads one head row per listed token, so a
+shorter base tier makes the steps cheaper; tokens it lacks are proposed only from the context rows. Greedy output is
+the same with any list. Exactly sampled output keeps the model's distribution, but a seeded reply can differ, since the
+drafts decide which draws are made. Under `--relaxed-drafting` the list changes which drafts can be kept, so no
+equivalence holds.
 
-`--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). With KV streaming enabled
-(`--kv-resident` above 0), a window shorter than the configured context can keep the draft KV in a GPU ring backed by
-pinned host RAM. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
+`--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
+configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's
+`--kv-resident` setting. The ring also holds the cells written ahead of the current token and, with per-slot stores,
+rollback history. If Basalt cannot pin the host copy, it keeps the draft KV in VRAM.
 
-The working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
+A whole working draft KV can grow elastically when the session supports elastic KV and there are no per-slot draft stores.
 With per-slot stores the working KV is backed at startup, even when the stores and the target KV start smaller. When
 the full int8 draft KV is backed, budget about 1.2 kB per configured cell (about 1.16 GiB at 1,048,576 cells). The
 startup line beginning with `load: kv draft` reports the draft bytes backed at load.
+With two or more slots, INT8 draft KV whole in VRAM (no draft window shorter than the context, no KV streaming) and
+virtual memory management, each slot's draft store shares the working draft KV's address ranges: a slot whose store
+holds the cells a draft round reads drafts there in place instead of copying its pages into the working KV and back.
+The working draft KV is fully backed at startup. Each slot's codes and scales grow and shrink with its sequence,
+rounded independently to allocation granules. The startup line beginning with `mtp: draft K/V:` reports the working
+bytes and page tables.
+On one GPU with every target expert resident, eligible slots share a draft pass so its layer weights are read once for
+several slot rows. Other placements continue drafting slot by slot.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
-0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter on one card (`--drafter mtp` takes
-the MTP instead; with a layer split the MTP is the default, as the block drafter runs without one):
+0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes
+the MTP instead):
 
 ```sh
 python3 tools/convert/convert.py --drafter Qwen4-35B-A3B-Dflash2 --into Qwen4-35B-A3B.basalt --undo-dir UNDO
@@ -161,7 +189,7 @@ the pack's draft vocabulary its head scores the list's base tokens and 1,024 con
 that the conversations used: each draft's anchor, a prompt's latest 768) instead of every row, and its selector holds the
 listed tokens' rows on the card: the whole codebooks stay in pinned host memory, read for the other tokens (the same
 values, so the same drafts). It is
-much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose. It runs on one card (no layer split).
+much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
 ## Speed
 
@@ -210,9 +238,9 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
-`--kv-resident N` streams the cache from pinned RAM. With `q4_0` and `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Resident `k8v4` also shares batch windows (hybrid segment attention, INT8 K + rotated Q4_0 V); streamed `k8v4` and streamed `fp16` still take turns, because their streamed attention has no shared-window kernel. `k8v5` and `turbo3` refuse `--kv-resident` because every cell stays on the card.
+`--kv-resident N` streams the cache from pinned RAM. With `q4_0` and `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Resident `k8v4` also shares batch windows (hybrid segment attention, INT8 K + rotated Q4_0 V); streamed `k8v4` and streamed `fp16` still take turns, because their streamed attention has no shared-window kernel. `k8v5` refuses `--kv-resident` because every cell stays on the card.
 
-### KV speed and memory A/B (v0.3.10 to v0.3.11)
+### KV cache A/B (v0.3.10 to v0.3.11)
 
 Official `Qwen4-35B-A3B-NVFP4.basalt` pack, RTX 4080 16 GB, CUDA 13.4.92 build of v0.3.11 against the v0.3.10 release (CUDA 13.0.88). `basalt-bench -p 8192,16384,32768 -t conv,struct,prose -r 2 -o json`, engine flags `--resident-experts --ple-io direct --ram-reserve-mib 5120 --vram-reserve-mib 256 --pool-workers 23 --max-running 1 --max-context 262144`. Each cell is v0.3.10 -> v0.3.11; values are tok/s. KV size is the elastic pool at 262144 cells; expert slots are the planned GPU cache slots (the new build's CUDA 13.4 module leaves about 0.23 GiB less free VRAM, hence ~140 fewer slots with the same KV bytes).
 
@@ -224,6 +252,5 @@ Official `Qwen4-35B-A3B-NVFP4.basalt` pack, RTX 4080 16 GB, CUDA 13.4.92 build o
 | nvfp4 | 576 | 1.85 GiB | 7833 -> 7836 | 11756 -> 11777 | 11838 -> 11861 | 192/517/152 -> 192/512/155 | 6704 -> 6564 |
 | k8v4 | 816 | 2.44 GiB | 5819 -> 7858 | 8209 -> 11954 | 8356 -> 12058 | 183/482/153 -> 185/480/151 | 6699 -> 6558 |
 | k8v5 | 928 | 2.71 GiB | 6584 -> 7742 | 9303 -> 11621 | 9299 -> 11701 | 179/478/155 -> 181/478/146 | 6696 -> 6556 |
-| turbo3 | 400 | 1.42 GiB | 6026 | 8556 | 8736 | 178/433/142 | 6570 |
 
-q4_0, k8v4 and k8v5 prefill now join int8 and nvfp4 in the same class; k8v4 resident also uses batch windows. Decode is within run noise across formats except turbo3, which is slower on structured and prose turns. Peak VRAM is 15054-15060 MiB for every format in both builds. The int8 row is a repeated run: its first-run decode outlier (204/179 conv) did not reproduce.
+q4_0, k8v4 and k8v5 prefill now join int8 and nvfp4 in the same class; k8v4 resident also uses batch windows. Decode is within run noise across formats. Peak VRAM is 15054-15060 MiB for every format in both builds. The int8 row is a repeated run: its first-run decode outlier (204/179 conv) did not reproduce.

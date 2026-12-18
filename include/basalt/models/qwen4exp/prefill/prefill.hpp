@@ -48,10 +48,6 @@ namespace basalt::prefill {
 
 class Prefill {
 public:
-    /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
-    /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle
-    /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another
-    /// device, too little scratch), the caller runs the drafter's own pass.  Not bit-identical to that pass: the
     Prefill();
     ~Prefill();
     Prefill(const Prefill&) = delete;
@@ -79,11 +75,23 @@ public:
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ring_.clear();
+        df_tap_slot_ = 0;
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
     }
+    /// Layer split: a ring of mapped tap buffers rotated per chunk on the first stage and handed down to later stages.
+    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ring_ = std::move(ring);
+        df_taps_ = df_taps_ring_.empty() ? nullptr : df_taps_ring_[0];
+        df_ld_ = ld;
+        df_rows_ = rows;
+        df_layers_ = std::move(layers);
+        df_tap_slot_ = 0;
+    }
+    float* last_dflash2_taps() const { return df_taps_; }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
@@ -150,9 +158,9 @@ public:
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
     /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
     bool set_peer(core::PeerExperts* peer, std::string& err);
-    /// The bytes `set_peer` takes on peer card `peer_dev` for chunks of up to `chunk` tokens (0: no peer share); the
-    /// peer tier leaves them free when it sizes itself.
-    static uint64_t peer_bytes(int64_t chunk, int peer_dev);
+    /// The bytes `set_peer` needs on both cards (including the host-memory mappings), and in pinned host memory.
+    struct PeerMemory { uint64_t main = 0, peer = 0, host = 0; };
+    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev);
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
@@ -225,6 +233,7 @@ public:
 
 private:
     struct Run;
+    friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
@@ -234,6 +243,8 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    std::vector<float*> df_taps_ring_;
+    size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
     Prefill* next_ = nullptr;

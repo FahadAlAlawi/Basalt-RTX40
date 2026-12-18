@@ -37,7 +37,7 @@ RTX 40-Series hardware.
 | Capability                 | What it means                                                                                                       |
 |:---------------------------|:--------------------------------------------------------------------------------------------------------------------|
 | **RTX 40-Series support**  | Adapted for NVIDIA Ada Lovelace (`sm_89`) GPUs.                                                                     |
-| **Flexible KV cache**      | **7 cache formats** let you balance memory use, precision and performance on supported models.                      |
+| **Flexible KV cache**      | **6 cache formats** let you balance memory use, precision and performance on supported models.                      |
 | **Speculative decoding**   | Supports model-specific drafting paths, including DFlash 2, MTP and other supported drafters.                       |
 | **Modern model support**   | Supports Qwen, Gemma, DeepSeek, Inkling, GLM, ERNIE and other model families.                                       |
 | **Complete serving stack** | OpenAI-compatible and Anthropic-compatible APIs, tool calling, thinking controls, vision and supported video input. |
@@ -155,7 +155,7 @@ Make sure you have:
 - CUDA Toolkit 13, including the CUDA libraries required by the release
   (`cublas64_13.dll` and `cublasLt64_13.dll` on Windows).
 - Windows x64 or a supported Linux environment.
-- Python 3.12 or newer for the local server.
+- Python 3.12 or newer and [uv](https://docs.astral.sh/uv/getting-started/installation/) for the local server (run `uv sync` in the archive to make its `.venv`).
 - Enough system RAM and storage for your selected model.
 
 **Important:** The release archive does not include the CUDA libraries.
@@ -211,7 +211,7 @@ context length.
 
 ## KV cache formats
 
-Seven KV-cache formats are available across supported models. The
+Six KV-cache formats are available across supported models. The
 available formats and behavior depend on the model architecture.
 
 | Format   | Bytes per cell per layer | KV at 256K (Qwen4-35B-A3B) | General use                                     |
@@ -222,11 +222,10 @@ available formats and behavior depend on the model architecture.
 | `q4_0`   |                      576 |                   1.85 GiB | Rotated 4-bit cache                             |
 | `k8v4`   |                      816 |                   2.44 GiB | Compact cache with supported resident streaming |
 | `k8v5`   |                      928 |                   2.71 GiB | Compressed on-card cache                        |
-| `turbo3` |                      400 |                   1.42 GiB | Smallest cache footprint                        |
 
 `--kv-resident` behavior and supported batch modes differ by format. In
-particular, `k8v5` and `turbo3` do not support `--kv-resident`; `k8v4`
-has separate resident and streamed behavior.
+particular, `k8v5` does not support `--kv-resident`; `k8v4` has separate
+resident and streamed behavior.
 
 For measured speed, memory use, quality and compatibility details, see
 the [Qwen4-35B-A3B
@@ -235,6 +234,18 @@ and the [v0.3.11 release
 notes](https://github.com/FahadAlAlawi/Basalt-RTX40/releases/tag/Basalt-RTX40-v0.3.11).
 
 ------------------------------------------------------------------------
+
+## Offline benchmark (Windows)
+
+The Windows release archive includes `Run-Basalt-RTX40-Bench.bat` and
+`Basalt-RTX40-offline-bench-v1.ps1` at its root. Double-click the
+batch file to pick a model from `models\` and a KV format detected from
+the engine itself. It runs the fixed 8K/16K/32K prefill and
+`conv`/`struct`/`prose` decode workload for 3 passes, seed 1, and writes
+raw JSON, a GitHub Markdown table and an X post draft into `benchmarks\`.
+
+See [Offline benchmark](docs/offline-benchmark.md) for parameters,
+non-interactive use and output details.
 
 ## Extended benchmark results
 
@@ -404,6 +415,7 @@ Refer to each source for pack availability and licensing.
 | [Models](docs/models/index.md)                           | Model packs, capabilities and compatibility. |
 | [Model Files](docs/model-file.md)                        | Model file formats and conversion.           |
 | [Building from Source](docs/building.md)                 | Build Basalt-RTX40 yourself.                 |
+| [Offline Benchmark](docs/offline-benchmark.md)           | Windows benchmark runner and its outputs.    |
 
 ## Project background
 

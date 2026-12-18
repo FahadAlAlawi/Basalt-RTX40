@@ -21,6 +21,7 @@ __pycache__/
 dist/
 
 # converter GPU NVFP4-rounding DLL, built locally by scripts/build_fp4q_dll.bat
+tools/convert/libfp4q_cuda.so
 tools/convert/fp4q_cuda.dll
-tools/convert/fp4q_cuda.lib
 tools/convert/fp4q_cuda.exp
+tools/convert/fp4q_cuda.lib

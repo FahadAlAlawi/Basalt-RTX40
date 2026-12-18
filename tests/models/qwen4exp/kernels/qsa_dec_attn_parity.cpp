@@ -1,5 +1,7 @@
-// tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp - qsa_dec_attn against qsa_decode_attn_batch (+ native_qsa_gate_apply), bitwise,
-// on random Q4_0, NVFP4, INT8 and FP16 pools through a permuted page table with masked pages.
+// tests/models/qwen4exp/kernels/qsa_dec_attn_parity.cpp - qsa_dec_attn against qsa_decode_attn_batch
+// (+ native_qsa_gate_apply) on random NVFP4, INT8 and FP16 pools through a permuted page table with masked pages.
+// INT8/FP16 are bitwise; NVFP4 batch decode is the FP16 split-MMA path, so it is checked against the CPU reference
+// and within 5e-3 relative of the scalar path.
 //   qsa_dec_attn_parity [iters]
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa.hpp"
@@ -75,25 +77,6 @@ int main(int argc, char** argv) {
         }
     }
     const int q4_blocks = D / k::QK4_0;
-    std::mt19937 q4_rng(13);
-    std::vector<k::block_q4_0> q4[2];
-    uint8_t* q4_pool[2];
-    for (int plane = 0; plane < 2; ++plane) {
-        q4[plane].resize(rows * q4_blocks);
-        for (auto& b : q4[plane]) {
-            b.d = f16((q4_rng() & 1 ? 1.0f : -1.0f) * ud(q4_rng));
-            for (auto& code : b.qs) code = (uint8_t) q4_rng();
-        }
-        auto* pool = dalloc<k::block_q4_0>(q4[plane].size());
-        up(pool, q4[plane]);
-        q4_pool[plane] = reinterpret_cast<uint8_t*>(pool);
-    }
-    auto dequant_q4 = [&](int plane, size_t row, int d) {
-        const auto& b = q4[plane][row * q4_blocks + d / k::QK4_0];
-        const int i = d % k::QK4_0;
-        const int code = (b.qs[i % (k::QK4_0 / 2)] >> (i < k::QK4_0 / 2 ? 0 : 4)) & 15;
-        return (double) (code - 8) * __half2float(__ushort_as_half(b.d));
-    };
     // NVFP4 (mode 6): the same 18-byte slots, two E4M3 group scales and E2M1 nibbles, laid down by the encoder the
     // append kernels use so the pools hold what a real run would.
     std::mt19937 fp4_rng(17);
@@ -142,7 +125,6 @@ int main(int argc, char** argv) {
         k::QsaAttnPools a;
         a.page_table = p.table;
         if (mode == 1) { a.k_q = p.kq; a.v_q = p.vq; a.k_scale = p.ks; a.v_scale = p.vs; }
-        else if (mode == 5) { a.k_q4 = q4_pool[0]; a.v_q4 = q4_pool[1]; }
         else if (mode == 6) { a.k_q4 = fp4_pool[0]; a.v_q4 = fp4_pool[1]; a.kv_fp4 = true; }
         else { a.k_pool = p.kp; a.v_pool = p.vp; }
         return a;
@@ -173,40 +155,53 @@ int main(int argc, char** argv) {
         k::qsa_decode_attn_batch(q, a, ids, steps, cap, s, scr_ref, out_ref, n_q, st);
         k::native_qsa_gate_apply(out_ref, qfull, gated_ref, NH * n_q, D, st);
         k::qsa_dec_attn(q, a, ids, steps, cap, s, scr_new, out_new, n_q, st, qfull, gated_new);
-        k::native_quantize_q8_1(gated_ref, xq_ref, NH * D, (int) n_q, st);
         k::qsa_dec_attn(q, a, ids, steps, cap, s, scr_new, out_fm, n_q, st, qfull, gated_fm, xq_fm);
+        k::native_quantize_q8_1(gated_fm, xq_ref, NH * D, (int) n_q, st);   // fused writer vs standalone quantizer
         ck(cudaStreamSynchronize(st), "sync");
-        {   // the merge writing the q8_1 rows too
+        {   // the merge writing the q8_1 rows too; NVFP4 batch decode is now the FP16 split-MMA path
             const size_t nn = (size_t) n_q * NH * D, nb = k::native_q8_1_bytes(NH * D, (int) n_q);
             const auto r0 = down(out_ref, nn), x0 = down(out_fm, nn), g0 = down(gated_ref, nn), g1 = down(gated_fm, nn);
+            const auto n0 = down(out_new, nn), ng0 = down(gated_new, nn);
             const auto q0 = down(xq_ref, nb), q1 = down(xq_fm, nb);
-            size_t b0 = 0, b1 = 0, b2 = 0;
+            size_t b0 = 0, b1 = 0, b2 = 0, bf = 0, bgf = 0;
+            double d0 = 0.0, d1 = 0.0, s0 = 1.0, s1 = 1.0;
             for (size_t i = 0; i < nn; ++i) {
                 b0 += std::memcmp(&r0[i], &x0[i], 4) != 0;
                 b1 += std::memcmp(&g0[i], &g1[i], 4) != 0;
+                bf += std::memcmp(&n0[i], &x0[i], 4) != 0;
+                bgf += std::memcmp(&ng0[i], &g1[i], 4) != 0;
+                d0 = std::max(d0, (double) std::fabs(r0[i] - x0[i]));
+                d1 = std::max(d1, (double) std::fabs(g0[i] - g1[i]));
+                s0 = std::max(s0, (double) std::fabs(x0[i]));
+                s1 = std::max(s1, (double) std::fabs(g1[i]));
             }
             for (size_t i = 0; i < nb; ++i) b2 += q0[i] != q1[i];
-            if (b0 || b1 || b2) ++g_fail;
-            std::printf("%-34s merge + q8_1 rows: %s (attn %zu / gated %zu / q8_1 bytes %zu differ)\n", label,
-                        b0 || b1 || b2 ? "FAIL" : "bitwise", b0, b1, b2);
+            const bool near = mode == 6 ? (d0 / s0 < 5e-3 && d1 / s1 < 5e-3) : (b0 == 0 && b1 == 0);
+            const bool okm = near && b2 == 0 && bf == 0 && bgf == 0;
+            if (!okm) ++g_fail;
+            std::printf("%-34s merge + q8_1 rows: %s (attn %zu / gated %zu / q8_1 bytes %zu differ; split rel %.2e / %.2e; path %zu/%zu differ)\n",
+                        label, okm ? (mode == 6 ? "tolerance" : "bitwise") : "FAIL", b0, b1, b2, d0 / s0, d1 / s1, bf, bgf);
         }
         const size_t n = (size_t) n_q * NH * D;
         const auto r = down(out_ref, n), x = down(out_new, n), gr = down(gated_ref, n), gx = down(gated_new, n);
         size_t bad = 0, gbad = 0;
-        double maxd = 0;
+        double maxd = 0, gmaxd = 0, scx = 1, scg = 1;
         for (size_t i = 0; i < n; ++i) {
             if (std::memcmp(&r[i], &x[i], 4) != 0) { ++bad; maxd = std::max(maxd, (double) std::fabs(r[i] - x[i])); }
-            if (std::memcmp(&gr[i], &gx[i], 4) != 0) ++gbad;
+            if (std::memcmp(&gr[i], &gx[i], 4) != 0) { ++gbad; gmaxd = std::max(gmaxd, (double) std::fabs(gr[i] - gx[i])); }
+            scx = std::max(scx, (double) std::fabs(x[i]));
+            scg = std::max(scg, (double) std::fabs(gx[i]));
         }
-        if (bad || gbad) ++g_fail;
-        std::printf("%-34s mode %d cap %5d nq %d: %s (attn %zu / gated %zu of %zu differ, max |d| %.3g)\n", label, mode, cap,
-                    n_q, bad || gbad ? "FAIL" : "bitwise", bad, gbad, n, maxd);
-        if (mode == 5 || mode == 6) {
+        const bool okc = mode == 6 ? (maxd / scx < 5e-3 && gmaxd / scg < 5e-3) : (bad == 0 && gbad == 0);
+        if (!okc) ++g_fail;
+        std::printf("%-34s mode %d cap %5d nq %d: %s (attn %zu / gated %zu of %zu differ, max |d| %.3g, rel %.2e / %.2e)\n", label, mode, cap,
+                    n_q, okc ? (mode == 6 ? "tolerance" : "bitwise") : "FAIL", bad, gbad, n, maxd, maxd / scx, gmaxd / scg);
+        if (mode == 6) {
             const auto hq = down(q, n);
             auto deq = [&](int plane, size_t row, int d) {
-                return mode == 6 ? dequant_fp4(plane, row, d) : dequant_q4(plane, row, d);
+                return dequant_fp4(plane, row, d);
             };
-            double max_ref = 0.0, max_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
+            double max_ref = 0.0, max_error = 0.0, max_split_error = 0.0, rel_l2 = 0.0, ref_l2 = 0.0;
             size_t batch_diff = 0;
             for (int i = 0; i < n_q; ++i) {
                 const size_t query = (size_t) i * NH * D;
@@ -246,16 +241,18 @@ int main(int argc, char** argv) {
                         const double error = ref - x[offset + d];
                         max_ref = std::max(max_ref, std::fabs(ref));
                         max_error = std::max(max_error, std::fabs(error));
+                        max_split_error = std::max(max_split_error, std::fabs(ref - r[offset + d]));
                         ref_l2 += ref * ref;
                         rel_l2 += error * error;
                     }
                 }
             }
-            const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6);
+            const bool ok = batch_diff == 0 && max_error <= 1e-5 * std::max(max_ref, 1e-6) &&
+                            max_split_error <= 5e-3 * std::max(max_ref, 1e-6);
             if (!ok) ++g_fail;
-            std::printf("   %s CPU: max abs %.3g | relative L2 %.3g | solo vs batched %zu differ | %s\n",
-                        mode == 6 ? "NVFP4" : "Q4_0", max_error, std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff,
-                        ok ? "ok" : "FAIL");
+            std::printf("   %s CPU: max abs %.3g | split %.3g (%.2g of max) | relative L2 %.3g | solo vs batched %zu differ | %s\n",
+                        "NVFP4", max_error, max_split_error, max_split_error / std::max(max_ref, 1e-30),
+                        std::sqrt(rel_l2 / std::max(ref_l2, 1e-30)), batch_diff, ok ? "ok" : "FAIL");
         }
         if (bench) {
             cudaEvent_t e0, e1;
@@ -264,7 +261,7 @@ int main(int argc, char** argv) {
             double bytes = 0;
             for (int i = 0; i < n_q; ++i)
                 bytes += (double) w[i] * H * (mode == 1 ? (2.0 * D + 2.0 * (D / 64) * 2) :
-                         (mode == 5 || mode == 6) ? 2.0 * k::kv_q4_bytes_per_head(D) : 4.0 * D) + 4.0 * w[i];
+                         mode == 6 ? 2.0 * k::kv_q4_bytes_per_head(D) : 4.0 * D) + 4.0 * w[i];
             float ms_ref = 0, ms_new = 0;
             for (int rep = 0; rep < 2; ++rep) {
                 cudaEventRecord(e0, st);
@@ -309,10 +306,6 @@ int main(int argc, char** argv) {
         run_case(mode, 4096, 1, {4096}, false, true, true, "draft window 4096");
         run_case(mode, 4096, 1, {1250}, false, true, true, "draft window, 1250 cells");
     }
-    run_case(5, cap, 1, {1}, false, true, false, "first cell");
-    run_case(5, cap, 3, {63, 64, 65}, false, true, true, "chunk edges");
-    run_case(5, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "masked pages");
-    run_case(5, cap, 8, {cap, cap, cap, cap, cap, cap, cap, cap}, false, false, true, "T=8 full");
     run_case(6, cap, 1, {1}, false, true, false, "first cell");
     run_case(6, cap, 3, {63, 64, 65}, false, true, true, "chunk edges");
     run_case(6, cap, 5, {cap, 1700, 900, 300, 2000}, true, false, true, "masked pages");
@@ -502,6 +495,6 @@ int main(int argc, char** argv) {
             }
         }
     }
-    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK (bitwise)");
+    std::printf("%s\n", g_fail ? "qsa_dec_attn_parity: FAIL" : "qsa_dec_attn_parity: OK");
     return g_fail ? 1 : 0;
 }
