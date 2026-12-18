@@ -176,6 +176,22 @@ int main() {
     check(generate::batch_first_bytes(false, 32, 0, 4, (10ull << 20) + 1, gran) == 3 * (12ull << 20),
           "the other slots' block-drafter rings, in whole granules");
 
+    // ---- issue #50: a 24 GB card whose profile fills every expert must leave the prompt path its own buffer room
+    {
+        const int64_t one_gib = 1ll << 30;
+        const int64_t free_b = 24 * one_gib;
+        const int64_t reserved = 2 * one_gib;
+        const int64_t slot_bytes = 1769728;
+        const int64_t prompt_b = 4 * one_gib;
+        const int64_t own = 1 * one_gib;
+        const int64_t s = generate::auto_slots_with_prompt_room(free_b, reserved, slot_bytes, prompt_b, own);
+        check(s > 0 && free_b - s * slot_bytes >= reserved + own + prompt_b &&
+                  free_b - (s + 1) * slot_bytes < reserved + own + prompt_b,
+              "an all-resident auto cache leaves the prompt path's own buffer headroom");
+        check(generate::auto_slots_with_prompt_room(free_b, free_b, slot_bytes, prompt_b, own) == 0,
+              "a card with nothing free gives the prompt path no slots");
+    }
+
     // ---- KV streaming's page-locked copies and the drafter's stores: the bytes the start's allocators take
     core::qsa_set_kv_int8(true);
     core::qsa_set_kv_resident(65536);

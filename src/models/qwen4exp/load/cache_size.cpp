@@ -256,6 +256,26 @@ int cache_size(Context& context) {
             slots = ((int64_t) free_b - reserve) / blob;
         }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
+        // On a card where every expert fits, the profile cap can fill the cache past the point where the prompt
+        // path has room for its own chunk buffers.  It then borrows cache slots, which the all-resident path
+        // cannot guard without the adaptive tier's usage table; leave the prompt path enough free VRAM for its
+        // own buffers instead of relying on that loan (issue #50, 24 GB cards with the Qwen4-35B-A3B pack).
+        if (auto_cache && pf_borrow && o.serve && o.prefill_chunk > 0 && !profile.empty() && stages.empty() &&
+            !multi_gpu && slots >= (int64_t) profile.size()) {
+            const int64_t chunk = o.prefill_auto
+                                      ? std::min<int64_t>({o.prefill_auto_max, o.max_context, (int64_t) 16384})
+                                      : explicit_loan_floor(o.prefill_chunk);
+            const int64_t prompt_b = (int64_t) basalt::prefill::Prefill::bytes_needed(
+                g, ss, std::max<int64_t>(chunk, 1));
+            const int64_t own_headroom = (int64_t) (1ull << 30);   // Engine::kOwnHeadroom
+            const int64_t keep = auto_slots_with_prompt_room(free_b, reserve, blob, prompt_b, own_headroom);
+            if (keep < slots) {
+                basalt::log::warn("basalt generate", "expert cache auto: all %zu experts fit; reserving %lld MiB for "
+                                 "the prompt path's own buffers -> %lld slots",
+                                 profile.size(), (long long) ((prompt_b + own_headroom) >> 20), (long long) keep);
+                slots = std::max<int64_t>(keep, 0);
+            }
+        }
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head, +%lld MiB for what the start loads after, +%lld MiB for the first requests) -> "
