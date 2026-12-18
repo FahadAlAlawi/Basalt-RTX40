@@ -8,24 +8,16 @@ namespace {
 // gather; the caller un-rotates the output.
 // KV_MODE 7 (K8V5): K's Q8_0 blocks enter as exact int8 with their per-32 scale, V's Q5_1 blocks are dequantized to
 // fp16 tiles (d*code + m); the caller rotates q and un-rotates the output (kv_k8v5.hpp).
-// turbo3's compute form in this kernel: the 8 centroids as int8 codes with one shared scale (value = code *
-// TQ3_CODE_SCALE * norm). K and V stage as int8 (half the shared bytes of fp16) and reach the MMA through
-// i8x2_to_h2, like q4_0/int8. Code rounding costs at most 0.5 % on a centroid (2 % on the innermost level,
-// |c| = 0.021), under 0.2 % RMS against a codebook whose own relMSE is 3.4 %.
-static __device__ const int8_t TQ3_CODES[8] = {-127, -78, -44, -14, 14, 44, 78, 127};
-constexpr float TQ3_CODE_SCALE = 0.190685f / 127.0f;
-
 template <int KV_MODE>
 struct Smem {
-    // every format stages int8 K codes now (q4_0-family, int8, k8v5, turbo3's TQ3_CODES)
     using KElem = int8_t;
-    using VElem = typename std::conditional<KV_MODE == 8, int8_t, __half>::type;
+    using VElem = __half;
     static constexpr int KROW = HD + 16;   // elements; 16-byte aligned rows, banks spread
-    static constexpr int VROW = HD + 8;
-    // K scale groups: turbo3 one per 128-value block; q4_0/k8v5 one per 32; int8/fp16 one per 64
-    static constexpr int NG = KV_MODE == 8 ? HD / TQ_GROUP : (KV_MODE == 7 ? HD / QK4_0 : 4);
-    // V scale groups: one per warp's 64 dims (turbo3's V is dequantized whole: its groups are all 1)
-    static constexpr int NGV = KV_MODE == 8 ? 4 : NG;
+    static constexpr int VROW = KV_MODE == 4 ? HD + 16 : HD + 8;
+    // K scale groups: q4_0/k8v5 one per 32; int8/fp16 one per 64
+    static constexpr int NG = KV_MODE == 7 ? HD / QK4_0 : 4;
+    // V scale groups: one per warp's 64 dims
+    static constexpr int NGV = NG;
     __half qh[16][QS];
     __half ql[16][QS];
     KElem k[CH][KROW];
@@ -41,8 +33,6 @@ struct Smem {
     static_assert(sizeof(s[0]) == (16 + 4) * sizeof(float),
                   "the transposed scores' row stride: the stores' and PV loads' bank math assumes 20 floats");
     float qmax[THREADS / 32];
-    float cent[8];   // turbo3's centroid table (filled once at start; LDS, conflict-free across the 8)
-    uint16_t cpair[64];   // turbo3 pair codes: (qs nibble = 2 codes) | (2 sign bits) << 4 -> two int8 codes
     float alpha[16];
     float lsum[16];
     float mrow[16];
@@ -73,13 +63,6 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 8) S.cent[t] = __ldg(&TQ3_CENTROIDS[t]);
-    if (t < 64) {   // turbo3's int8-code pair LUT (independent of S.cent; the barrier below publishes it)
-        const int q = t & 15, sg = (t >> 4) & 3;
-        const int i0 = (q & 3) | ((sg & 1) << 2);
-        const int i1 = ((q >> 2) & 3) | (((sg >> 1) & 1) << 2);
-        S.cpair[t] = (uint16_t) ((uint8_t) TQ3_CODES[i0] | ((uint16_t) (uint8_t) TQ3_CODES[i1] << 8));
-    }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
@@ -105,7 +88,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             if (t < nh) {
                 const int cell = ids[c0 + t];
                 const long long page = (long long) p.page_table[cell / page_size];
-                r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                r = page >= 0 ? (page * n_kv_heads + kvh) * page_size + (cell % page_size) : -1;
             }
             S.row[t] = r;
         }
@@ -148,66 +131,6 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 }
                 S.ks[c][b] = ks;
                 S.vs[c][b] = 1.0f;
-            }
-        } else if constexpr (KV_MODE == 8) {
-            // turbo3: each 128-group's block decodes to int8 centroid codes (TQ3_CODES): K enters the MMA as int8 with
-            // the group's scale ks = norm * TQ3_CODE_SCALE (2 scale groups per row), V as int8 with vs = the same
-            // norm-derived scale per 128-group mirrored to its two 64-dim warp slots (vs[c][2g], vs[c][2g+1]).
-            // Four threads per (cell, group), 32 values each; a pair of codes comes from one shared LUT load.
-            constexpr int TB = HD / TQ_GROUP, TB_ROWB = (HD / TQ_GROUP) * (int) sizeof(block_turbo3);
-            for (int i = t; i < CH * TB * 4; i += THREADS) {
-                const int cg = i >> 2, quarter = i & 3;
-                const int c = cg / TB, g = cg % TB;
-                const long long r = S.row[c];
-                int8_t* kd = &S.k[c][g * TQ_GROUP + quarter * 32];
-                int8_t* vd = &S.v[c][g * TQ_GROUP + quarter * 32];
-                if (r >= 0) {
-                    const uint8_t* kp = p.k_tq + (size_t) r * TB_ROWB + g * (int) sizeof(block_turbo3);
-                    const uint8_t* vp = p.v_tq + (size_t) r * TB_ROWB + g * (int) sizeof(block_turbo3);
-                    const float kn = __half2float(__ushort_as_half((uint16_t) __ldg(reinterpret_cast<const uint16_t*>(kp))));
-                    const float vn = __half2float(__ushort_as_half((uint16_t) __ldg(reinterpret_cast<const uint16_t*>(vp))));
-                    const uint32_t ksigns =
-                        (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(kp + 34 + quarter * 4)) |
-                        ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(kp + 36 + quarter * 4)) << 16);
-                    const uint32_t vsigns =
-                        (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(vp + 34 + quarter * 4)) |
-                        ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(vp + 36 + quarter * 4)) << 16);
-                    const uint8_t* kqs = kp + 2 + quarter * 8;
-                    const uint8_t* vqs = vp + 2 + quarter * 8;
-#pragma unroll
-                    for (int w = 0; w < 4; ++w) {
-                        const uint32_t kqw = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(kqs + w * 2));
-                        const uint32_t vqw = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(vqs + w * 2));
-                        const uint32_t ksb = (ksigns >> (w * 8)) & 0xffu;
-                        const uint32_t vsb = (vsigns >> (w * 8)) & 0xffu;
-#pragma unroll
-                        for (int hb = 0; hb < 2; ++hb) {
-                            const uint32_t kb = (kqw >> (hb * 8)) & 0xffu;
-                            const uint32_t vb = (vqw >> (hb * 8)) & 0xffu;
-                            const int s0 = hb * 4;
-#pragma unroll
-                            for (int pr = 0; pr < 2; ++pr) {   // a pair of codes: bits 4*pr and 4*pr+2 of the byte
-                                const int j = w * 8 + hb * 4 + pr * 2;
-                                const int sb = s0 + pr * 2;
-                                const int ek = (int) (((kb >> (pr * 4)) & 0xFu) | (((ksb >> sb) & 3u) << 4));
-                                const int ev = (int) (((vb >> (pr * 4)) & 0xFu) | (((vsb >> sb) & 3u) << 4));
-                                *reinterpret_cast<uint16_t*>(kd + j) = S.cpair[ek];
-                                *reinterpret_cast<uint16_t*>(vd + j) = S.cpair[ev];
-                            }
-                        }
-                    }
-                    if (quarter == 0) {
-                        S.ks[c][g] = kn * TQ3_CODE_SCALE;
-                        S.vs[c][2 * g] = S.vs[c][2 * g + 1] = vn * TQ3_CODE_SCALE;
-                    }
-                } else {
-#pragma unroll
-                    for (int j = 0; j < 32; ++j) { kd[j] = 0; vd[j] = 0; }
-                    if (quarter == 0) {
-                        S.ks[c][g] = 0.0f;
-                        S.vs[c][2 * g] = S.vs[c][2 * g + 1] = 0.0f;
-                    }
-                }
             }
         } else {
             constexpr int KPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::KElem) / 16;   // per K row
@@ -369,12 +292,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     const int j = gi * JPG + jj;
                     const int d = warp * 64 + j * 8 + gid;
                     uint32_t b[2];
-                    if constexpr (KV_MODE == 8) {
-                        const uint32_t x0 = (uint8_t) S.v[cA][d] | ((uint32_t) (uint8_t) S.v[cA + 1][d] << 8);
-                        const uint32_t x1 = (uint8_t) S.v[cB][d] | ((uint32_t) (uint8_t) S.v[cB + 1][d] << 8);
-                        b[0] = i8x2_to_h2(x0);
-                        b[1] = i8x2_to_h2(x1);
-                    } else {
+                    {
                         const __half2 h0 = __halves2half2(S.v[cA][d], S.v[cA + 1][d]);
                         const __half2 h1 = __halves2half2(S.v[cB][d], S.v[cB + 1][d]);
                         b[0] = *reinterpret_cast<const uint32_t*>(&h0);

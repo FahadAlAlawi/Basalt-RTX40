@@ -4,8 +4,6 @@
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
-#include "basalt/models/qwen4exp/kernels/kv_turbo3.hpp"
-#include "basalt/kernels/kv_turbo3_tables.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 for the body's NVFP4 decode
 #include "fwht256.cuh"   // fwht256_regs, which the body's gated NVFP4 kernel rotates q and its output with (the body
@@ -55,6 +53,19 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         default: return q4_flash::qsa_prompt_attn_batch(q, pools, ids, steps, cap, s, attn, n_q, stream);
     }
 }
+bool qsa_decode_attn_mma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int64_t n_q,
+                         int n_chunks, int64_t stride, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: return q4_moe::qsa_decode_attn_mma(q, pools, ids, steps, cap, s, part_acc, part_m, part_l,
+                                                           n_q, n_chunks, stride, stream);
+        case kA3bShape: return q4_moe::qsa_decode_attn_mma(q, pools, ids, steps, cap, s, part_acc, part_m, part_l,
+                                                           n_q, n_chunks, stride, stream);
+        default: return q4_flash::qsa_decode_attn_mma(q, pools, ids, steps, cap, s, part_acc, part_m, part_l,
+                                                      n_q, n_chunks, stride, stream);
+    }
+}
+
 bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
                            void* stream) {

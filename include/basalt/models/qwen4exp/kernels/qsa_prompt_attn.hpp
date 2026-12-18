@@ -32,6 +32,13 @@ namespace basalt::kernels {
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream);
 
+/// Split-decode tensor-core attention for the warp-supported quantized KV formats (Q4_0, K8V4, NVFP4, K8V5):
+/// writes per-chunk partials into part_acc/part_m/part_l for attn_merge_kernel. Returns false
+/// (nothing launched) for other formats or unsupported geometry, and the caller keeps the scalar decode kernel.
+bool qsa_decode_attn_mma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int64_t n_q,
+                         int n_chunks, int64_t stride, void* stream);
+
 /// `qsa_prompt_attn_batch` followed by the prompt path's output gate in one kernel: out16 = FP16 bits of
 /// attn * sigmoid(gate), the gate being the second half of each head's 2 x head_dim row in q_full (the same
 /// expression as the separate gate, so the same bits). INT8 and FP16 KV, and NVFP4: for NVFP4 `q` is UNROTATED and

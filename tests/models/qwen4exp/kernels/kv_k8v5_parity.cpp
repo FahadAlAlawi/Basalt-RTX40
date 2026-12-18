@@ -294,14 +294,16 @@ int main() {
     // the kernel's K is rotated: the reference pairs the rotated q with the rotated (dequantized) K
     host_attn(qrot, Kdq, Vdq_un, ref_deq);
     host_attn(q, K, V, ref_true);
-    double max_deq = 0.0, max_true = 0.0;
+    double max_deq = 0.0, max_true = 0.0, scale_deq = 1.0;
     for (size_t i = 0; i < h_attn.size(); ++i) {
         max_deq = std::max(max_deq, (double) std::fabs(h_attn[i] - ref_deq[i]));
         max_true = std::max(max_true, (double) std::fabs(h_attn[i] - ref_true[i]));
+        scale_deq = std::max(scale_deq, (double) std::fabs(ref_deq[i]));
     }
-    const bool aok = max_deq < 5e-3;
-    std::printf("[4a/4] mode-7 decode attention: %s (vs dequant ref %.2e; vs true fp32 %.2e)\n",
-                aok ? "PASS" : "FAIL", max_deq, max_true);
+    // the split decode kernel is FP16 tensor-core MMA, so its error is bounded relative to the output scale
+    const bool aok = max_deq / scale_deq < 5e-3;
+    std::printf("[4a/4] mode-7 decode attention: %s (vs dequant ref %.2e; relative %.2e; vs true fp32 %.2e)\n",
+                aok ? "PASS" : "FAIL", max_deq, max_deq / scale_deq, max_true);
     if (!aok) g_fail = 1;
 
     // ---- batched form with two queries and per-query widths (the verify window's exact call, record_qsa.cpp)
@@ -331,7 +333,7 @@ int main() {
         ck(cudaDeviceSynchronize(), "attn2 sync");
         std::vector<float> h_at2((size_t) nq * QH * D);
         ck(cudaMemcpy(h_at2.data(), d_at2, h_at2.size() * 4, cudaMemcpyDeviceToHost), "at2");
-        double max_b = 0.0;
+        double max_b = 0.0, scale_b = 1.0;
         for (int i = 0; i < nq; ++i)
             for (int h = 0; h < QH; ++h) {
                 const int w = cells - i;
@@ -350,11 +352,12 @@ int main() {
                     float acc = 0.0f;
                     for (int c = 0; c < w; ++c) acc += sc[c] / l * Vdq_un[((size_t) c * H + h / PER) * D + d];
                     max_b = std::max(max_b, (double) std::fabs(h_at2[((size_t) i * QH + h) * D + d] - acc));
+                    scale_b = std::max(scale_b, (double) std::fabs(acc));
                 }
             }
-        const bool bok = max_b < 5e-3;
-        std::printf("[4b/4] mode-7 BATCHED attention (verify's form): %s (vs dequant ref %.2e)\n",
-                    bok ? "PASS" : "FAIL", max_b);
+        const bool bok = max_b / scale_b < 5e-3;
+        std::printf("[4b/4] mode-7 BATCHED attention (verify's form): %s (vs dequant ref %.2e, relative %.2e)\n",
+                    bok ? "PASS" : "FAIL", max_b, max_b / scale_b);
         if (!bok) g_fail = 1;
     }
 

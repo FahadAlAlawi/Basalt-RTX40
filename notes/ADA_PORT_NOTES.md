@@ -851,7 +851,7 @@ Upstream `upstream/main` (`8d3b9c4b4`, v0.8.0-230) merged into `main` as `29763f
   ldmatrix instead of MXFP4 asm), `hc_fused`, `dense_tc`, `dec_moe`, `verify_kernels` splits,
   `sampler_greedy` AM_CLUSTER 0, ernie55 prefetch removal, inkling2 `side_reads`/`fp4_cores`/dspark pick,
   gqa i64 helpers, dense session `window_cap()`.
-- Fork KV formats kept: q4_0, k8v4, k8v5, turbo3 in qwen4exp `flags.cpp` `KvFormats`, engine_run and
+- Fork KV formats kept: q4_0, k8v4, k8v5 in qwen4exp `flags.cpp` `KvFormats`, engine_run and
   memory_plan setters, kv_batch rules, kv_q4 staging.
 - Server: the stop-server endpoint (loopback gate) in handler/server plus `WEB_PATHS`; `thinking-cycle-tokens`
   added to `data/flags.toml` and regenerated files; console adopts upstream's rewrite with fork Stop-server

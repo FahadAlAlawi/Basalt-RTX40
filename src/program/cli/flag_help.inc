@@ -20,8 +20,6 @@
 "                       slightly lower precision\n"
 "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
 "                       (vs int8's 1,056); streamed or resident with --kv-resident\n"
-"  --kv turbo3          rotated 3.125-bit KV: 400 B/cell (1.42 GiB at 262144); one card only,\n"
-"                       not with --kv-resident\n"
 "  --kv k8v5            hybrid: rotated Q8_0 K + rotated Q5_1 V, 45.3% of fp16;\n"
 "                       experimental, one card, not with --kv-resident\n"
 "  --kv fp8             compressed-attention caches (their default): FP8 window rows and FP4\n"

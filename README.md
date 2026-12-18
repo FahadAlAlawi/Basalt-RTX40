@@ -211,7 +211,7 @@ context length.
 
 ## KV cache formats
 
-Seven KV-cache formats are available across supported models. The
+Six KV-cache formats are available across supported models. The
 available formats and behavior depend on the model architecture.
 
 | Format   | Bytes per cell per layer | KV at 256K (Qwen4-35B-A3B) | General use                                     |
@@ -222,11 +222,10 @@ available formats and behavior depend on the model architecture.
 | `q4_0`   |                      576 |                   1.85 GiB | Rotated 4-bit cache                             |
 | `k8v4`   |                      816 |                   2.44 GiB | Compact cache with supported resident streaming |
 | `k8v5`   |                      928 |                   2.71 GiB | Compressed on-card cache                        |
-| `turbo3` |                      400 |                   1.42 GiB | Smallest cache footprint                        |
 
 `--kv-resident` behavior and supported batch modes differ by format. In
-particular, `k8v5` and `turbo3` do not support `--kv-resident`; `k8v4`
-has separate resident and streamed behavior.
+particular, `k8v5` does not support `--kv-resident`; `k8v4` has separate
+resident and streamed behavior.
 
 For measured speed, memory use, quality and compatibility details, see
 the [Qwen4-35B-A3B

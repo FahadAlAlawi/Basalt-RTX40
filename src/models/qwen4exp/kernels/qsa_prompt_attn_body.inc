@@ -54,7 +54,7 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const int bytes = (int) sizeof(Smem3<KIND>);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<KIND, GATE>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<KIND, GATE, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
             cudaSuccess) {
             cudaGetLastError();
             return false;
@@ -64,14 +64,51 @@ bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
-        prompt_attn_warp_kernel<KIND, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+        prompt_attn_warp_kernel<KIND, GATE, false><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
             q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
             (int) s.page_size, scale_log2, GATE ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
-            GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * s.n_head * HD : nullptr);
+            GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * s.n_head * HD : nullptr,
+            nullptr, nullptr, nullptr, 0, 0);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_prompt_attn_batch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
+// Split decode: the same warp-tile MMA attention kernel, one block per (64-cell chunk, KV head, query), writing
+// unnormalized chunk partials (relative to the chunk max, natural-log units) for attn_merge_kernel. This gives the
+// warp-supported quantized KV formats tensor-core QK and PV in decoding too.
+template <int KIND>
+bool launch_warp_split(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                       int64_t cap, const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int64_t n_q,
+                       int n_chunks, int64_t stride, cudaStream_t st) {
+    if (n_q <= 0 || n_q > 65535 || cap <= 0 || n_chunks <= 0 || !part_acc || !part_m || !part_l || !ids || !steps ||
+        !pools.page_table || (reinterpret_cast<uintptr_t>(q) & 15) != 0)
+        return false;
+    static std::atomic<bool> attr[64];   // per device, as above
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const int bytes = (int) sizeof(Smem3<KIND>);
+    if (dev < 0 || dev >= 64) return false;
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(prompt_attn_warp_kernel<KIND, false, true>,
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        attr[dev].store(true, std::memory_order_release);
+    }
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+    prompt_attn_warp_kernel<KIND, false, true><<<dim3((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q),
+                                                 THREADS, bytes, st>>>(
+        q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, nullptr, (int) cap, nullptr, nullptr,
+        part_acc, part_m, part_l, n_chunks, stride);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "qsa_decode_attn_mma: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -117,10 +154,6 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
-    if (pools.k_tq != nullptr) {   // turbo3: 3.125-bit rotated blocks (decode mode 8)
-        if (pools.v_tq == nullptr) return false;
-        return launch<8>(q, pools, ids, steps, cap, s, attn, n_q, st);
-    }
     if (pools.k_q80 != nullptr) {   // K8V5: Q8_0 K blocks + Q5_1 V blocks, raw rows on the v3 warp kernel
         if (pools.v_q51 == nullptr) return false;
         return launch_warp<KV3_K8V5, false>(q, pools, ids, steps, cap, s, attn, n_q, st, nullptr, nullptr);
@@ -149,7 +182,6 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
-    if (pools.k_tq) return false;    // turbo3: no gated kernel (the caller un-rotates and gates)
     if (pools.k_q80) return false;   // K8V5: no gated kernel for it
     if (pools.k_q4) {   // NVFP4 rotates q in the gated kernel's prologue and the output in its epilogue
         if (pools.v_q4 == nullptr || !pools.kv_fp4) return false;
@@ -162,6 +194,28 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
     }
     if (!pools.k_pool || !pools.v_pool) return false;
     return launch_warp<KV3_FP16, true>(q, pools, ids, steps, cap, s, nullptr, n_q, st, q_full, out16);
+}
+
+bool qsa_decode_attn_mma(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                         int64_t cap, const QsaShapes& s, float* part_acc, float* part_m, float* part_l, int64_t n_q,
+                         int n_chunks, int64_t stride, void* stream) {
+    if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_q80 != nullptr) {
+        if (pools.v_q51 == nullptr) return false;
+        return launch_warp_split<KV3_K8V5>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_q, n_chunks, stride, st);
+    }
+    if (pools.k_q4 != nullptr) {
+        if (pools.v_q4 == nullptr) return false;
+        if (!pools.kv_fp4)
+            return launch_warp_split<KV3_Q4_0>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_q, n_chunks, stride, st);
+        return launch_warp_split<KV3_NVFP4>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_q, n_chunks, stride, st);
+    }
+    if (pools.k_q != nullptr && pools.v_q4 != nullptr) {
+        if (!pools.k_scale) return false;
+        return launch_warp_split<KV3_K8V4>(q, pools, ids, steps, cap, s, part_acc, part_m, part_l, n_q, n_chunks, stride, st);
+    }
+    return false;
 }
 
 }  // namespace Q4_NS

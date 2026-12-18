@@ -13,25 +13,23 @@ using namespace mtp_detail;
 namespace {
 
 // The KV format the draft layer's state is laid out in, for its life: K8V4 never applies to it, K8V5 neither (its own
-// attention paths handle whole formats only: plain INT8 under either), turbo3 neither (plain INT8 under it). With a
+// attention paths handle whole formats only: plain INT8 under either). With a
 // store per batch slot, the working K/V stays fully backed for fallback. The flags go back on the way out.
 struct DraftKvFormat {
-    bool hybrid, int8, k8v5, turbo3, external;
+    bool hybrid, int8, k8v5, external;
     int64_t elastic;
     explicit DraftKvFormat(bool stores)
-        : hybrid(qsa_kv_hybrid()), int8(qsa_kv_int8()), k8v5(qsa_kv_k8v5()), turbo3(qsa_kv_turbo3()),
-          external(qsa_kv_external()), elastic(qsa_kv_elastic()) {
+        : hybrid(qsa_kv_hybrid()), int8(qsa_kv_int8()), k8v5(qsa_kv_k8v5()), external(qsa_kv_external()),
+          elastic(qsa_kv_elastic()) {
         qsa_set_kv_hybrid(false);
         qsa_set_kv_k8v5(false);
-        qsa_set_kv_turbo3(false);
-        if (hybrid || k8v5 || turbo3) qsa_set_kv_int8(true);
+        if (hybrid || k8v5) qsa_set_kv_int8(true);
         if (stores) qsa_set_kv_elastic(0);
     }
     ~DraftKvFormat() {
         qsa_set_kv_int8(int8);
         qsa_set_kv_hybrid(hybrid);
         qsa_set_kv_k8v5(k8v5);
-        qsa_set_kv_turbo3(turbo3);
         qsa_set_kv_elastic(elastic);
         qsa_set_kv_external(external);
     }

@@ -45,7 +45,6 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_q4(kv == "q4_0" || kv == "nvfp4");
-        basalt::core::qsa_set_kv_turbo3(kv == "turbo3");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
         basalt::core::qsa_set_kv_resident(resident);
@@ -54,7 +53,6 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_int8(false);
         basalt::core::qsa_set_kv_fp4(false);
         basalt::core::qsa_set_kv_q4(false);
-        basalt::core::qsa_set_kv_turbo3(false);
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
         basalt::core::qsa_set_kv_resident(0);
