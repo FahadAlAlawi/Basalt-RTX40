@@ -982,3 +982,16 @@ Mistral 5 on a 64 GB box at 256K (measured, RTX 4080, 4080 only):
   reducing the tier to the cap moves layers to SSD (spill warning), raising homes above ~50/layer breaks
   prompt staging (fallback to decode windows, 388 tok/s). The one unpinned line is the DXGI cap.
 
+## Upstream 0.9.0 follow-up wave 3 (2026-12-19, 32 commits)
+
+Merged `upstream/main` at `d4d8cb83d` (32 commits after `e2c1fa7a2`) as `sync/upstream-0.9.0-wave3`:
+merge `81300885b`. Delta: serve/tools/vision/grammar/batch-plan fixes, no CUDA kernel changes.
+4 conflicts: README kept the fork layout; docs/platforms.md kept the Ada-only table and took
+upstream's CMake 3.30/Python 3.12-3.14 rows, NVIDIA libcublas redist cuBLAS text (no Arm64 parts)
+and the VC++ v14 Redistributable note; the three serve JS/Python test files took upstream's
+UNWRAP_JS/Path form (already CRLF-normalizing, supersedes the fork's temporary fix). uv.lock synced
+with `uv sync --locked --inexact --group test`. Verification: build 743 targets BUILD OK; CPU ctest
+194/194 (1 skip); pytest serve+tools 3326 passed / 92 skipped / 10 Windows-env failures (9 symlink,
+1 temp-log lock; test_shutdown_gate passed alone); node web tests all pass; flags/line gates pass.
+
+
