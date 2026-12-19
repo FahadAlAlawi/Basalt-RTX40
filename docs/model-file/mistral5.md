@@ -10,7 +10,7 @@ do not apply.
 The built pack is on Hugging Face:
 
 ```sh
-hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+hf download FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40 Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
 ```
 
 To convert it yourself:

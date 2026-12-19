@@ -7,10 +7,10 @@ terms): 95B parameters, about 7B active a token, text and images. Runs with the 
 
 ## Pack
 
-The pack is [jesdga/Mistral-5-Nano-Basalt](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt) on Hugging Face:
+The pack is [FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40) on Hugging Face:
 
 ```sh
-hf download jesdga/Mistral-5-Nano-Basalt Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
+hf download FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40 Mistral-5-Nano-Preview-MXFP4.basalt --local-dir models
 ```
 
 Or build it yourself from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`, `tekken.json`):
