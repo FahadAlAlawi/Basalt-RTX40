@@ -390,6 +390,7 @@ void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG, kDecKeys>;
     const auto kernel = attn_mma_kernel<RG, KF>;
     const size_t smem = C::smem(KF == (int) KvType::F16, RawLayout<RG, KF, kDecKeys>::kFrag);
+    (void) RawLayout<RG, KF, kDecKeys>::kCodes;   // the layout's raw-stage size (silences an unused-member diagnostic on nvcc 13.4)
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }

@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     extern __shared__ __align__(1024) uint8_t sm[];   // 1024: the swizzle's pattern is of the address
     uint64_t* full = reinterpret_cast<uint64_t*>(sm + C::kBarAt);   // a stage's tile in
     uint64_t* empty = full + kStages;                                 // a stage read by every consumer
-    uint64_t* rfull = empty + kStages;                                // a raw stage's rows in
+    [[maybe_unused]] uint64_t* rfull = empty + kStages;               // a raw stage's rows in (9.0+ producer)
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const LayerShape sh = a.sh;

@@ -146,14 +146,14 @@ template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, boo
 __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
     const Args& a = arg_of(p);
-    const WMap* const wmap = maps_of(p);
+    [[maybe_unused]] const WMap* const wmap = maps_of(p);   // 8.9 stages from Args, not the maps
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
     constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
     constexpr int kStage = NM * MBP;
-    __shared__ unsigned long long full[TM ? ST : 1];   // TM: a stage's copies have landed
+    __shared__ [[maybe_unused]] unsigned long long full[TM ? ST : 1];   // TM: a stage's copies have landed (8.9 waits with cp.async groups)
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
     extern __shared__ __align__(16) uint8_t smem_raw[];
