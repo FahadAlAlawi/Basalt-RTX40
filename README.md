@@ -145,7 +145,9 @@ varies by model.
 - [Gemma 4](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40)
 - ERNIE-5.5-Flash
 - GLM-5.3-Flash
-- [Mistral 5 Nano](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)
+- [Mistral 5 Nano](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40)
+
+Mistral 5 Nano Preview is available as a 55.15 GiB MXFP4 pack from [FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40). It runs on 16 GB RTX 40-Series cards with expert homes in system RAM, and supports text, images (`--vision dynamic`), tool calling, MTP drafting and context up to 1,048,576 tokens; see the [Mistral 5 Nano guide](docs/models/mistral5.md).
 
 See the [Models documentation](docs/models/index.md) for supported
 packs, architecture details, context limits, drafting, vision and
@@ -281,7 +283,7 @@ Refer to each source for pack availability and licensing.
 | ERNIE-5.5-Flash       | `ERNIE-5.5-Flash-Preview-MXFP4`                                               | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) |
 | Gemma 4               | `Gemma-4-26B-A4B-it-NVFP4-F8`, `Gemma-4-31B-it-NVFP4-F8`, `Gemma-4-12B-it-F8` | [Hugging Face](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40)             |
 | GLM-5.3-Flash         | `GLM5.3-Flash-UD-IQ1_S`, `GLM5.3-Flash-UD-IQ2_XXS`                            | Converted from Unsloth GGUFs                                                         |
-| Mistral 5 Nano        | `Mistral-5-Nano-Preview-MXFP4`                                                | [Hugging Face](https://huggingface.co/jesdga/Mistral-5-Nano-Basalt)                  |
+| Mistral 5 Nano        | `Mistral-5-Nano-Preview-MXFP4`                                                | [Hugging Face](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40)                  |
 
 ## Documentation
 
