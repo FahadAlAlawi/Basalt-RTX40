@@ -1001,7 +1001,8 @@ runtime on Windows, vision_cuda sm_89 under PEER_ADA, core RAM top-up floor, dee
 mistral5/serve fixes) as `sync/upstream-0.10.0`; merge commit `4bbaae262`. 9 conflicts: README kept;
 platforms.md Ada-only with upstream cuBLAS redist text and MSVC runtime note (no Arm64); flags.toml +
 regenerated files with Muse Glimmer kv entries; models index/models.json with the Muse column/entry;
-fp4_dense as below.
+fp4_dense as below. docs/models links the fork's HF pack FahadAlAlawi/Muse-Glimmer-1.5-Basalt-RTX40; the flags
+merge keeps upstream's museglimmer entries in kv/spec/draft-log model lists (a resolution check caught them dropped).
 
 Ada (sm_89) port:
 - `prefill/fp4_dense_{cu,device.cuh}`: upstream's F32 SwiGLU, quantize_static, rms_norm_quantize_static,
@@ -1022,9 +1023,12 @@ fp4_dense_tma_test, museglimmer attn_parity, glue_parity, vision_test, vision_ke
 HF pack at C:/basalt-ada/models/Muse-Glimmer-1.5-30B-NVFP4.basalt, split, adapter; pytest 3383 passed /
 92 skipped / 10 known Windows-env failures; node web tests pass; flags/line/ISA/platform/layering gates pass.
 
-Muse Glimmer 1.5 on this box: the 17.98 GiB pack loads its weights but a single 16 GB card cannot hold them with
-the prompt buffers and caches: at --max-context 1024 the loader asks for 2078 MiB (default 1024 reserve) or
-1351 MiB (reserve 256) and finds 0 MiB free after the weights. Needs a second 16 GB card with --gpu-mode split
-(fork supports sm_89 cards only, so the A1000 is not usable) or a larger card. The vision tower pack test passes
-on Ada from the pack at C:/basalt-ada/models. `--gpu-plan` reports 18985 MiB of weights because the dry run counts
-the vision tower tensors too; the actual loaded text weights are the documented 14.6 GiB.
+Muse Glimmer 1.5 on this box (re-checked after the flags merge; --kv/--spec/--draft-log now accept museglimmer):
+the 17.98 GiB pack is at C:/basalt-ada/models (HF copy: FahadAlAlawi/Muse-Glimmer-1.5-Basalt-RTX40). Without
+--spec 0 the loader also plans the 1.74 GiB DFlash 2 drafter on the card. Every load attempt at --max-context 1024
+stops in the planning phase with 0 MiB free after the weights: needs 2078 MiB (default fp16, done), 1310 MiB (fp16,
+--spec 0, reserve 256), 1225 MiB (fp8, --spec 0, reserve 256), 1230 MiB (int8, --spec 0, reserve 256) or 969 MiB
+(fp8, --spec 0, reserve 0). A single 16 GB card cannot hold the 14.6 GiB text weights plus the prompt buffers and
+caches; needs a second 16 GB card with --gpu-mode split (sm_89 only, so the A1000 is not usable) or a larger card.
+The vision tower pack test passes on Ada. `--gpu-plan` reports 18985 MiB of weights because the dry run counts the
+vision tower tensors too.

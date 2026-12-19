@@ -40,7 +40,7 @@ They hold no CUDA libraries and no Python environment. Needs:
   `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
 - For Windows archives and builds using the dynamic MSVC runtime, install the
   [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-  for the archive's architecture. Those executables need it at startup, before `doctor` can run. Current source builds
+  for the archive's architecture. Those executables need it before `doctor` can run. Current source builds
   link the MSVC runtime statically by default.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
