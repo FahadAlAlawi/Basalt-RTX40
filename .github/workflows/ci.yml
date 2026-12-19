@@ -145,7 +145,7 @@ jobs:
 
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          cuda-version: ${{ env.CUDA_VERSION }}
           cache-key: ${{ matrix.os }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -221,7 +221,7 @@ jobs:
             body=$(tail -n 40 "$log" | sed 's/%/%25/g' | awk 'NR>1{printf "%%0A"} {printf "%s", $0} END{printf "\n"}')
             echo "::error title=CPU tests failed, no test named in the summary::${body}"
           fi
-          exit $rc
+          exit "$rc"
 
       - name: Upload test logs
         if: failure()
@@ -297,7 +297,7 @@ jobs:
             body=$(tail -n 40 "$log" | sed 's/%/%25/g' | awk 'NR>1{printf "%%0A"} {printf "%s", $0} END{printf "\n"}')
             echo "::error title=CPU tests failed, no test named in the summary::${body}"
           fi
-          exit $rc
+          exit "$rc"
 
   # the one required check of the main ruleset: every job above passed or was skipped
   ci-ok:
