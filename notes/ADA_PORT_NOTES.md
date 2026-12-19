@@ -951,3 +951,34 @@ and lacked `regex`, and `PYTHONPATH` pointed at the Hermes venv, which also brok
 suites with the project `.venv/Scripts` first in PATH and `PYTHONPATH`/`PYTHONHOME` unset.
 
 Nothing pushed.
+
+## Upstream 0.9.0 follow-up wave (2026-12-19, 52 commits) and Mistral 5 daily-use settings
+
+Merged `upstream/main` at `e2c1fa7a2` (52 commits after `58b3b4cb0`) as `sync/upstream-0.9.0-wave2`:
+merge `ea24a7daa`, then `16a319e1d` (serve console harnesses normalize CRLF on Windows) and `5b36d879d`
+(peer_share_parity deep-stage block uses `peer_dev`). 4 conflicts: gpus.md kept Ada-only wording,
+check_file_lines union (.ps1/.bat + pytest.ini), qwen4exp sessions.cpp kept upstream cleanup + fork
+fault check, kv_batch_test union with resident k8v4 keeping slots on the fork. No sm_90+ intrinsics
+added; collapse counts unchanged; flags/line gates pass. Build 735 targets BUILD OK; CPU ctest 193/193
+(1 skip); GPU ctest 234 tests: 215 passed, 18 skipped, peer_share_parity fixed and re-run serial = ok,
+0 fail after the fix; serve pytest 2542 passed / 58 skipped / 10 Windows-env failures (9 symlink
+privilege WinError 1314 in test_salty_api, 1 temp-log cleanup WinError 32 in test_kv_metrics); tools
+pytest 761 passed / 34 skipped; node web_* all pass.
+
+Mistral 5 on a 64 GB box at 256K (measured, RTX 4080, 4080 only):
+- Auto copies mode fills RAM to a 4 GiB floor leaving ~3.3 GiB free after a 256K request; other programs
+  then trip the 2048 MiB guard (`RAM low ... request stopped`). Resident (homes) mode with a budget is the fix.
+- Config in `configs/Mistral-5-Nano-Preview.json`: `kv fp8`, `resident-budget-gib 42.4`,
+  `expert-cache 1276` (= 44 homes/layer x 29; the counter is total slots), `vram-reserve-mib 256`,
+  `pool-workers 23`. Layout: 44 homes/layer on card (4.0 GiB), 468/layer in RAM (42.4 GiB), file 0.
+- Warnings left: one advisory line at load, `RAM expert tier: 4 of 29 layers not pinned` (DXGI host-VMM
+  cap 36.71 GiB with vision on, 39.82 GiB with vision off); no SSD spill line and no request-time warnings.
+- Free RAM: 5.7-5.9 GiB after load, 5.5 GiB after a 200K request (vs 3.27 GiB in copies mode).
+- Measured 200K-token needle (ZEBRA-7741 found, greedy): prefill 1196 tok/s (168 s, passes of 6 chunks of
+  2048 rows), decode 92 tok/s. h=48 homes gave 858 tok/s prefill (no shared passes); h=44 is the sweet spot.
+  At 64K: prefill 1561 tok/s, decode 94 tok/s int8 vs 103 tok/s fp8 -> fp8 (release default) chosen.
+- Image input verified in homes mode: 'Red' square correct before and after a 200K prompt (media 761 ms).
+- Stock zero-warning is impossible at 256K here: experts need 46.24 GiB RAM, pin cap is 36.71/39.82 GiB;
+  reducing the tier to the cap moves layers to SSD (spill warning), raising homes above ~50/layer breaks
+  prompt staging (fallback to decode windows, 388 tok/s). The one unpinned line is the DXGI cap.
+
