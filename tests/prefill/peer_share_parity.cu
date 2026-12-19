@@ -462,10 +462,10 @@ int main() {
                 dd.stage_bufs = 0;
                 basalt::prefill::PeerShare bad_share;
                 std::string bad_err;
-                if (bad_share.open(0, 1, dd, bad_err) || bad_err.empty()) ++fail;
+                if (bad_share.open(0, peer_dev, dd, bad_err) || bad_err.empty()) ++fail;
                 dd.stage_bufs = basalt::prefill::PeerShare::kMaxStageBufs + 1;
                 bad_err.clear();
-                if (bad_share.open(0, 1, dd, bad_err) || bad_err.empty()) ++fail;
+                if (bad_share.open(0, peer_dev, dd, bad_err) || bad_err.empty()) ++fail;
 
                 cudaEvent_t ev_ready = nullptr;
                 ck(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming), "ev_ready");
@@ -479,7 +479,7 @@ int main() {
                 for (int sb : {1, 3, 6}) {
                     dd.stage_bufs = sb;
                     basalt::prefill::PeerShare deep;
-                    if (!deep.open(0, 1, dd, err)) throw std::runtime_error(err);
+                    if (!deep.open(0, peer_dev, dd, err)) throw std::runtime_error(err);
                     if (deep.stage_capacity() != dd.stage_bufs * dd.launch_experts) ++fail;
                     bool deep_active = false;
                     bool cpu_copy_same = true;
