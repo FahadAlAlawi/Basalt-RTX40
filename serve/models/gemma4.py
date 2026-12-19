@@ -170,6 +170,7 @@ class Gemma4Parser:
         self.first = True               # no argument written yet
         self.key = ""
         self._str_chunks: list[str] = []
+        self._channel_as_text = False   # a malformed <|channel>... was kept as content; its <channel|> closes text
 
     # ------------------------------------------------------------------ helpers
     def _args(self, out: list, piece: str) -> None:
@@ -252,6 +253,12 @@ class Gemma4Parser:
             return False
         at, tag = min(found)
         if tag == CLOSE:
+            if self._channel_as_text:
+                # A malformed <|channel>... kept as content; its closing marker is text too, not a plan boundary.
+                out.append(Event("content", self.buf[:at + len(CLOSE)]))
+                self.buf = self.buf[at + len(CLOSE):]
+                self._channel_as_text = False
+                return True
             # This pack sometimes writes its plan as plain text and only closes the channel (`<channel|>`) before the
             # answer, without opening one. The plan is reasoning, not the answer: without this the whole plan is what
             # the reader sees, with the real answer buried after the marker.
@@ -263,6 +270,7 @@ class Gemma4Parser:
             out.append(Event("content", self.buf[:at]))
         rest = self.buf[at:]
         if tag == CALL:
+            self._channel_as_text = False
             self.buf, self.state, self.sub = rest[len(CALL):], "call", "name"
             return True
         opening = self._thought_opening(rest)
@@ -274,6 +282,7 @@ class Gemma4Parser:
             self.buf, self.state, self.fresh = rest[length:], state, False
             return True
         out.append(Event("content", CHANNEL))     # a channel of another name is text
+        self._channel_as_text = True
         self.buf = rest[len(CHANNEL):]
         return True
 
