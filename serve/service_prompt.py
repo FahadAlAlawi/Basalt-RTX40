@@ -6,7 +6,7 @@ from pathlib import Path
 
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
-from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
+from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
@@ -261,6 +261,8 @@ class ServicePrompt:
         if __import__("os").environ.get("BASALT_DEBUG_PROMPT"):
             print(f"[debug] rendered {len(text)} chars, estimate {len(prompt)} tok, ctx {ctx}, "
                   f"max_new {max_new}, clip {prompt.clip}", flush=True)
+        if self.fit_max_tokens and not unset:
+            prompt.asked_max_new = max_new
         return prompt, self.thinking_on(kwargs), max_new
 
     def _check_images(self, messages, images) -> None:
@@ -350,6 +352,7 @@ class ServicePrompt:
         elif max_new > room:
             if not self.fit_max_tokens:
                 raise overflow_error(len(ids), max_new, ctx)
+            log_shortening(max_new, room, len(ids), ctx)
             max_new = max(1, room)          # fit_max_tokens: shorten rather than 400
         return ids, self.thinking_on(kwargs), max_new
 
