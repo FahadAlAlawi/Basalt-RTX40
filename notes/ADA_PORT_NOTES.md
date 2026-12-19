@@ -994,4 +994,34 @@ with `uv sync --locked --inexact --group test`. Verification: build 743 targets 
 194/194 (1 skip); pytest serve+tools 3326 passed / 92 skipped / 10 Windows-env failures (9 symlink,
 1 temp-log lock; test_shutdown_gate passed alone); node web tests all pass; flags/line gates pass.
 
+## Upstream 0.10.0 (Muse Glimmer 1.5) port (2026-12-19)
 
+Merged `upstream/main` at `693d9dde5` (Basalt 0.10.0) as `sync/upstream-0.10.0`; merge commit `0399c765f`.
+Delta: Muse Glimmer 1.5 30B dense model (NVFP4, DFlash 2 drafter, text/images/video, prompt W4A4), bench
+non-finite row rejection, community run. 8 conflicts: README kept; platforms.md Ada-only table with upstream
+CMake/Python rows, cuBLAS redist text and VC++ redist note; flags.toml + regenerated files with Muse Glimmer kv
+entries; models index/models.json with the Muse column/entry; fp4_dense as below.
+
+Ada (sm_89) port:
+- `prefill/fp4_dense_{cu,device.cuh}`: upstream's F32 SwiGLU, quantize_static, rms_norm_quantize_static,
+  swiglu_f32 and swiglu_quantize_static implemented on the FP8-tensor-core kernel_ada (static token scale,
+  fused quantized epilogue with e2m1_rn, padded 256-token scale tiles zeroed); Blackwell kernel updated in place
+  behind FP4_ADA_PASS.
+- `kernels/cuda/window_gemm.cuh/.cu`: NVFP4 TM window kernels stage with 16-byte cp.async into the 128-byte map
+  swizzle on 8.9 and wait with cp.async groups; tensor maps are created only on 9.0+.
+- `models/museglimmer/kernels/attn_prompt.cu`: on 8.9 the active consumer warps stage each tile cooperatively with
+  cp.async into two fp16 stages (raw tile plus convert_ada for int8/E4M3) and meet at a named barrier (bar.sync);
+  no mbarrier or TMA.
+- `kernels/cuda/dense_ops_candidates_entry.cuh`: explicit shared tree_edge() for both Qwen4 candidate-tree
+  kernels; the plain expression's FMA contraction differed by call site on 8.9, breaking the pairs parity.
+
+Verification (RTX 4080 only): build 731 targets BUILD OK; CPU ctest 197/197 (1 skip); GPU targeted pass:
+dense_ops_parity (0 of 289 trees differ), window_gemm_parity, logprobs_parity, fp4_dense_tma_test,
+museglimmer attn_parity, glue_parity, vision_test, vision_kernels, vision_pack with the HF pack, split, adapter;
+pytest 3369 passed / 92 skipped / 10 known Windows-env; node web tests pass; gates pass.
+
+Muse Glimmer 1.5 on this box: the 17.98 GiB pack (Muse-Glimmer-1.5-30B-NVFP4.basalt) loads weights but a
+single 16 GB card cannot hold them with the prompt buffers and caches: at --max-context 1024 the loader asks for
+2078 MiB (reserve 1024) or 1351 MiB (reserve 256) and finds 0 MiB free after weights. The model needs a second
+16 GB card with --gpu-mode split (fork supports sm_89 cards only, so the A1000 is not usable) or a larger card.
+The vision tower pack test passes on Ada.
