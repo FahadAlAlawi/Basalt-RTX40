@@ -1032,3 +1032,25 @@ stops in the planning phase with 0 MiB free after the weights: needs 2078 MiB (d
 caches; needs a second 16 GB card with --gpu-mode split (sm_89 only, so the A1000 is not usable) or a larger card.
 The vision tower pack test passes on Ada. `--gpu-plan` reports 18985 MiB of weights because the dry run counts the
 vision tower tensors too.
+
+## Upstream post-0.10.0 follow-up wave port (Muse Glimmer --kv nvfp4, shared conversation folder) - 2026-12-19
+
+Merged upstream/main at 0eabb8763 (39 commits after 7bb654014) as sync/upstream-0.10.0-followup; merge commit 780edd28a. Content: Muse Glimmer 1.5 --kv nvfp4 (13 global layers E2M1 codes + E4M3 scale per 16 channels, 39
+window rings fp16; kv_fp4.cuh, decode and prompt decode, sizing, split, parked conversations, kv_nvfp4_parity
+test), shared conversation folder / park route with room verdict (PR #2580), serve effort tier names in
+/v1/models, mistral5 prompt workspace reserve, changelog wording and community runs.
+
+Conflicts (Ada-only tree kept):
+- data/flags.toml plus regenerated flag_table.inc/schema/config index: fork q4_0/k8v4-resident rows kept, Muse
+  Glimmer nvfp4 entries and text taken from upstream; docs/models/index.md Muse --kv cell adds nvfp4.
+- models/museglimmer/kernels/attn_prompt.cu: upstream N4 raw-row layout (kRowB, scales at n_kv * kRowB,
+  kv4_decode8) ported into the 8.9 cp.async path as well (convert_ada N4 branch, raw staging generalized to
+  C::kRowB with int8/NVFP4 scale rows); maps still built only on 9.0+.
+
+Verification: build BUILD OK; strict sm_89 compile (--Werror all-warnings) on all changed CUDA files clean;
+CPU ctest 198/198 (1 skip); Linux CI container (tools/ci_linux_docker.sh all, -DWERROR=ON, CUDA 13.0.2) build
+100%, gates ok, 210/210 CPU tests; GPU targeted 8/8 pass incl museglimmer_kv_nvfp4_parity, museglimmer_attn_parity,
+museglimmer_glue_parity, museglimmer_vision_pack, museglimmer_adapter, museglimmer_split_test, vision test/kernels;
+pytest 3384 passed / 92 skipped / 10 known Windows-env failures; node web tests and flags/line/ISA/platform/
+layering gates pass. --kv nvfp4 is accepted and listed in kv.supported for Muse Glimmer; the single 16 GB card
+still cannot hold the pack (ctx 1024 needs 1045 MiB with --spec 0, reserve 0, 0 MiB free after weights).
