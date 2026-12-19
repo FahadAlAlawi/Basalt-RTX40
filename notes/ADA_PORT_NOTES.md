@@ -994,4 +994,41 @@ with `uv sync --locked --inexact --group test`. Verification: build 743 targets 
 194/194 (1 skip); pytest serve+tools 3326 passed / 92 skipped / 10 Windows-env failures (9 symlink,
 1 temp-log lock; test_shutdown_gate passed alone); node web tests all pass; flags/line gates pass.
 
+## Upstream 0.10.0 (Muse Glimmer 1.5) + follow-up fixes port (2026-12-19)
 
+Merged `upstream/main` at `7bb654014` (Basalt 0.10.0 `693d9dde5` plus 20 post-release commits: static MSVC
+runtime on Windows, vision_cuda sm_89 under PEER_ADA, core RAM top-up floor, deepseek41/inkling2/glm5next/
+mistral5/serve fixes) as `sync/upstream-0.10.0`; merge commit `4bbaae262`. 9 conflicts: README kept;
+platforms.md Ada-only with upstream cuBLAS redist text and MSVC runtime note (no Arm64); flags.toml +
+regenerated files with Muse Glimmer kv entries; models index/models.json with the Muse column/entry;
+fp4_dense as below. docs/models links the fork's HF pack FahadAlAlawi/Muse-Glimmer-1.5-Basalt-RTX40; the flags
+merge keeps upstream's museglimmer entries in kv/spec/draft-log model lists (a resolution check caught them dropped).
+
+Ada (sm_89) port:
+- `prefill/fp4_dense_{cu,device.cuh}`: upstream's F32 SwiGLU, quantize_static, rms_norm_quantize_static,
+  swiglu_f32 and swiglu_quantize_static on the FP8-tensor-core kernel_ada (static token scale, fused quantized
+  epilogue with e2m1_rn, padded 256-token scale tiles zeroed); Blackwell kernel updated in place behind
+  FP4_ADA_PASS.
+- `kernels/cuda/window_gemm.cuh/.cu`: NVFP4 TM window kernels stage with 16-byte cp.async into the 128-byte map
+  swizzle on 8.9 and wait with cp.async groups; tensor maps are created only on 9.0+.
+- `models/museglimmer/kernels/attn_prompt.cu`: on 8.9 the active consumer warps stage each tile cooperatively with
+  cp.async into two fp16 stages (raw tile plus convert_ada for int8/E4M3) and meet at a named barrier (bar.sync);
+  no mbarrier or TMA.
+- `kernels/cuda/dense_ops_candidates_entry.cuh`: explicit shared tree_edge() for both Qwen4 candidate-tree
+  kernels; the plain expression's FMA contraction differed by call site on 8.9, breaking the pairs parity.
+
+Verification (RTX 4080 only, CUDA_VISIBLE_DEVICES=0): build 731 targets BUILD OK; CPU ctest 198/198 (1 skip);
+GPU targeted 11/11 pass: dense_ops_parity (0 of 289 trees differ), window_gemm_parity, logprobs_parity,
+fp4_dense_tma_test, museglimmer attn_parity, glue_parity, vision_test, vision_kernels, vision_pack with the
+HF pack at C:/basalt-ada/models/Muse-Glimmer-1.5-30B-NVFP4.basalt, split, adapter; pytest 3383 passed /
+92 skipped / 10 known Windows-env failures; node web tests pass; flags/line/ISA/platform/layering gates pass.
+
+Muse Glimmer 1.5 on this box (re-checked after the flags merge; --kv/--spec/--draft-log now accept museglimmer):
+the 17.98 GiB pack is at C:/basalt-ada/models (HF copy: FahadAlAlawi/Muse-Glimmer-1.5-Basalt-RTX40). Without
+--spec 0 the loader also plans the 1.74 GiB DFlash 2 drafter on the card. Every load attempt at --max-context 1024
+stops in the planning phase with 0 MiB free after the weights: needs 2078 MiB (default fp16, done), 1310 MiB (fp16,
+--spec 0, reserve 256), 1225 MiB (fp8, --spec 0, reserve 256), 1230 MiB (int8, --spec 0, reserve 256) or 969 MiB
+(fp8, --spec 0, reserve 0). A single 16 GB card cannot hold the 14.6 GiB text weights plus the prompt buffers and
+caches; needs a second 16 GB card with --gpu-mode split (sm_89 only, so the A1000 is not usable) or a larger card.
+The vision tower pack test passes on Ada. `--gpu-plan` reports 18985 MiB of weights because the dry run counts the
+vision tower tensors too.

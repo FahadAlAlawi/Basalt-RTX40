@@ -38,8 +38,10 @@ They hold no CUDA libraries and no Python environment. Needs:
   `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` beside `basalt.exe` (or put that folder on `PATH`), or
   install the CUDA 13 toolkit. The CUDA runtime is linked into the programs. Without cuBLAS the programs still start;
   `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
-- On Windows, the [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
-  for the archive's architecture. The executables need it at startup, before `doctor` can run.
+- For Windows archives and builds using the dynamic MSVC runtime, install the
+  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+  for the archive's architecture. Those executables need it before `doctor` can run. Current source builds
+  link the MSVC runtime statically by default.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
