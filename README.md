@@ -139,7 +139,7 @@ varies by model.
 - [Qwen3.8-Flash-Next](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40)
 - Qwen3.8-27B
 - Qwen3.6-35B-A3B
-- DeepSeek-V4.1-Flash
+- [DeepSeek-V4.1-Flash](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40)
 - Hy4-flash
 - [Inkling 2 Mini](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40)
 - [Gemma 4](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40)
@@ -148,6 +148,8 @@ varies by model.
 - [Mistral 5 Nano](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40)
 
 Mistral 5 Nano Preview is available as a 55.15 GiB MXFP4 pack from [FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40). It runs on 16 GB RTX 40-Series cards with expert homes in system RAM, and supports text, images (`--vision dynamic`), tool calling, MTP drafting and context up to 1,048,576 tokens; see the [Mistral 5 Nano guide](docs/models/mistral5.md).
+
+DeepSeek-V4.1-Flash packs are available from [FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40): `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (about 260 GB) and the two-part native MXFP4 pack `DeepSeek-V4.1-Flash-1214-01` + `-02` (about 511 GB), each with the tokenizer, Engram table, DSpark drafter and vision projector.
 
 See the [Models documentation](docs/models/index.md) for supported
 packs, architecture details, context limits, drafting, vision and
@@ -275,7 +277,7 @@ Refer to each source for pack availability and licensing.
 | Qwen4-35B-A3B         | `Qwen4-35B-A3B-NVFP4`, `Qwen4-35B-A3B-MXFP8`                                  | [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40)        |
 | Qwen4-35B-A3B Unbound | `Qwen4-35B-A3B-Unbound-NVFP4` (v1.4), PLE Q8_0 packs                          | [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Unbound-Basalt-RTX40) |
 | Qwen3.8-Flash-Next    | `Qwen3.8-FN-NVFP4-DQ6_K`, `Qwen3.8-FN-UD-IQ3_XXS`                             | [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40) |
-| DeepSeek-V4.1-Flash   | `DeepSeek-V4.1-Flash-1017-UD-IQ1_M`                                           | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt)        |
+| DeepSeek-V4.1-Flash   | `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`, `DeepSeek-V4.1-Flash-1214-01` + `-02`     | [Hugging Face](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40) |
 | Qwen3.8-27B           | `Qwen3.8-27B-QUASAR-NVFP4`                                                    | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt)                     |
 | Qwen3.6-35B-A3B       | `Qwen3.6-35B-A3B-NVFP4`                                                       | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt)                 |
 | Hy4-flash             | `Hy4-flash-NVFP4`                                                             | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt)                       |
