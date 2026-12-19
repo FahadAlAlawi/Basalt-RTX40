@@ -1054,3 +1054,28 @@ museglimmer_glue_parity, museglimmer_vision_pack, museglimmer_adapter, museglimm
 pytest 3384 passed / 92 skipped / 10 known Windows-env failures; node web tests and flags/line/ISA/platform/
 layering gates pass. --kv nvfp4 is accepted and listed in kv.supported for Muse Glimmer; the single 16 GB card
 still cannot hold the pack (ctx 1024 needs 1045 MiB with --spec 0, reserve 0, 0 MiB free after weights).
+
+## Upstream post-0.10.0 follow-up wave 2 port (qwen4exp --kv-disk, mistral5 dashboard) - 2026-12-19
+
+Merged upstream/main at c75d63a71 (35 commits after 0eabb8763) as sync/upstream-0.10.0-followup2; merge commit
+6aa9944bb. Content: qwen4exp opt-in disk-backed INT8 KV streaming (--kv-disk DIR; DirectFile Windows overlapped I/O
+and POSIX implementations, kv_disk.cpp, ring-backed kv_stream.cu, options/verifier/parity/microbench tests), mistral5
+expert activity telemetry, serve fixes (RAM stop message, ToolMarkupHold logprobs, raw streaming prime and cancel),
+museglimmer unmatched tool context naming, MXFP8 conversion validation, inkling2 tokenizer normalization, docs and
+community runs.
+
+Conflicts (Ada-only tree kept):
+- README.md: fork layout kept.
+- data/flags.toml (+ regenerated flag_table.inc, schema, docs/configuration/index): fork q4_0/k8v4 rows and docs
+  kept, upstream kv-disk rows added.
+- src/models/qwen4exp/decode/layer.cpp: fork KV format selection kept (hybrid K8V4, k8v5, q4_0) with upstream's
+  kv-disk per-layer ring bytes block added.
+- src/models/qwen4exp/kernels/qsa_dec_fused_body.inc: fork hybrid K8V4 append_q8_row call updated for upstream's
+  new ring_blocks argument.
+
+No new sm_90-only CUDA was added by this wave (only %globaltimer in the kv-disk bench/stream code, available on
+sm_70+). Verification: build BUILD OK; strict sm_89 compile (--Werror all-warnings) on changed CUDA files clean;
+CPU ctest 200/200 (1 skip); Linux CI container (tools/ci_linux_docker.sh all, -DWERROR=ON, CUDA 13.0.2) build
+100%, gates ok, 212/212 CPU tests; new kv_stream_disk_parity, kv_disk_verifier_test, platform_direct_file_rw_test
+and qwen4exp_kv_disk_options_test pass on the RTX 4080; pytest 3397 passed / 92 skipped / 10 known Windows-env
+failures; node web tests and flags/line/ISA/platform/layering gates pass.
