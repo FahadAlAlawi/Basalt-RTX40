@@ -227,6 +227,20 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
+    if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts && ds_ &&
+        ds_->drawn_ready && ds_->drawn_pos == r.pos && ds_->drawn_anchor == r.tokens[0]) {
+        int n = std::min(r.n_tokens - 1, ds_->drawn_n);
+        while (n > 0 && ds_->ids_h[n - 1] != r.tokens[n]) --n;
+        if (n > 0) {
+            sp.drafts = ds_->ids;
+            sp.q_ids = ds_->q_ids;
+            sp.q_p = ds_->q_p;
+            sp.q_n = m_.drafter().g.top_k;
+            sp.n_drawn = n;
+            sp.draw_drafts = true;
+            ds_->drawn_ready = false;
+        }
+    }
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";

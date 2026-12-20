@@ -33,6 +33,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         DraftState& ds = *x.ds_;
         ds.pending = 0;
         ds.tree_ready = false;
+        ds.drawn_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
             if (b.status == model::Status::Refused) continue;
@@ -109,23 +110,42 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         }
         for (int k = 0; k < S; ++k) {   // each block's path through its candidates, then its drafts to its session
             Session& x = *ss[act[a0 + (size_t) k]];
+            const int si = act[a0 + (size_t) k];
             DraftState& ds = *x.ds_;
             const int64_t row = h0[k];   // the block's first draft row among the head's rows
             if (count == 1) {
                 // spec::dflash2::draft_path's two steps (the path's walk over the selector's dots of every candidate pair,
                 // all computed first), the candidates' best-first tree for a solo window (tree_window) walked beside the
-                // path on the tree's stream (a batch window takes the path)
+                // path on the tree's stream (a batch window takes the path). Under a request grammar the serve loop
+                // refines a linear chain, so skip the tree and offer the selector path. A sampled request with drawn
+                // drafts draws the linear path from the selector's score distribution and exports its proposal.
+                const bool sampled = x.drawn_drafts_ && !x.grammar_drafts_ && x.draft_temperature_ > 0.0f;
+                bk::CandidateDraw draw{};
+                if (sampled) {
+                    draw.temperature = x.draft_temperature_;
+                    draw.pos0 = pos[si];
+                    ds.drawn_seed = ds.drawn_seed * 6364136223846793005ull + 1442695040888963407ull;
+                    draw.seed = ds.drawn_seed;
+                    draw.q_ids = ds.q_ids;
+                    draw.q_p = ds.q_p;
+                }
                 bk::row_logprobs(d.hraw, B - 1, V, d.tok + 1, dg.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
-                cudaEventRecord(ds.tree_go, s);
-                cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
-                bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
-                                   std::min(B, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale, ds.tree_scale + kTreeNodes,
-                                   d.tree_pairs);
-                cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
-                cudaEventRecord(ds.tree_done, ds.tree_stream);
+                if (!x.grammar_drafts_ && !sampled) {
+                    cudaEventRecord(ds.tree_go, s);
+                    cudaStreamWaitEvent(ds.tree_stream, ds.tree_go, 0);
+                    bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1,
+                                       std::min(B, kTreeNodes), ds.tree, ds.tree_stream, ds.tree_scale,
+                                       ds.tree_scale + kTreeNodes, d.tree_pairs);
+                    cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, ds.tree_stream);
+                    cudaEventRecord(ds.tree_done, ds.tree_stream);
+                }
                 bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, B - 1, ds.ids,
-                                   ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
-                cudaStreamWaitEvent(s, ds.tree_done, 0);
+                                   ds.conf, draw, s, nullptr, nullptr, d.pairs);
+                if (!x.grammar_drafts_ && !sampled) cudaStreamWaitEvent(s, ds.tree_done, 0);
+                ds.drawn_ready = sampled;
+                ds.drawn_n = kd[k];
+                ds.drawn_pos = pos[si];
+                ds.drawn_anchor = anchors[si];
             } else {
                 // spec::dflash2::draft_path's two steps, the logprobs over the head's rows in place
                 bk::row_logprobs(d.hraw + (size_t) row * m_.head().rows, kd[k], (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
@@ -136,7 +156,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) kd[k] * 4, cudaMemcpyDeviceToHost, s);
             ds.pending = kd[k];
-            if (count == 1) ds.tree_ready = true;
+            if (count == 1) ds.tree_ready = !x.grammar_drafts_ && !ds.drawn_ready;
         }
     }
     cudaEventRecord(sh.draft_done, s);

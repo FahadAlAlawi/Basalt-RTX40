@@ -101,6 +101,13 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+    int32_t* q_ids = nullptr;        ///< device [kRows][kLogprobMaxTop]: sampled draft proposal ids per row
+    float* q_p = nullptr;            ///< device [kRows][kLogprobMaxTop]: their proposal probabilities
+    bool drawn_ready = false;        ///< ids_h/q_ids hold a stochastic selector chain for the next window
+    int drawn_n = 0;
+    int64_t drawn_pos = -1;
+    int32_t drawn_anchor = -1;
+    uint64_t drawn_seed = 0x9E3779B97F4A7C15ull;
     cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
     cudaEvent_t tree_go = nullptr, tree_done = nullptr;
     ~DraftState() {

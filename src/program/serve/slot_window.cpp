@@ -126,6 +126,11 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
     if (w.want > 0) {
         const Clock::time_point draft0 = Clock::now();
+        s->set_grammar_drafts(bs[(size_t) b].guard != nullptr && bs[(size_t) b].guard->on());
+        {
+            const auto& spb = slot_sampling[(size_t) b];
+            s->set_draft_sampling(spb.temperature, spb.draw_drafts && !spb.greedy && spb.temperature > 0.0f);
+        }
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {

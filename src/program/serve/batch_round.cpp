@@ -185,6 +185,9 @@ bool Runtime::drain_split_pipeline() {
                 std::min(job->wins[k].want, std::min(job->per_slot_cap - 1, std::max(0, (job->spec_cap + job->share - 1) / job->share - 1)));
         if (job->wins[k].want > 0) {
             const BSlot& sl = bs[(size_t) b];
+            slot_session(b).set_grammar_drafts(sl.guard != nullptr && sl.guard->on());
+            const auto& spb = slot_sampling[(size_t) b];
+            slot_session(b).set_draft_sampling(spb.temperature, spb.draw_drafts && !spb.greedy && spb.temperature > 0.0f);
             dp.ds.push_back(&slot_session(b));
             dp.anchors.push_back(sl.x);
             dp.dpos.push_back(sl.p);
@@ -357,6 +360,9 @@ bool Runtime::batch_round() {
                     std::min(job.wins[k].want, std::min(job.per_slot_cap - 1, std::max(0, (job.spec_cap + job.share - 1) / job.share - 1)));
             if (job.wins[k].want > 0) {
                 const BSlot& sl = bs[(size_t) b];
+                slot_session(b).set_grammar_drafts(sl.guard != nullptr && sl.guard->on());
+                const auto& spb = slot_sampling[(size_t) b];
+                slot_session(b).set_draft_sampling(spb.temperature, spb.draw_drafts && !spb.greedy && spb.temperature > 0.0f);
                 dp.ds.push_back(&slot_session(b));
                 dp.anchors.push_back(sl.x);
                 dp.dpos.push_back(sl.p);
@@ -741,6 +747,9 @@ bool Runtime::batch_round() {
             if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
+                slot_session(act[i]).set_grammar_drafts(sl.guard != nullptr && sl.guard->on());
+                const auto& spb = slot_sampling[(size_t) act[i]];
+                slot_session(act[i]).set_draft_sampling(spb.temperature, spb.draw_drafts && !spb.greedy && spb.temperature > 0.0f);
                 ds.push_back(&slot_session(act[i]));
                 anchors.push_back(sl.x);
                 dpos.push_back(sl.p);

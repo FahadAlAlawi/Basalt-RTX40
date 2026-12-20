@@ -122,7 +122,7 @@ and `grammar` the JSON-schema tool fixture; the native GGUF pack defaults to `--
 | decode `conv` (about 1,200 tokens) | 23 (20.4%) | 63 (40.1%) |
 | decode `struct` (8192 max, temp 0) | 88 (97.1%) | 131 (98.2%) |
 | decode `prose` (about 970 tokens) | 17 (12.8%) | 45 (24.3%) |
-| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 53 (32.4%) |
+| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 62 (55.5%) |
 
 `--kv nvfp4` stores the 13 global layers in 144 bytes a position (Meta's cache layout; the window layers' rings
 stay fp16), freeing about 0.76 GiB at 256K for three more resident layers; quality is close to int8 (mean KLD
@@ -133,7 +133,14 @@ on agent fixtures. On the native pack, `--spec 8` raises daily/prose and grammar
 an explicit `--spec 16` if structured output matters more. On an 8-row native window the last draft is
 dropped when its selector path chance is below 0.15: sampled chat, prose and schema windows keep a shorter,
 higher-acceptance window (conv 36.7% -> 40.1%, prose 22.5% -> 24.3%, grammar 29.4% -> 32.4%, about 4-5%
-faster), while confident structured trees keep all 8 rows (98.2%, unchanged). The native GGUF start maps its
+faster), while confident structured trees keep all 8 rows (98.2%, unchanged). Under a request grammar the
+native pack proposes its linear selector path instead of a tree so the grammar guard can prune illegal drafts
+and append forced continuations: the grammar fixture rose from 32.4% to 55.5% acceptance (51 -> 62 tok/s),
+and with `--spec 2` measures 71.2% acceptance at 47 tok/s. On unseeded sampled requests the chain is drawn from
+the selector's proposal distribution and the sampler keeps it by speculative rejection acceptance: at
+`--spec 8` conversation/prose acceptance is 54-55% / 45-49% (at 65-67 / 52-54 tok/s); with `--spec 2` it is
+73-77% / 62-67% acceptance at about 48 / 45 tok/s. Fixed-seed requests keep the deterministic tree path and its
+draft agreement numbers. The native GGUF start maps its
 0.54 GiB `token_embd`
 row-lookup table to page-locked host RAM, freeing its slab: with `--kv nvfp4` all 52 layers stay resident at 256K
 (52/0 above; before that mapping it held 49/3 and measured 42 / 94 / 31 / 36 tok/s). At 131K a 64-token sampled
