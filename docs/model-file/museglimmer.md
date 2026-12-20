@@ -114,6 +114,7 @@ norms, vision tower, and DFlash 2 drafter unchanged:
 
 The native GGUF path supports the Muse Glimmer 1.5 30B IQ3_S layout with Q4_K values, a Q6_K head,
 optional DFlash 2 Q4_K weights and an optional vision tower. Run one slot on a single GPU.
+Ready-made 16 GB packs are published on Hugging Face: [normal](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) and [uncensored](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40), each with a text-only and a text + vision file (`--vision dynamic` for the vision file).
 
 ```sh
 python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --out muse.basalt
