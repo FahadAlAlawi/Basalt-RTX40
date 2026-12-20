@@ -232,8 +232,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0,
 #else
         const uint64_t want = frozen_ada ? frozen_ada : frozen;   // Ada accumulation order, measured twice identical
 #endif
-        if (hash != want) std::printf("  %s: actual hash 0x%016llx
-", what, (unsigned long long) hash);
+        if (hash != want) std::printf("  %s: actual hash 0x%016llx\n", what, (unsigned long long) hash);
         check(hash == want, what);
         // A dependent product may prefetch weights but must wait for fresh activations.
         for (int cols : {1, 4}) {
