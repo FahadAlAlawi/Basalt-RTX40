@@ -25,6 +25,7 @@
 #include "exl3_rows.cuh"
 #include "exl3_rows_v8.cuh"
 #include "exl3_band_pair.cuh"
+#include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
