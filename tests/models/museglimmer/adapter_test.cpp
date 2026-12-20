@@ -18,6 +18,8 @@
 #include <memory>
 #include <string>
 
+#include <cuda_runtime.h>
+
 using namespace basalt;
 namespace mg = basalt::models::museglimmer;
 
@@ -67,7 +69,15 @@ int main(int argc, char** argv) {
         o.kv = "int8", o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
     }
-    {
+    int cuda_devices = 0;
+    if (cudaGetDeviceCount(&cuda_devices) != cudaSuccess) {
+        cudaGetLastError();
+        cuda_devices = 0;
+    }
+    if (cuda_devices == 0) {
+        std::printf("skip: size checks need a CUDA device
+");
+    } else {
         mg::Pack synthetic;
         mg::Geometry& g = synthetic.geo;
         g.n_layers = 52, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968;
