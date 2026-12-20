@@ -128,6 +128,8 @@ private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat_native_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                                std::string& err);
     bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
                       std::string& err);
     bool mat_streamed(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, uint8_t* host_dst,

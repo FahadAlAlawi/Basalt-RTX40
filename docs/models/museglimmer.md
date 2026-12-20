@@ -93,9 +93,14 @@ basalt serve PACK --gpu 0 --kv fp8 --max-context 45056 --spec 0 --vram-reserve-m
 The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights at short contexts without
 streaming; the loader now keeps the layers that fit and streams the rest from pinned host RAM (next section), so
 `--spec 16` (NVFP4; the native GGUF default is 8) works on a 16 GB card at medium and long contexts. The
-image/video tower's request room still does not fit on such a card (`--vision` refuses even at a 1K context; use a
-card with more memory for images and video). On Linux a 16 GB card has more of its memory free and reaches 88,064
-positions with the drafter off and 153,600 with the drafter's buffers skipped, each before the tight slack applies.
+image/video tower also runs on such a card at 256K beside the drafter: its 1.62 GiB of weights stay in page-locked
+RAM, and a request's picture borrows a 0.72 GiB card region, 0.50 GiB of it the parked prompt path's buffers and
+0.22 GiB reserved (one fewer resident layer: 39/13 instead of 40/12 at 256K with `--kv nvfp4`). With `--vision
+--kv nvfp4 --spec 16` at 256K, `basalt-bench --seed 1` measured conv 21.6, struct 83.4, prose 15.7 and grammar
+22.7 tok/s, prefill 1590 / 1896 / 1925 / 1878 tok/s (2K / 8K / 16K / 32K), and a 112 x 112 picture encoded in
+164 ms (16 rows prefilled in 266 ms). The native GGUF layout is text only and refuses `--vision`. On Linux a
+16 GB card has more of its memory free and reaches 88,064 positions with the drafter off and 153,600 with the
+drafter's buffers skipped, each before the tight slack applies.
 
 ### 12 GB and 8 GB cards, and 256K context
 
@@ -112,12 +117,12 @@ and `grammar` the JSON-schema tool fixture; the native GGUF pack defaults to `--
 
 | 16 GB at 256K, `--kv nvfp4` | NVFP4 (13.9 GiB) | IQ3_S GGUF (11.68 GiB / 13.43 with drafter) |
 | --- | ---: | ---: |
-| layers on card / streamed | 40 / 12 | 49 / 3 |
-| prefill 2K / 8K / 16K / 32K tok/s | 1630 / 1924 / 1948 / 1898 | 1908 / 1924 / 1880 / 1793 |
-| decode `conv` (about 1,200 tokens) | 23 (20.4%) | 42 (36.7%) |
-| decode `struct` (8192 max, temp 0) | 88 (97.1%) | 94 (98.3%) |
-| decode `prose` (about 970 tokens) | 17 (12.8%) | 31 (22.6%) |
-| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 36 (29.5%) |
+| layers on card / streamed | 40 / 12 | 52 / 0 |
+| prefill 2K / 8K / 16K / 32K tok/s | 1630 / 1924 / 1948 / 1898 | 2199 / 2154 / 2089 / 1969 |
+| decode `conv` (about 1,200 tokens) | 23 (20.4%) | 60 (36.7%) |
+| decode `struct` (8192 max, temp 0) | 88 (97.1%) | 131 (98.2%) |
+| decode `prose` (about 970 tokens) | 17 (12.8%) | 43 (22.5%) |
+| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 51 (29.4%) |
 
 `--kv nvfp4` stores the 13 global layers in 144 bytes a position (Meta's cache layout; the window layers' rings
 stay fp16), freeing about 0.76 GiB at 256K for three more resident layers; quality is close to int8 (mean KLD
@@ -125,9 +130,10 @@ stay fp16), freeing about 0.76 GiB at 256K for three more resident layers; quali
 and an explicit `--spec 16` the same run held 37/46 layers and measured NVFP4 19 / 72 / 14 / 18 and IQ3_S 26 /
 104 / 19 / 43 (conv / struct / prose / grammar): nvfp4 KV gives +20–60% on sampled chat and prose and +20–33%
 on agent fixtures. On the native pack, `--spec 8` raises daily/prose and grammar throughput over `--spec 16`; use
-an explicit `--spec 16` if structured output matters more. With `--kv nvfp4` the native pack keeps all 52 layers
-resident up to about 131,072 positions (no streaming): at 131K a 64-token sampled CLI check measured ~77 tok/s
-conv, ~47 prose, ~77 struct and ~63 grammar.
+an explicit `--spec 16` if structured output matters more. The native GGUF start maps its 0.54 GiB `token_embd`
+row-lookup table to page-locked host RAM, freeing its slab: with `--kv nvfp4` all 52 layers stay resident at 256K
+(52/0 above; before that mapping it held 49/3 and measured 42 / 94 / 31 / 36 tok/s). At 131K a 64-token sampled
+CLI check measured ~77 tok/s conv, ~47 prose, ~77 struct and ~63 grammar.
 
 Short 128-token greedy runs (a 5-token prompt, same output text across every row of the `--kv fp8` table below)
 show the ceiling; daily sampled chat and writing accept far fewer drafts and pay the streamed-layer copy every
@@ -158,8 +164,9 @@ basalt serve PACK --gpu 0 --kv nvfp4 --max-context 262144 --vram-reserve-mib 0
 On 12 GB use the same line with `--kv fp8` (32 GB RAM for the pinned layers).
 
 The 16 GB table above shows that the IQ3_S GGUF layout (11.68 GiB plain, 13.43 GiB with the Q4_K DFlash 2
-drafter; text only, one slot, one card) streams fewer layers and decodes faster than NVFP4 at 256K, at lower
-weight precision. Convert it with `tools/convert/convert.py --gguf ... --out ...` (see
+drafter; text only, one slot, one card) keeps all 52 layers resident at 256K with the mapped embedding, streams
+fewer layers on smaller cards and decodes faster than NVFP4 at 256K, at lower weight precision. Convert it with
+`tools/convert/convert.py --gguf ... --out ...` (see
 [model file](../model-file/museglimmer.md#text-only-iq3_s-gguf)).
 
 `BASALT_MUSEGLIMMER_RESIDENT_LAYERS=N` lowers the number of resident layers for testing a smaller card on a

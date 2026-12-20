@@ -1,5 +1,6 @@
 // GGUF projections and embedding for a single Muse Glimmer slot.
 #include "models/museglimmer/model.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -14,6 +15,39 @@ namespace bk = basalt::kernels;
 void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, float* out, cudaStream_t st) {
     bk::iq_embed_rows(m.type, m.w, bk::iq_row_bytes(m.type, m.K), tokens, rows, m.K, out, st);
     if (eps > 0.f) bk::rms_norm_weighted(out, nullptr, rows, m.K, eps, st);
+}
+
+// The GGUF token embedding as a mapped page-locked host table: one row read per token, freeing its card slab for a
+// resident layer at the 256K boundary (the native path's embedding kernel reads the mapped device pointer in place).
+bool MuseGlimmerModel::mat_native_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+                                              Mat& m, std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->type != 21 || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != rows * bk::iq_row_bytes(21, K)) {
+        err = name + ": invalid native embedding matrix";
+        return false;
+    }
+    void* hp = nullptr;
+    if (cudaHostAlloc(&hp, t->bytes, cudaHostAllocMapped) != cudaSuccess || !hp) {
+        err = "out of pinned host memory loading " + name;
+        return false;
+    }
+    embd_host_ = hp;
+    void* dp = nullptr;
+    if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
+        err = "cannot map pinned host memory for " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.host = static_cast<uint8_t*>(hp);
+    it.dev = nullptr;
+    reads.add(it);
+    m = {static_cast<const uint8_t*>(dp), nullptr, rows, K, 21, &native_};
+    host_weight_bytes_ += t->bytes;
+    return true;
 }
 
 void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st) {

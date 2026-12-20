@@ -237,12 +237,14 @@ static uint64_t native_bytes(const Pack& pack, bool draft) {
     return size;
 }
 
-// The GGUF path outside the per-layer slabs: the token embedding, the head and the drafter's matrices.
 static uint64_t native_other_bytes(const Pack& pack, bool draft) {
     uint64_t size = 0;
     for (const auto& [name, t] : pack.tensors) {
         if (!(draft || !name.starts_with("dflash.")) || !(t.type == 12 || t.type == 14 || t.type == 21)) continue;
         if (name.starts_with("blk.") && name.ends_with(".weight")) continue;
+        // The token embedding is a per-token row lookup: it lives in mapped page-locked RAM (see mat_native_host_mapped),
+        // freeing its slab for another resident layer at the long-context boundary.
+        if (name == "token_embd.weight") continue;
         size += aligned_matrix(t.bytes);
     }
     return size;
@@ -538,22 +540,31 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     // Keep token_embd in mapped pinned host RAM on single-card loads whose weights + workspace + one conversation exceed free VRAM.
+    // Native GGUF starts read the embedding one row per token and gain a resident layer slab from the same trade.
     bool map_embd_host = false;
-    if (!cut_.split() && !g.native) {
-        size_t free_b0 = 0, total_b0 = 0;
-        basalt::core::gpu_mem_info(&free_b0, &total_b0);
-        const program::VramReserve res0 =
-            program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
-        const bool has_draft0 = req.draft && g.draft.layers > 0;
-        const uint64_t spare0 = (uint64_t) res0.mib * kMiB + vision_room(pack_, req.vision, has_draft0);
-        const uint64_t n_sess0 = (uint64_t) std::max(req.sessions, 1);
-        const uint64_t need0 = packed_card_weight_bytes(pack_, req, want) + shared_bytes(g, want, kv_, (int) n_sess0, has_draft0) + spare0 +
-                               kSessionOwn + conv_bytes(g, want, kv_, has_draft0);
-        if (need0 > (uint64_t) free_b0) map_embd_host = true;
+    if (!cut_.split()) {
+        if (g.native) {
+            map_embd_host = true;
+        } else {
+            size_t free_b0 = 0, total_b0 = 0;
+            basalt::core::gpu_mem_info(&free_b0, &total_b0);
+            const program::VramReserve res0 =
+                program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+            const bool has_draft0 = req.draft && g.draft.layers > 0;
+            const uint64_t spare0 = (uint64_t) res0.mib * kMiB + vision_room(pack_, req.vision, has_draft0);
+            const uint64_t n_sess0 = (uint64_t) std::max(req.sessions, 1);
+            const uint64_t need0 = packed_card_weight_bytes(pack_, req, want) + shared_bytes(g, want, kv_, (int) n_sess0, has_draft0) + spare0 +
+                                   kSessionOwn + conv_bytes(g, want, kv_, has_draft0);
+            if (need0 > (uint64_t) free_b0) map_embd_host = true;
+        }
     }
 
     if (map_embd_host) {
-        if (!mat_host_mapped("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
+        if (g.native) {
+            if (!mat_native_host_mapped("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
+        } else if (!mat_host_mapped("token_embd", Vr, E, reads, file, embd_, err)) {
+            return fail(err);
+        }
     } else {
         if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
     }
@@ -891,6 +902,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         for (const auto& [name, t] : pack.tensors)
             if ((req.draft || !name.starts_with("dflash.")) && (t.type == 0 || t.type == 30))
                 c.weights += core::cuda_malloc_bytes(t.bytes);
+        if (const TensorRef* te = pack.find("token_embd.weight")) p.host.pinned += te->bytes;
         c.weights += (uint64_t) g.n_layers * nslab.slab_bytes;
     } else {
         c.weights = packed_card_weight_bytes(pack, req, want);
