@@ -67,6 +67,11 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    /// A layer's weights for the stream it runs on: a resident layer's own, or a streamed layer's after copying its slab
+    /// from pinned host RAM into the staging slab on `stream` (the copy orders ahead of the layer's products).
+    const LayerWeights& stage_layer(int l, cudaStream_t stream) const;
+    bool spilling() const { return resident_ < (int) layers_.size(); }
+    int resident_layers() const { return resident_; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
@@ -108,6 +113,8 @@ private:
     bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
                       std::string& err);
+    bool mat_streamed(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, uint8_t* host_dst,
+                      const uint8_t* stage_dst, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
@@ -132,6 +139,11 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     void* embd_host_ = nullptr;              ///< mapped pinned host memory for token_embd when single-card free memory is tight
     uint64_t host_weight_bytes_ = 0;
+    int resident_ = 0;                       ///< layers [0, resident_) have their slabs on the card; the rest stream from host
+    uint8_t* spill_host_ = nullptr;          ///< pinned host slabs of the streamed layers
+    uint8_t* spill_stage_ = nullptr;         ///< device slab one streamed layer is copied into before it runs
+    uint64_t spill_slab_ = 0;                ///< bytes of one layer's slab (also the staging copy's size)
+    uint64_t spill_host_bytes_ = 0;          ///< NVFP4 bytes of the streamed layers
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;

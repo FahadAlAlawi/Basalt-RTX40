@@ -1135,6 +1135,18 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
 - Tuning web check: never reuse `--ple-io` for dense layers (jesdga95 review #3418); dense offload wants a
   dedicated flag + streamed bench; llama.cpp INT4-Q4_K on a 16 GB card is ~39 tok/s decode / 2,300 prefill (Muse
   Glimmer 1.5 file sizes); our zero-spill Ada result is ~35 tok/s / 2,350-2,535 prefill with 45K context.
-- Still open ideas (not done): optional `--layers-on-card N` spill for <16 GB cards; `output` head in mapped host
-  RAM as an opt-in trade (about +110K context at roughly half decode speed); smaller prompt chunk workspace
-  (changes the canonical chunk grid, expensive).
+- 12/8 GB + 256K spill (2026-12-20): when layers + context do not fit on one card, plan()/plan_memory() keep the
+  resident layers that fit and stream the rest from pinned host RAM through one GPU staging slab
+  (Session::layers / PromptPath::forward call stage_layer(l, stream) = cudaMemcpyAsync H2D in stream order;
+  prefill_beside_rows() returns 0 while spilling). Mirrors the mapping of spill bytes into host.pinned and adds
+  MemoryPlan::streams_layers so the dry-run verdict reads "ram". BASALT_MUSEGLIMMER_RESIDENT_LAYERS=N (env) lowers
+  the resident count for testing smaller cards. Verified: greedy output text md5 identical at 37/30/21/17/6
+  resident layers, spec0 and spec16; 256K fp8 on the 16 GB card auto-spills 15 layers (3.80 GiB pinned).
+  Emulated 256K fp8 --spec 16 decode (32-token greedy): 16 GB auto (37 on card) ~38 tok/s; 12 GB-like (21 on
+  card, 31 streamed, 7.86 GiB pinned) ~20 tok/s; 8 GB-like (6 on card, 46 streamed, 11.66 GiB pinned) ~14 tok/s.
+  Spec 0 is copy-bound: ~9.5 / 4 / 1.5-2 tok/s. 32 GB RAM assumed for the small cards.
+  Tests: adapter/forward/split/memory_plan/adapter_builtin/batch_draft pass; museglimmer_draft fails two
+  reference checks by Ada numeric drift (token 2 6996 vs 3168, max conf diff 0.0184 vs 0.018; identical across
+  resident 37 vs 20 -> pre-existing, not the spill).
+- Still open ideas (not done): optional `--layers-on-card N` CLI flag; IQ3_S/IQ2 GGUF pack port (upstream PR
+  #3566); smaller prompt chunk workspace (changes the canonical chunk grid, expensive).

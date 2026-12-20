@@ -87,11 +87,40 @@ about 2,400 tok/s, an 8K prompt at 2,535 and a 44K prompt at 2,350 tok/s. Exampl
 basalt serve PACK --gpu 0 --kv fp8 --max-context 45056 --spec 0 --vram-reserve-mib 0
 ```
 
-The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights on a 16 GB card, so `--spec 0` is
-required there, and the image/video tower's request room does not fit either (`--vision` refuses even at a 1K
-context on such a card; use a card with more memory for images and video). On Linux a 16 GB card has more of its
-memory free and reaches 88,064 positions with the drafter off and 153,600 with the drafter's buffers skipped,
-each before the tight slack applies.
+The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights on a 16 GB card at short contexts,
+so `--spec 0` is required there, and the image/video tower's request room does not fit either (`--vision` refuses
+even at a 1K context on such a card; use a card with more memory for images and video). On Linux a 16 GB card has
+more of its memory free and reaches 88,064 positions with the drafter off and 153,600 with the drafter's buffers
+skipped, each before the tight slack applies.
+
+### 12 GB and 8 GB cards, and 256K context
+
+On one GPU, when the layers' slabs and the context do not fit together on the card, the loader keeps the layers
+that fit and **streams the rest from page-locked (pinned) host RAM**: each forward pass copies a streamed layer's
+260 MiB slab into one staging slab on the card, in order ahead of that layer's products. The output is bit for bit
+the same as an all-resident start. The context, head, norms, scales and (when enabled) the drafter stay on the
+card. A split (`--gpu-mode split`) still keeps every layer resident.
+
+The drafter matters even more here: with `--spec 16` one draft round copies the streamed layers once for up to 15
+verified tokens. Measured on an RTX 4080 16 GB by capping the layers on card to what a smaller card's free memory
+would hold at 256K fp8 context (32 GB system RAM assumed; Windows keeps about 1.3 GiB of each card):
+
+| card | layers on card | streamed | pinned RAM | `--spec 16` decode | `--spec 0` decode |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 GB (auto) | 37 | 15 | 3.80 GiB | about 38 tok/s | about 9.5 tok/s |
+| 12 GB (21 layers) | 21 | 31 | 7.86 GiB | about 20 tok/s | about 4 tok/s |
+| 8 GB (6 layers) | 6 | 46 | 11.66 GiB | about 14 tok/s | about 1.5-2 tok/s |
+
+(short 32-token greedy runs, same output text across every row). Prompt chunks copy each streamed layer once per
+2048-token chunk, so a 256K prompt is slow to read (minutes) but works; prefer `--kv fp8` or `int8` and
+`--vram-reserve-mib 0`. Example for a 12 GB card with 32 GB RAM:
+
+```sh
+basalt serve PACK --gpu 0 --kv fp8 --max-context 262144 --vram-reserve-mib 0
+```
+
+`BASALT_MUSEGLIMMER_RESIDENT_LAYERS=N` lowers the number of resident layers for testing a smaller card on a
+larger one.
 
 ## Slots
 
