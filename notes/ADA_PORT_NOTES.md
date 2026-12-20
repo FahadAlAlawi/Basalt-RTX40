@@ -1129,4 +1129,12 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   0.72 GiB less 0.31 lent = 0.41 GiB extra, start refuses at 4096 (needs 987 MiB, 816 available).
 - gpu-plan after the slack change: weights 13.89 GiB + 722 MiB host, workspace 622 MiB -> 430 MiB; largest fp8
   45,056.
-- GPU suite after the fixes: see the final run below.
+- GPU suite after the fixes: 247 tests, 247 passed, 0 failed (pack-dependent museglimmer tests skip without
+  BASALT_MUSEGLIMMER_PACK). CPU suite after the fixes: 201 tests, 200 passed, 1 skip, convert_tests fails its
+  known Windows temp-cleanup pair.
+- Tuning web check: never reuse `--ple-io` for dense layers (jesdga95 review #3418); dense offload wants a
+  dedicated flag + streamed bench; llama.cpp INT4-Q4_K on a 16 GB card is ~39 tok/s decode / 2,300 prefill (Muse
+  Glimmer 1.5 file sizes); our zero-spill Ada result is ~35 tok/s / 2,350-2,535 prefill with 45K context.
+- Still open ideas (not done): optional `--layers-on-card N` spill for <16 GB cards; `output` head in mapped host
+  RAM as an opt-in trade (about +110K context at roughly half decode speed); smaller prompt chunk workspace
+  (changes the canonical chunk grid, expensive).
