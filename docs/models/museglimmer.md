@@ -92,8 +92,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   Decode is A16 either way.
 - **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
-  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) on Blackwell (sm_100+); on Ada (sm_89) they run on the FP16 prompt kernels. Both keep row-invariant chunk splits; STQ activation scratch aliases onto dead attention buffers.
+  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks keep row-invariant chunk splits; STQ activation scratch aliases onto dead attention buffers.
 
 ## Memory
 
