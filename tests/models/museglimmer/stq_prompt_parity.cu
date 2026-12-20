@@ -349,6 +349,10 @@ int main(int argc, char** argv) {
         return 77;
     }
 
+    cudaDeviceProp prop{};
+    need_cuda(cudaGetDeviceProperties(&prop, 0), "device properties");
+    const bool has_mxfp8 = prop.major * 10 + prop.minor >= 100;
+
     mg::stq_dense_prepare_device();
     cudaStream_t st = nullptr;
     need_cuda(cudaStreamCreate(&st), "create stream");
@@ -361,11 +365,15 @@ int main(int argc, char** argv) {
 
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
     test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
-    test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
-    test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
-    test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+    if (has_mxfp8) {
+        test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+        test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
+        test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+    } else {
+        std::printf("skip: block-scaled MXFP8 prompt cases need sm_100+ (device %d.%d)\n", prop.major, prop.minor);
+    }
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);
