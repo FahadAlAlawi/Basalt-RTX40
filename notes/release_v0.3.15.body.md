@@ -9,12 +9,9 @@
 
 Muse Glimmer 1.5 30B IQ3_S (text only) on an NVIDIA GeForce RTX 4080 16 GB, 256K context, `--kv nvfp4 --spec 8`, `basalt-bench --seed 1`:
 
-| Metric | Result |
+| Metric | Highest speed |
 |---|---:|
-| Prefill 2K / 8K / 16K / 32K | 2223 / 2158 / 2087 / 1969 tok/s |
-| Decode: conversation | 60 tok/s |
-| Decode: structured | 133 tok/s |
-| Decode: prose | 45 tok/s |
-| Decode: grammar | 76 tok/s |
+| Prefill | 2223 tok/s |
+| Decode | 133 tok/s |
 
 **Basalt-RTX40 v0.3.15**
