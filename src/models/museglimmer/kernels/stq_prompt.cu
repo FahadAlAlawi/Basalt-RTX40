@@ -28,7 +28,11 @@ void check_cuda(const char* what) {
         throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
 }
 
+#if BASALT_CUDA_CC >= 100
 std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
+#else
+std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Fp16)};
+#endif
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
 
