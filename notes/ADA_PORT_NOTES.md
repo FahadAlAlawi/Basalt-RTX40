@@ -1182,3 +1182,11 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   grammar 43 (37.9%). `basalt-bench` selects `data/bench/museglimmer/` itself; manual CLI fixture tests must use
   that directory. Docs `docs/models/museglimmer.md` now carries the 16 GB sampled table above the streaming
   ceilings; skill reference `museglimmer-16gb.md` updated with the fixture-id pitfall and corrected cells.
+- 2026-12-20 16 GB enhancement: adapter.cpp `default_spec()` now defaults a **native GGUF** Muse Glimmer pack to
+  `--spec 8` (NVFP4 keeps block 16); adapter_test expectation updated. Added 16 GB tuned `--kv nvfp4` profile to
+  docs: bench at 256K with nvfp4 KV: NVFP4 40/12 layers pp 1630/1924/1948/1898 conv23 struct88 prose17 grammar24;
+  IQ3_S 49/3 pp 1908/1924/1880/1793 conv42 struct94 prose31 grammar36 (vs fp8 spec16 19/72/14/18 and 26/104/19/43).
+  IQ3_S + nvfp4 KV all 52 resident through ~131,072 ctx (64-token CLI conv ~77 tok/s). Tried and reverted a
+  two-staging-slab prefetch pipeline (copy stream + events in spill.cpp): extra slab cost one resident layer and
+  measured 5-7% slower on 16 GB CLI tests. Tests after adapter change: adapter/forward/memory_plan/adapter_builtin
+  4/4 pass on both packs; gates pass.

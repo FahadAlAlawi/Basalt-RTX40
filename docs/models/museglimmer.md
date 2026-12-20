@@ -90,11 +90,12 @@ about 2,400 tok/s, an 8K prompt at 2,535 and a 44K prompt at 2,350 tok/s. Exampl
 basalt serve PACK --gpu 0 --kv fp8 --max-context 45056 --spec 0 --vram-reserve-mib 0
 ```
 
-The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights on a 16 GB card at short contexts,
-so `--spec 0` is required there, and the image/video tower's request room does not fit either (`--vision` refuses
-even at a 1K context on such a card; use a card with more memory for images and video). On Linux a 16 GB card has
-more of its memory free and reaches 88,064 positions with the drafter off and 153,600 with the drafter's buffers
-skipped, each before the tight slack applies.
+The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights at short contexts without
+streaming; the loader now keeps the layers that fit and streams the rest from pinned host RAM (next section), so
+`--spec 16` (NVFP4; the native GGUF default is 8) works on a 16 GB card at medium and long contexts. The
+image/video tower's request room still does not fit on such a card (`--vision` refuses even at a 1K context; use a
+card with more memory for images and video). On Linux a 16 GB card has more of its memory free and reaches 88,064
+positions with the drafter off and 153,600 with the drafter's buffers skipped, each before the tight slack applies.
 
 ### 12 GB and 8 GB cards, and 256K context
 
@@ -104,22 +105,33 @@ that fit and **streams the rest from page-locked (pinned) host RAM**: each forwa
 the same as an all-resident start. The context, head, norms, scales and (when enabled) the drafter stay on the
 card. A split (`--gpu-mode split`) still keeps every layer resident.
 
-The drafter matters even more here: with `--spec 16` one draft round copies the streamed layers once for up to 15
-verified tokens. Measured on an RTX 4080 16 GB at 256K fp8 context, `--spec 16`, with `basalt-bench --seed 1`
-(daily/agent fixtures; numbers in parentheses are draft acceptance, `struct` is the 8192-token fixture and
-`grammar` the JSON-schema tool fixture):
+The drafter matters even more here: one draft round copies the streamed layers once for up to the window's tokens.
+Measured on an RTX 4080 16 GB at 256K context with `--kv nvfp4` (the 16 GB setting below) and `basalt-bench
+--seed 1` (daily/agent fixtures; numbers in parentheses are draft acceptance, `struct` is the 8192-token fixture
+and `grammar` the JSON-schema tool fixture; the native GGUF pack defaults to `--spec 8`, NVFP4 to `--spec 16`):
 
-| 16 GB at 256K | NVFP4 (13.9 GiB) | IQ3_S GGUF (11.68 GiB / 13.43 with drafter) |
+| 16 GB at 256K, `--kv nvfp4` | NVFP4 (13.9 GiB) | IQ3_S GGUF (11.68 GiB / 13.43 with drafter) |
 | --- | ---: | ---: |
-| prefill 2K / 8K / 16K / 32K tok/s | 1541 / 1923 / 1981 / 1960 | 1733 / 1827 / 1814 / 1760 |
-| decode `conv` (about 1,200 tokens) | 19 (21.0%) | 26 (19.4%) |
-| decode `struct` (8192 max, temp 0) | 72 (97.1%) | 104 (98.3%) |
-| decode `prose` (about 970 tokens) | 14 (12.9%) | 19 (12.5%) |
-| decode `grammar` (JSON schema, temp 0) | 18 (18.9%) | 43 (37.9%) |
+| layers on card / streamed | 40 / 12 | 49 / 3 |
+| prefill 2K / 8K / 16K / 32K tok/s | 1630 / 1924 / 1948 / 1898 | 1908 / 1924 / 1880 / 1793 |
+| decode `conv` (about 1,200 tokens) | 23 (20.4%) | 42 (36.7%) |
+| decode `struct` (8192 max, temp 0) | 88 (97.1%) | 94 (98.3%) |
+| decode `prose` (about 970 tokens) | 17 (12.8%) | 31 (22.6%) |
+| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 36 (29.5%) |
 
-Short 128-token greedy runs (a 5-token prompt, same output text across every row of the table below) show the
-ceiling; daily sampled chat and writing accept far fewer drafts and pay the streamed-layer copy every window.
-Smaller cards were emulated by capping the resident layers to what their free memory would hold at that context
+`--kv nvfp4` stores the 13 global layers in 144 bytes a position (Meta's cache layout; the window layers' rings
+stay fp16), freeing about 0.76 GiB at 256K for three more resident layers; quality is close to int8 (mean KLD
+0.0538 vs 0.0493 on [quality suite v2](../precision/museglimmer.md), top-1 92.74% vs 93.09%). With `--kv fp8`
+and an explicit `--spec 16` the same run held 37/46 layers and measured NVFP4 19 / 72 / 14 / 18 and IQ3_S 26 /
+104 / 19 / 43 (conv / struct / prose / grammar): nvfp4 KV gives +20–60% on sampled chat and prose and +20–33%
+on agent fixtures. On the native pack, `--spec 8` raises daily/prose and grammar throughput over `--spec 16`; use
+an explicit `--spec 16` if structured output matters more. With `--kv nvfp4` the native pack keeps all 52 layers
+resident up to about 131,072 positions (no streaming): at 131K a 64-token sampled CLI check measured ~77 tok/s
+conv, ~47 prose, ~77 struct and ~63 grammar.
+
+Short 128-token greedy runs (a 5-token prompt, same output text across every row of the `--kv fp8` table below)
+show the ceiling; daily sampled chat and writing accept far fewer drafts and pay the streamed-layer copy every
+window. Smaller cards were emulated by capping the resident layers to what their free memory would hold at 256K
 (`BASALT_MUSEGLIMMER_RESIDENT_LAYERS`; 32 GB system RAM assumed, Windows keeps about 1.3 GiB of each card):
 
 | weights | card | layers on card | streamed | pinned RAM | decode |
@@ -135,12 +147,15 @@ Without the drafter (`--spec 0`) it is PCIe-copy bound: about 9.5 tok/s on the 1
 8 GB with NVFP4 (the IQ3_S GGUF is somewhat faster there: 51 / 5.7 / 3.0 tok/s on 16-token greedy runs). Sampled
 `basalt-bench` `conv` on the emulated cards: NVFP4 10.1 tok/s (12 GB-like) and 7 tok/s (8 GB-like), `prose` 7.2
 tok/s on 12 GB-like; IQ3_S 12 and 8 tok/s. Prompt chunks copy each streamed layer once per 2048-token chunk, so a
-256K prompt is slow to read (minutes) but works; prefer `--kv fp8` or `int8` and `--vram-reserve-mib 0`. Example
-for a 12 GB card with 32 GB RAM:
+256K prompt is slow to read (minutes) but works; on a 16 GB card prefer `--kv nvfp4` (about three more resident
+layers at 256K, quality close to int8 as above), on a 12 or 8 GB card `--kv fp8` or `int8` keeps the pinned RAM
+smaller. Add `--vram-reserve-mib 0`. Example for a 16 GB card with 32 GB RAM:
 
 ```sh
-basalt serve PACK --gpu 0 --kv fp8 --max-context 262144 --vram-reserve-mib 0
+basalt serve PACK --gpu 0 --kv nvfp4 --max-context 262144 --vram-reserve-mib 0
 ```
+
+On 12 GB use the same line with `--kv fp8` (32 GB RAM for the pinned layers).
 
 The 16 GB table above shows that the IQ3_S GGUF layout (11.68 GiB plain, 13.43 GiB with the Q4_K DFlash 2
 drafter; text only, one slot, one card) streams fewer layers and decodes faster than NVFP4 at 256K, at lower

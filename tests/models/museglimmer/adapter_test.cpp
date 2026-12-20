@@ -126,8 +126,9 @@ int main(int argc, char** argv) {
             }
             program::CommonOptions o;
             o.model = pack;
-            check(!a->finish_flags(o).has_value() && o.spec == block && a->planned_spec(o) == block,
-                  "a pack with the drafter runs windows of its block (16) by default, one without plain decode");
+            const int want_spec = gg.get("museglimmer.gguf_native") && block > 8 ? 8 : block;
+            check(!a->finish_flags(o).has_value() && o.spec == want_spec && a->planned_spec(o) == want_spec,
+                  "a pack with the drafter runs its default window (block 16; 8 on the native GGUF layout), else plain decode");
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
