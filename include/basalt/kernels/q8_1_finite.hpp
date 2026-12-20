@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <cstdint>
 
@@ -20,6 +21,19 @@ constexpr float kHalfMax = 65504.0f;
 
 __device__ __forceinline__ float q8_1_finite(const float v) {
     return fabsf(v) > kHalfMax ? copysignf(kHalfMax, v) : v;
+}
+
+/// A q8_1 block's scale and quantized value as the native quantizer writes them. native_mmvq.cu is built with
+/// --use_fast_math, where `/` is the approximate division; a fused writer in another unit calls these intrinsics so
+/// its codes and block scale are the native quantizer's bits, independent of the translation unit's math flags.
+__device__ __forceinline__ float q8_1_scale(const float amax) {
+    return q8_1_finite(__fdividef(amax, 127.0f));
+}
+
+__device__ __forceinline__ int8_t q8_1_quant_fast(const float xi, const float d, const float amax) {
+    if (amax == 0.0f) return 0;
+    const float q = roundf(__fdividef(xi, d));
+    return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 
 /// The INT8 KV group's quantization arithmetic, shared by every writer (kv_q8.cu's append, the prefill append and the
