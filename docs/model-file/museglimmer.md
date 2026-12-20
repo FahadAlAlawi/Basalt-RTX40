@@ -90,3 +90,46 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 `config.json` are checked against `meta.drafter`, and every drafter tensor byte for byte the same way. It exits 0 when
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
+
+## STQ packs
+
+A dense STQ-Trellis (`PAIR1`) pack replaces any or all of the 52 layers' five dense projections (`attn_qgkv`,
+`attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) with `STQ_PAIR1` blobs while keeping the token embedding, output head,
+norms, vision tower, and DFlash 2 drafter unchanged:
+
+- **Section & types:** STQ projection tensors live in the `stq` section under the same tensor names (`<name>.weight`)
+  with type IDs `192..212` corresponding to `rate_n = 24..64` (step 2, 1.50 to 4.00 bpw) and shape `[K, rows]`.
+- **Metadata:** `meta.stq` records the STQ format metadata and per-projection layout (`stq.layout`); `attn_qgkv` keeps the
+  same stacked `[q, gate, k, v]` row layout as the NVFP4 pack.
+- **Verification:** `tools/convert/verify_museglimmer_stq.py` checks section hashes, tensor shapes, `STQ_PAIR1` byte
+  lengths, and optional dequantization against a BF16 checkpoint (`tools/convert/test_verify_museglimmer_stq.py`).
+- **Rate maps:** The published 4-tier lineup on
+  [Hugging Face](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) replaces all 260 projections
+  (`52` layers × `attn_qgkv`, `attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) with adaptive mixed-bitrate allocation
+  (attention allocated `0.50 bpw` higher than MLP on average): `3.50bpw-Attn4.00` (`4.00` attn / `3.00–4.00` MLP,
+  weighted avg `3.59 bpw`), `3.00bpw-Attn3.50` (`3.25–3.75` / `2.50–3.625`, avg `3.09 bpw`), `2.50bpw-Attn3.00`
+  (`2.75–3.25` / `2.00–3.125`, avg `2.59 bpw`), and `2.00bpw-Attn2.50` (`2.25–2.75` / `1.625–2.625`, avg `2.09 bpw`).
+
+## IQ3_S GGUF
+
+The native GGUF path supports the Muse Glimmer 1.5 30B IQ3_S layout with Q4_K values, a Q6_K head,
+optional DFlash 2 Q4_K weights and an optional vision tower. Run one slot on a single GPU.
+
+```sh
+python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --out muse.basalt
+python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --vision-from vision.basalt --out muse-vision.basalt
+python tools/convert/convert.py --gguf target-IQ3_S.gguf --drafter dflash-Q4_K.gguf --vision-from vision.basalt --verify muse-vision.basalt
+```
+
+Omit both occurrences of `--drafter` for a target-only pack. `--vision-from BASE.basalt` copies every `v.*`
+tensor and the `museglimmer.vision.*` metadata from a Muse Glimmer pack that already carries the tower, byte
+for byte; serve it with `--vision dynamic`. Verification repeats the layout changes, compares
+the tensor bytes, metadata and tokenizer with the source and checks all section hashes.
+
+The converter marks the pack with `museglimmer.gguf_native`. It preserves the quantized blocks.
+For the target Q and K projections it moves whole rows from adjacent rotary pairs to split halves.
+DFlash already uses split halves. Its feature projection becomes five matrices split at block boundaries.
+The target's constant Q and K factors are checked during conversion. The remaining F32 norms are
+already centered in GGUF and are loaded directly. The native prompt path processes up to 512 rows
+at a time with MMQ. Verification uses MMVQ with Q8_1 activations. For up to seven draft tokens
+plus the anchor use `--spec 8`. Omit the drafter and use `--spec 0` for plain decoding.

@@ -586,7 +586,7 @@ struct StreamK {
 };
 template <class C>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
-            int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
+            const float* act_scales, int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -612,7 +612,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
     const int tok_all = (int) ((tokens + C::BT - 1) / C::BT);
@@ -679,13 +679,15 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
     quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
 }
 
-void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
-                    void* ws, size_t ws_bytes) {
-    if (tokens <= 0 || nseg < 1) return;
-    if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
-    int64_t rows = 0;
-    check(seg, nseg, w_cols, tokens, rows);
-    const cudaStream_t st = (cudaStream_t) stream;
+namespace {
+// gemm_segmented's schedule for a product of more than kGemvMaxT tokens: the tile (bt x br), its K splits, stream-K,
+// persistent CTAs. `ws_bytes` 0: no workspace.
+struct Plan {
+    int bt = 0, br = 0, splits = 1;
+    StreamK sk;
+    bool persist = false;
+};
+Plan plan_of(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t rows, size_t ws_bytes) {
     const int64_t sms = sm_count(), k_tiles = w_cols / BK;
     const auto waves = [&](int64_t ctas) { return (ctas + sms - 1) / sms; };
     // K split where the output tiles leave SMs idle (a window of a few hundred tokens): the cost in stage times, a
@@ -694,7 +696,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const auto split_of = [&](int64_t tiles, int bt, int br) {
         double best = (double) waves(tiles) * (double) (k_tiles + 1);
         int split = 1;
-        for (int sp = 2; ws != nullptr && sp <= 16; sp *= 2) {
+        for (int sp = 2; ws_bytes > 0 && sp <= 16; sp *= 2) {
             if (k_tiles % sp != 0 || k_tiles / sp < 2 || (size_t) sp * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
             const double fin = 8.0 * (double) sp * (double) tokens * (double) rows / ((double) sms * (double) (bt + br) * BK);
             const double c = (double) waves(tiles * sp) * (double) (k_tiles / sp + 1) + fin;
@@ -702,14 +704,11 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         return split;
     };
-    if (tokens <= 32) {
-        const int sp = split_of(tiles_of<Tiny>(seg, nseg) * ((tokens + Tiny::BT - 1) / Tiny::BT), Tiny::BT, Tiny::BR);
-        return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, sp, static_cast<int*>(ws));
-    }
-    if (tokens < 128) {
-        const int sp = split_of(tiles_of<Small>(seg, nseg) * ((tokens + Small::BT - 1) / Small::BT), Small::BT, Small::BR);
-        return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, sp, static_cast<int*>(ws));
-    }
+    if (tokens <= 32)
+        return {Tiny::BT, Tiny::BR, split_of(tiles_of<Tiny>(seg, nseg) * ((tokens + Tiny::BT - 1) / Tiny::BT), Tiny::BT, Tiny::BR)};
+    if (tokens < 128)
+        return {Small::BT, Small::BR,
+                split_of(tiles_of<Small>(seg, nseg) * ((tokens + Small::BT - 1) / Small::BT), Small::BT, Small::BR)};
     // NInfer's routing: the 128 x 256 tile, or 128 x 128 where it fills the card in fewer waves, and K split (the splits'
     // int32 sums in ws) where the tiles leave SMs idle. The cost in a 128 x 256 tile's stage times: the waves
     // times the stages a CTA runs (plus one to fill its ring); a 128 x 128 stage takes about 0.77 of one.
@@ -719,7 +718,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int split = 1;
     bool mid = false;
     if (const double c = 0.77 * (double) waves(t_mid) * (double) (k_tiles + 1); c < best) { best = c; mid = true; }
-    if (ws != nullptr)
+    if (ws_bytes > 0)
         for (int s = 2; s <= 16; s *= 2) {
             if (k_tiles % s != 0 || k_tiles / s < 2 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
             const double c = (double) waves(t_big * s) * (double) (k_tiles / s + 1);
@@ -728,7 +727,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     // stream-K where the tiles leave a part wave: the whole waves' token tiles as tiles, the rest shared evenly by every
     // SM (the stages over the SMs, plus the ring's fill and the zeroing and finishing of the shared tiles' sums)
     StreamK sk;
-    if (nseg == 1 && ws != nullptr) {
+    if (nseg == 1 && ws_bytes > 0) {
         const int64_t rt = tiles_of<Big>(seg, nseg), dp_tok = t_big / sms * sms / rt;
         const int64_t sk_tiles = t_big - dp_tok * rt, sk_tok = tokens - dp_tok * Big::BT;
         if (dp_tok > 0 && sk_tiles > 0 && (size_t) sk_tok * (size_t) rows * 4 <= ws_bytes) {
@@ -738,18 +737,54 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
                 best = c;
                 split = 1;
                 mid = false;
-                sk = {(int) dp_tok, (int) std::min<int64_t>(sms, sk_tiles * k_tiles), static_cast<int*>(ws)};
+                sk = {(int) dp_tok, (int) std::min<int64_t>(sms, sk_tiles * k_tiles), nullptr};
             }
         }
     }
-    if (sk.ctas > 0) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, sk);
-    if (split > 1) return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, split, static_cast<int*>(ws));
-    if (mid) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st);
+    if (sk.ctas > 0) return {Big::BT, Big::BR, 1, sk};
+    if (split > 1) return {Big::BT, Big::BR, split};
+    if (mid) return {Mid::BT, Mid::BR};
     // a short K (a few stages a tile) over many waves: persistent CTAs, each tile's stores under the next tile's loads
-    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, {}, t_big > sms);
+    return {Big::BT, Big::BR, 1, {}, t_big > sms};
+}
+}  // namespace
+
+Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilogue epi, size_t ws_bytes) {
+    Route r;
+    if (tokens <= kGemvMaxT) return r;
+    int64_t rows = 0;
+    check(seg, nseg, w_cols, tokens, rows);
+    const Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, ws_bytes);
+    r.bt = pl.bt;
+    r.br = pl.br;
+    r.splits = pl.splits;
+    r.sk_ctas = pl.sk.ctas;
+    r.persistent = pl.persist;
+    for (int i = 0; i < nseg && pl.splits == 1; ++i) r.wide += wide_stores(seg[i], epi);
+    return r;
 }
 
-void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream) {
+void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    void* ws, size_t ws_bytes, const float* act_scales) {
+    if (tokens <= 0 || nseg < 1) return;
+    if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream, act_scales);
+    int64_t rows = 0;
+    check(seg, nseg, w_cols, tokens, rows);
+    const cudaStream_t st = (cudaStream_t) stream;
+    int* part = static_cast<int*>(ws);
+    Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
+    if (pl.sk.ctas > 0) {
+        pl.sk.sums = part;
+        return launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, 1, nullptr, pl.sk);
+    }
+    if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
+    if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
+    if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
+    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
+}
+
+void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
+                    const float* act_scales) {
     if (tokens <= 0 || nseg < 1) return;
     if (nseg > kMaxSegments || w_cols % 16 != 0 || tokens > kGemvMaxT) {
         basalt::log::error("basalt", "i8 gemv: %d segments of %lld columns, %lld tokens", nseg, (long long) w_cols,
@@ -768,7 +803,7 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0};
         rows += s.rows;
     }
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
     p.epi = (int) epi;

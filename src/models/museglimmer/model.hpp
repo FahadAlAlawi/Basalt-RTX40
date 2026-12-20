@@ -1,6 +1,6 @@
 // src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
-// head), the norms as fp32 factors made from their BF16 weights at load.
+// head), or the GGUF matrices in their GGML blocks. Both paths load norms as fp32 factors.
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
@@ -10,6 +10,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
@@ -24,16 +25,30 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+constexpr int kNativeChunk = 512;
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
+/// Device scratch shared by the products of one serial window.
+struct NativeWork {
+    float *x = nullptr, *gate = nullptr, *up = nullptr, *tmp = nullptr;
+    void* q8 = nullptr;
+};
+
+/// NVFP4 planes and tensor scale, or unmodified GGUF blocks with their type id.
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 45;
+    NativeWork* native = nullptr;
 };
+
+/// Pass null for bf16 only to reuse the previous product's Q8_1 input, with the same K and row count.
+void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int rows, cudaStream_t st);
+void native_glu(const Mat& gate, const Mat& up, const void* bf16, void* act, float* h, int rows, cudaStream_t st);
+void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, float* out, cudaStream_t st);
 
 struct LayerWeights {
     LayerShape sh;
@@ -41,11 +56,14 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
-    Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    Mat qgkv, q, k, v, qgate, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
+
+inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
@@ -67,6 +85,11 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
+    /// A layer's weights for the stream it runs on: a resident layer's own, or a streamed layer's after copying its slab
+    /// from pinned host RAM into the staging slab on `stream` (the copy orders ahead of the layer's products).
+    const LayerWeights& stage_layer(int l, cudaStream_t stream) const;
+    bool spilling() const { return resident_ < (int) layers_.size(); }
+    int resident_layers() const { return resident_; }
     const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
     const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
@@ -103,12 +126,26 @@ public:
     uint64_t position_bytes(int card = -1) const;
 
 private:
+    NativeWork native_;
+    uint8_t* blocks_ = nullptr;
+    uint64_t blocks_left_ = 0;
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
+
+    bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mat_native_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                                std::string& err);
+    bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
+                      std::string& err);
+    bool mat_streamed(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, uint8_t* host_dst,
+                      const uint8_t* stage_dst, Mat& m, std::string& err);
+    bool mat_native_dst(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, uint8_t* host_dst,
+                        const uint8_t* dev_dst, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
-    float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
+    float* load_factors(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
@@ -127,6 +164,14 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
+    void* embd_host_ = nullptr;              ///< mapped pinned host memory for token_embd when single-card free memory is tight
+    uint64_t host_weight_bytes_ = 0;
+    int resident_ = 0;                       ///< layers [0, resident_) have their slabs on the card; the rest stream from host
+    uint8_t* spill_host_ = nullptr;          ///< pinned host slabs of the streamed layers
+    uint8_t* spill_stage_ = nullptr;         ///< device slab one streamed layer is copied into before it runs
+    uint64_t spill_slab_ = 0;                ///< bytes of one layer's slab (also the staging copy's size)
+    uint64_t spill_host_bytes_ = 0;          ///< NVFP4 bytes of the streamed layers
+    uint8_t* native_layers_dev_ = nullptr;   ///< GGUF path: the resident layers' slabs in one device allocation
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
@@ -163,8 +208,13 @@ std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::
 constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
+/// The planning slack above the forward's scratch and the prompt path's buffers: the driver's module loads, the
+/// cuBLAS handle and the first launches. A tight single-card start (the token embedding in host RAM) keeps the
+/// smaller value so the card's room goes to the context instead.
+constexpr uint64_t kSharedSlack = 256ull << 20;
+constexpr uint64_t kTightSharedSlack = 64ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false, uint64_t slack = kSharedSlack);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -187,7 +237,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
                                   int l0 = 0, int l1 = -1, bool main = true);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter);
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq = false);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).

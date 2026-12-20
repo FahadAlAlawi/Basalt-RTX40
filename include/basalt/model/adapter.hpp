@@ -336,6 +336,10 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
+    /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
+    /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
+    virtual int64_t checkpoint_lag_rows() const { return 0; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
@@ -348,6 +352,14 @@ public:
     /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
     /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
+    /// The next drafts will be checked by the request's grammar (Guard::refine_drafts, which prunes illegal tokens and
+    /// may append forced continuations as a linear window). A drafter that would normally propose a tree proposes its
+    /// linear selector path while this is on, so the guard's chain refinement applies. Other drafters ignore it.
+    virtual void set_grammar_drafts(bool on) { (void) on; }
+    /// Sampled drafting: when `drawn` is true the next linear drafts are drawn from the drafter's selector score
+    /// distribution at `temperature` and their proposal (q_ids, q_p) is exported to the sampler for speculative
+    /// rejection acceptance. A drafter that has no stochastic proposal ignores this.
+    virtual void set_draft_sampling(float temperature, bool drawn) { (void) temperature; (void) drawn; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }

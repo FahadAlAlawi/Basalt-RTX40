@@ -39,7 +39,7 @@ RTX 40-Series hardware.
 | **RTX 40-Series support**  | Adapted for NVIDIA Ada Lovelace (`sm_89`) GPUs.                                                                     |
 | **Flexible KV cache**      | **6 cache formats** let you balance memory use, precision and performance on supported models.                      |
 | **Speculative decoding**   | Supports model-specific drafting paths, including DFlash 2, MTP and other supported drafters.                       |
-| **Modern model support**   | Supports Qwen, Gemma, DeepSeek, Mistral, Inkling, GLM, ERNIE and other model families.                              |
+| **Modern model support**   | Supports Qwen, Gemma, DeepSeek, Mistral, Inkling, GLM, ERNIE, Muse Glimmer and other model families.                 |
 | **Complete serving stack** | OpenAI-compatible and Anthropic-compatible APIs, tool calling, thinking controls, vision and supported video input. |
 | **Arabic web console**     | Built-in Arabic interface with right-to-left layout, alongside English and other languages.                                             |
 | **Local inference**        | Run models on your own hardware rather than relying on a hosted inference service.                                  |
@@ -146,8 +146,11 @@ varies by model.
 - ERNIE-5.5-Flash
 - GLM-5.3-Flash
 - [Mistral 5 Nano](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40)
+- [Muse Glimmer 1.5 30B](docs/models/museglimmer.md)
 
 Mistral 5 Nano Preview is available as a 55.15 GiB MXFP4 pack from [FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40). It runs on 16 GB RTX 40-Series cards with expert homes in system RAM, and supports text, images (`--vision dynamic`), tool calling, MTP drafting and context up to 1,048,576 tokens; see the [Mistral 5 Nano guide](docs/models/mistral5.md).
+
+Muse Glimmer 1.5 30B supports text, images and video with DFlash 2 drafting. NVFP4 packs and the four-tier dense STQ (`PAIR1`) lineup are available, and an IQ3_S GGUF pack can be converted for 16 GB cards as text-only or text + vision; see the [Muse Glimmer guide](docs/models/museglimmer.md).
 
 DeepSeek-V4.1-Flash packs are available from [FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40): `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (about 260 GB) and the two-part native MXFP4 pack `DeepSeek-V4.1-Flash-1214-01` + `-02` (about 511 GB), each with the tokenizer, Engram table, DSpark drafter and vision projector.
 
@@ -285,7 +288,7 @@ Refer to each source for pack availability and licensing.
 | [Gemma 4](docs/models/gemma4.md) | 262K | text, image | `Gemma-4-26B-A4B-it-NVFP4-F8`, `Gemma-4-31B-it-NVFP4-F8`, `Gemma-4-12B-it-F8` | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40) |
 | [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | text | `GLM5.3-Flash-UD-IQ1_S`, `GLM5.3-Flash-UD-IQ2_XXS` | Converted from Unsloth GGUFs |
 | [Mistral 5 Nano](docs/models/mistral5.md) | 1M | text, image | `Mistral-5-Nano-Preview-MXFP4` | [Hugging Face](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40) |
-| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | text, image, video | `Muse-Glimmer-1.5-30B-NVFP4` | [Hugging Face](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-Basalt-RTX40) |
+| [Muse Glimmer 1.5](docs/models/museglimmer.md) | 1M | text, image, video | `Muse-Glimmer-1.5-30B-NVFP4`, `Muse-Glimmer-1.5-30B-STQ-*`, IQ3_S GGUF conversion | [Hugging Face](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-Basalt-RTX40), [STQ packs](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) |
 
 Qwen4-35B-A3B Unbound v1.4 (`Qwen4-35B-A3B-Unbound-NVFP4`, PLE Q8_0 packs): [Hugging Face](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Unbound-Basalt-RTX40).
 

@@ -38,6 +38,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return j && j->is_number() ? j->num() : 0.0;
     };
     Geometry& g = p.geo;
+    const Json* native = kv->get("museglimmer.gguf_native");
+    if (native && (!native->is_number() || native->num() != 1)) {
+        err = path + ": unknown native GGUF layout";
+        return false;
+    }
+    g.native = native != nullptr;
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
     g.n_ff = (int) num("feed_forward_length");
@@ -70,6 +76,18 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
               std::to_string(kMaxHeads) + " query heads, a power of two up to " + std::to_string(kMaxGroup) + " per key head)";
         return false;
     }
+    if (g.native && (g.n_embd != 6656 || g.n_ff != 19968 || g.n_layers != 52 || g.n_head != 32 ||
+                     g.n_kv != 2 || g.n_vocab != 202048 || g.window != 2048 || g.context_length <= 0)) {
+        err = "unsupported native Muse Glimmer geometry";
+        return false;
+    }
+    if (g.native) {
+        for (int l = 0; l < g.n_layers; ++l)
+            if (g.swa[(size_t) l] != (l % 4 != 3)) {
+                err = path + ": unexpected native attention pattern";
+                return false;
+            }
+    }
     if (kv->get("museglimmer.dflash.block_count")) {   // the drafter (tools/convert/checkpoint_museglimmer_drafter.py)
         DraftGeometry& d = g.draft;
         d.layers = (int) num("dflash.block_count");
@@ -91,6 +109,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.gguf_kv lacks " + missing;
             return false;
         }
+        if (g.native && (d.n_head != 32 || d.n_kv != 8 || d.n_ff != g.n_ff || d.layers != 5 ||
+                         d.block != 16 || d.conv_group != 16 || d.rank != 256 || d.top_k != 16 || d.window != 2048)) {
+            err = "unsupported native DFlash geometry";
+            return false;
+        }
         bool targets_ok = (int) d.targets.size() == kTaps;
         for (int j = 0; targets_ok && j < kTaps; ++j) targets_ok = d.targets[(size_t) j] == kTapLayers[j];
         if (d.layers < 1 || d.block < 2 || d.block > kRows || d.mask_id < 0 || d.mask_id >= g.n_vocab || !targets_ok ||
@@ -110,13 +133,89 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
+        r.section = section;
         const core::ModelFile::Section* sec = p.file.find(section);
         if (!sec) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
+        int n = 0;
+        if (stq_pair_type(r.type, n)) {
+            if (section != "stq") {
+                err = path + ": STQ_PAIR1 tensor " + name + " must live in section stq, got " + section;
+                return false;
+            }
+            if (r.shape.size() != 2) {
+                err = path + ": STQ_PAIR1 tensor " + name + " needs a 2-D shape [K, rows]";
+                return false;
+            }
+            const int64_t K = (int64_t) r.shape[0], rows = (int64_t) r.shape[1];
+            if (K <= 0 || rows <= 0 || K % 128 != 0 || rows % 128 != 0) {
+                err = path + ": STQ_PAIR1 tensor " + name + " geometry " + std::to_string(rows) + "x" + std::to_string(K) +
+                      " is not divisible by 128";
+                return false;
+            }
+            const uint64_t want = stq_pair_blob_bytes(rows, K, n);
+            if (r.bytes != want) {
+                err = path + ": STQ_PAIR1 tensor " + name + " has " + std::to_string(r.bytes) + " bytes, expected " +
+                      std::to_string(want) + " for rate n=" + std::to_string(n);
+                return false;
+            }
+            if (const Json* rn = t.get("rate_n"); rn && rn->is_number() && (int) rn->num() != n) {
+                err = path + ": STQ_PAIR1 tensor " + name + " rate_n " + std::to_string((int) rn->num()) +
+                      " does not match type_id rate " + std::to_string(n);
+                return false;
+            }
+            if (const Json* off = t.get("offset"); !off || off->u64() % 256 != 0) {
+                err = path + ": STQ_PAIR1 tensor " + name + " offset is not 256-byte aligned";
+                return false;
+            } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+                err = path + ": STQ_PAIR1 tensor " + name + " extends past section stq";
+                return false;
+            }
+            r.rate_n = n;
+            p.has_stq = true;
+        } else {
+            const Json* off = t.get("offset");
+            if (!off || !off->is_number() || off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+                err = path + ": invalid range for " + name;
+                return false;
+            }
+        }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
+    }
+    if (p.has_stq) {
+        const Json* sm = meta.get("stq");
+        if (!sm || !sm->is_object()) {
+            err = path + ": STQ pack has no meta.stq";
+            return false;
+        }
+        auto eq = [&](const char* k, const char* want) {
+            const Json* j = sm->get(k);
+            return j && j->is_string() && j->s == want;
+        };
+        if (!eq("format", "stq dense pair1 v1") || !eq("codebook", "pair1-w16-v1") ||
+            !eq("codebook_digest", "c089b4eb") || !eq("tile_order", "pair_major")) {
+            err = path + ": meta.stq does not name dense pair1-w16-v1 / pair_major / c089b4eb";
+            return false;
+        }
+        if (const Json* h = sm->get("hadamard"); !h || !h->is_number() || (int) h->num() != 128) {
+            err = path + ": meta.stq.hadamard must be 128";
+            return false;
+        }
+        if (!p.file.find("stq.layout")) {
+            err = path + ": STQ pack has no stq.layout section";
+            return false;
+        }
+        std::vector<uint8_t> layout;
+        if (!p.file.read("stq.layout", layout, err)) return false;
+        const std::string text((const char*) layout.data(), layout.size());
+        if (text.rfind("# stq dense pair1 v1", 0) != 0 || text.find("codebook=pair1-w16-v1") == std::string::npos ||
+            text.find("tile_order=pair_major") == std::string::npos || text.find("digest=c089b4eb") == std::string::npos) {
+            err = path + ": stq.layout does not carry the dense pair1-w16-v1 header";
+            return false;
+        }
     }
     return true;
 }

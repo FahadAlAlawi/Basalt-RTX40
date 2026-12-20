@@ -22,6 +22,7 @@ struct DraftGeometry {
 };
 
 struct Geometry {
+    bool native = false;
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
@@ -51,18 +52,44 @@ struct TensorRef {
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
     uint64_t offset = 0;             ///< absolute file offset
     uint64_t bytes = 0;
+    std::string section = "gguf";    ///< the pack section holding the tensor
+    int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
+};
+
+/// A dense STQ-Trellis (PAIR1) matrix as the loader sees it: one blob in the `stq` section,
+/// trellis pair-major [rows/32][K/16][2][rate_n] uint16 followed by suh[K] and svh[rows] fp16.
+struct StqMat {
+    const uint8_t* blob = nullptr;
+    int64_t rows = 0, K = 0;
+    int rate_n = 0;
+    uint64_t bytes = 0;
+    const uint8_t* trellis() const { return blob; }
+    const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
+    const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
 };
 
 struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
+    bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
         return it == tensors.end() ? nullptr : &it->second;
     }
 };
+
+/// Whether `type_id` is an STQ-PAIR1 dense type (192..212), and its rate n (0 otherwise).
+inline bool stq_pair_type(int type_id, int& n) {
+    if (type_id < 192 || type_id > 212) return false;
+    n = 24 + 2 * (type_id - 192);
+    return true;
+}
+/// Bytes of an STQ-PAIR1 blob: pair-major trellis plus suh[K] and svh[rows] fp16.
+inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
+    return (uint64_t) rows * (uint64_t) K * (uint64_t) n / 128 + 2 * ((uint64_t) K + (uint64_t) rows);
+}
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.

@@ -61,10 +61,12 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // --kv: the attention caches
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
-    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain decode)
+    // the pack's DFlash 2 drafter runs in windows of its block (16) unless --spec says otherwise (0 or 1: plain
+    // decode); a native GGUF pack defaults to an 8-row window: its verify is compute-bound on Ada and 8 rows measured
+    // faster across sampled chat, prose and grammar (structured output gains little).
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
-        return draft_block(o.model);
+        return default_spec(o.model);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
@@ -73,7 +75,7 @@ public:
             basalt::log::error("basalt museglimmer", "--spec %d: 0 (off) to %d", o.spec, kRows);
             return 2;
         }
-        if (!o.spec_given) o.spec = block;
+        if (!o.spec_given) o.spec = default_spec(o.model);
         if (o.spec >= 2 && block == 0) {
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
@@ -96,6 +98,15 @@ private:
         const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
         const core::Json* n = kv ? kv->get("museglimmer.dflash.block_size") : nullptr;
         return n ? std::min(kRows, (int) n->num()) : 0;
+    }
+    // A native GGUF pack's verify is compute-bound on Ada: an 8-row window is the default there; NVFP4 keeps its block.
+    static int default_spec(const std::string& path) {
+        const int block = draft_block(path);
+        if (block <= 0) return 0;
+        core::ModelFile file;
+        std::string err;
+        const core::Json* kv = !path.empty() && file.open(path, err) && file.load_meta(err) ? file.meta().get("gguf_kv") : nullptr;
+        return kv && kv->get("museglimmer.gguf_native") && block > 8 ? 8 : block;
     }
 };
 

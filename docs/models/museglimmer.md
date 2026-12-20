@@ -11,6 +11,37 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
+### STQ packs
+
+Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
+allocation directly from `meta-models/Muse-Glimmer-1.5-30B` BF16 (1.50 to 4.00 bpw, type IDs 192..212 in the `stq`
+section) while keeping the token embedding, output head (`1.41 GiB`), norms, ViT-G/14 vision tower (`1.61 GiB`) and
+DFlash 2 drafter (`1.74 GiB`) in their original formats ([model file](../model-file/museglimmer.md#stq-packs),
+[precision](../precision/museglimmer.md#stq-packs)). They run on a single card or across cards with `--gpu-mode split`,
+including `--spec 16`, `--max-running` continuous batching, and `--vision dynamic`. Published on
+[Hugging Face](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) (4-tier lineup):
+
+| Pack | Avg bpw *(MLP / Attn)* | Text weights | File size | Target GPU tier |
+|---|---:|---:|---:|---|
+| `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt` | 3.59 *(3.50 / 4.00)* | 11.93 GiB | 15.32 GiB | 24 GB / 2× 16 GB split *(or 1× 16 GB `--spec 0`)* |
+| `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` | 3.09 *(3.00 / 3.50)* | 10.47 GiB | 13.86 GiB | 16 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
+| `Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt` | 2.59 *(2.50 / 3.00)* | 9.00 GiB | 12.39 GiB | 12 GB *(text + 128K KV)* / 16 GB *(all-in + 256K+ KV)* |
+| `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 *(2.00 / 2.50)* | 7.54 GiB | 10.93 GiB | 12 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
+
+Each `.basalt` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
+vision tower (staged in pinned host RAM with `--vision dynamic`, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
+at 32K, `~0.95 GiB` at 128K) over `--kv nvfp4` to preserve STQ fidelity:
+
+```sh
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --gpu 0,1 --gpu-mode split --kv int8 --max-context 524288 --spec 16 --vision dynamic
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt --gpu 0 --kv int8 --max-context 131072 --spec 0
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
+```
+
+For text or vision on one GPU with one session, the [IQ3_S GGUF conversion](../model-file/museglimmer.md#iq3_s-gguf)
+also accepts a matching Q4_K DFlash 2 drafter and `--vision-from BASE.basalt`. The two layouts use different weights and arithmetic.
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
@@ -45,6 +76,10 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   | A16 (the release's recipe) | 0.0534 / 0.618 / 92.77% | 0.0354 / 0.383 / 94.37% |
 
   Decode is A16 either way.
+- **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
+  overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
+  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
+  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
 
 ## Memory
 
@@ -65,6 +100,123 @@ group's scale is its largest magnitude divided by 6 rounded to E4M3, and each ch
 quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
 quantized) and a tree window's kept path.
+
+## 16 GB cards
+
+A single 16 GB card runs the pack with a tight-fit placement and no layer offload:
+
+- The token embedding (722 MiB) is placed in mapped page-locked host RAM when the packed weights, the workspace and
+  one conversation would not fit the card's free memory. All 52 layers and the head stay on the card (13.9 GiB);
+  the embedding is a row lookup per token, so the host read costs nothing measurable.
+- Each layer's five NVFP4 projection matrices share one 4 KiB-aligned allocation, which removes the per-matrix
+  2 MiB rounding waste (~190 MiB over 52 layers).
+- With `--spec 0` the drafter's prompt buffers, scratch and cuBLAS workspace are not built, which frees about
+  240 MiB for the buffers of the context.
+- Such a tight start keeps 64 MiB of planning slack for the driver's module loads and first launches instead of
+  the usual 256 MiB; the card's remaining room goes to the context.
+
+Measured on a 16 GB card with Windows (WDDM keeps about 1 GiB out of reach): 45,056 positions with `--kv fp8`
+(41,984 `int8`, 58,368 `nvfp4`) at `--spec 0 --vram-reserve-mib 0`; decode about 35 tok/s, a 2K prompt reads at
+about 2,400 tok/s, an 8K prompt at 2,535 and a 44K prompt at 2,350 tok/s. Example:
+
+```sh
+basalt serve PACK --gpu 0 --kv fp8 --max-context 45056 --spec 0 --vram-reserve-mib 0
+```
+
+The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights at short contexts without
+streaming; the loader now keeps the layers that fit and streams the rest from pinned host RAM (next section), so
+`--spec 16` (NVFP4; the native GGUF default is 8) works on a 16 GB card at medium and long contexts. The
+image/video tower also runs on such a card at 256K beside the drafter: its 1.62 GiB of weights stay in page-locked
+RAM, and a request's picture borrows a 0.72 GiB card region, 0.50 GiB of it the parked prompt path's buffers and
+0.22 GiB reserved (one fewer resident layer: 39/13 instead of 40/12 at 256K with `--kv nvfp4`). With `--vision
+--kv nvfp4 --spec 16` at 256K, `basalt-bench --seed 1` measured conv 21.6, struct 83.4, prose 15.7 and grammar
+22.7 tok/s, prefill 1590 / 1896 / 1925 / 1878 tok/s (2K / 8K / 16K / 32K), and a 112 x 112 picture encoded in
+164 ms (16 rows prefilled in 266 ms). The native GGUF layout accepts the vision tower with `--vision-from
+BASE.basalt`: the tower is staged in page-locked RAM, the picture region is planned beside the caches, and text
+layers stream from pinned RAM when the card is tight. On Linux a
+16 GB card has more of its memory free and reaches 88,064 positions with the drafter off and 153,600 with the
+drafter's buffers skipped, each before the tight slack applies.
+
+### 12 GB and 8 GB cards, and 256K context
+
+On one GPU, when the layers' slabs and the context do not fit together on the card, the loader keeps the layers
+that fit and **streams the rest from page-locked (pinned) host RAM**: each forward pass copies a streamed layer's
+260 MiB slab into one staging slab on the card, in order ahead of that layer's products. The output is bit for bit
+the same as an all-resident start. The context, head, norms, scales and (when enabled) the drafter stay on the
+card. A split (`--gpu-mode split`) still keeps every layer resident.
+
+The drafter matters even more here: one draft round copies the streamed layers once for up to the window's tokens.
+Measured on an RTX 4080 16 GB at 256K context with `--kv nvfp4` (the 16 GB setting below) and `basalt-bench
+--seed 1` (daily/agent fixtures; numbers in parentheses are draft acceptance, `struct` is the 8192-token fixture
+and `grammar` the JSON-schema tool fixture; the native GGUF pack defaults to `--spec 8`, NVFP4 to `--spec 16`):
+
+| 16 GB at 256K, `--kv nvfp4` | NVFP4 (13.9 GiB) | IQ3_S GGUF (11.68 GiB / 13.43 with drafter) |
+| --- | ---: | ---: |
+| layers on card / streamed | 40 / 12 | 52 / 0 |
+| prefill 2K / 8K / 16K / 32K tok/s | 1630 / 1924 / 1948 / 1898 | 2199 / 2154 / 2089 / 1969 |
+| decode `conv` (about 1,200 tokens) | 23 (20.4%) | 63 (40.1%) |
+| decode `struct` (8192 max, temp 0) | 88 (97.1%) | 131 (98.2%) |
+| decode `prose` (about 970 tokens) | 17 (12.8%) | 45 (24.3%) |
+| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 62 (55.5%) |
+
+`--kv nvfp4` stores the 13 global layers in 144 bytes a position (Meta's cache layout; the window layers' rings
+stay fp16), freeing about 0.76 GiB at 256K for three more resident layers; quality is close to int8 (mean KLD
+0.0538 vs 0.0493 on [quality suite v2](../precision/museglimmer.md), top-1 92.74% vs 93.09%). With `--kv fp8`
+and an explicit `--spec 16` the same run held 37/46 layers and measured NVFP4 19 / 72 / 14 / 18 and IQ3_S 26 /
+104 / 19 / 43 (conv / struct / prose / grammar): nvfp4 KV gives +20–60% on sampled chat and prose and +20–33%
+on agent fixtures. On the native pack, `--spec 8` raises daily/prose and grammar throughput over `--spec 16`; use
+an explicit `--spec 16` if structured output matters more. On an 8-row native window the last draft is
+dropped when its selector path chance is below 0.15: sampled chat, prose and schema windows keep a shorter,
+higher-acceptance window (conv 36.7% -> 40.1%, prose 22.5% -> 24.3%, grammar 29.4% -> 32.4%, about 4-5%
+faster), while confident structured trees keep all 8 rows (98.2%, unchanged). Under a request grammar the
+native pack proposes its linear selector path instead of a tree so the grammar guard can prune illegal drafts
+and append forced continuations: the grammar fixture rose from 32.4% to 55.5% acceptance (51 -> 62 tok/s),
+and with `--spec 2` measures 71.2% acceptance at 47 tok/s. On unseeded sampled requests the chain is drawn from
+the selector's proposal distribution and the sampler keeps it by speculative rejection acceptance: at
+`--spec 8` conversation/prose acceptance is 54-55% / 45-49% (at 65-67 / 52-54 tok/s); with `--spec 2` it is
+73-77% / 62-67% acceptance at about 48 / 45 tok/s. Fixed-seed requests keep the deterministic tree path and its
+draft agreement numbers. The native GGUF start maps its
+0.54 GiB `token_embd`
+row-lookup table to page-locked host RAM, freeing its slab: with `--kv nvfp4` all 52 layers stay resident at 256K
+(52/0 above; before that mapping it held 49/3 and measured 42 / 94 / 31 / 36 tok/s). At 131K a 64-token sampled
+CLI check measured ~77 tok/s conv, ~47 prose, ~77 struct and ~63 grammar.
+
+Short 128-token greedy runs (a 5-token prompt, same output text across every row of the `--kv fp8` table below)
+show the ceiling; daily sampled chat and writing accept far fewer drafts and pay the streamed-layer copy every
+window. Smaller cards were emulated by capping the resident layers to what their free memory would hold at 256K
+(`BASALT_MUSEGLIMMER_RESIDENT_LAYERS`; 32 GB system RAM assumed, Windows keeps about 1.3 GiB of each card):
+
+| weights | card | layers on card | streamed | pinned RAM | decode |
+| --- | --- | ---: | ---: | ---: | ---: |
+| NVFP4 (13.9 GiB) | 16 GB auto | 37 | 15 | 3.80 GiB | about 57 tok/s |
+| NVFP4 | 12 GB | 21 | 31 | 7.86 GiB | about 33 tok/s |
+| NVFP4 | 8 GB | 6 | 46 | 11.66 GiB | about 22 tok/s |
+| IQ3_S GGUF (11.68 GiB) | 16 GB auto | 46 | 6 | 1.16 GiB | about 84 tok/s |
+| IQ3_S GGUF | 12 GB | 25 | 27 | 5.23 GiB | about 38 tok/s |
+| IQ3_S GGUF | 8 GB | 5 | 47 | 9.11 GiB | about 25 tok/s |
+
+Without the drafter (`--spec 0`) it is PCIe-copy bound: about 9.5 tok/s on the 16 GB card, 4 on 12 GB and 1.8 on
+8 GB with NVFP4 (the IQ3_S GGUF is somewhat faster there: 51 / 5.7 / 3.0 tok/s on 16-token greedy runs). Sampled
+`basalt-bench` `conv` on the emulated cards: NVFP4 10.1 tok/s (12 GB-like) and 7 tok/s (8 GB-like), `prose` 7.2
+tok/s on 12 GB-like; IQ3_S 12 and 8 tok/s. Prompt chunks copy each streamed layer once per 2048-token chunk, so a
+256K prompt is slow to read (minutes) but works; on a 16 GB card prefer `--kv nvfp4` (about three more resident
+layers at 256K, quality close to int8 as above), on a 12 or 8 GB card `--kv fp8` or `int8` keeps the pinned RAM
+smaller. Add `--vram-reserve-mib 0`. Example for a 16 GB card with 32 GB RAM:
+
+```sh
+basalt serve PACK --gpu 0 --kv nvfp4 --max-context 262144 --vram-reserve-mib 0
+```
+
+On 12 GB use the same line with `--kv fp8` (32 GB RAM for the pinned layers).
+
+The 16 GB table above shows that the IQ3_S GGUF layout (11.68 GiB plain, 13.43 GiB with the Q4_K DFlash 2
+drafter; text or text + vision with `--vision-from`, one slot, one card) keeps all 52 layers resident at 256K with
+the mapped embedding, streams fewer layers on smaller cards and decodes faster than NVFP4 at 256K, at lower weight
+precision. Convert it with `tools/convert/convert.py --gguf ... --out ...` (see
+[model file](../model-file/museglimmer.md#iq3_s-gguf)).
+
+`BASALT_MUSEGLIMMER_RESIDENT_LAYERS=N` lowers the number of resident layers for testing a smaller card on a
+larger one.
 
 ## Slots
 
