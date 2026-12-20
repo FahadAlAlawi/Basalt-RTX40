@@ -136,36 +136,16 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
-    if constexpr (BF4) {
-        const int lane = threadIdx.x & 31, tig = lane & 3;
-        const unsigned sa0 = __shfl_sync(0xffffffffu, sfa, lane & ~1);
-        const unsigned sa1 = __shfl_sync(0xffffffffu, sfa, (lane & ~1) | 1);
-        const unsigned sb0 = __shfl_sync(0xffffffffu, sfb, tig * 8);
-        const unsigned sb1 = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
-        auto ue = [](unsigned u) -> float { return u ? __uint_as_float(u << 23) : 0.0f; };
-        mma_mxfp8_ada<true>(c, a, b0, b1, ue((sa0 >> (KS * 8)) & 0xffu), ue((sa1 >> (KS * 8)) & 0xffu),
-                            ue((sb0 >> (KS * 8)) & 0xffu), ue((sb1 >> (KS * 8)) & 0xffu));
-    } else {
-        float f[4] = {0.f, 0.f, 0.f, 0.f};
-        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                     : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
-                     : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-        const int lane = threadIdx.x & 31, tig = lane & 3;
-        const unsigned sa0 = __shfl_sync(0xffffffffu, sfa, lane & ~1);
-        const unsigned sa1 = __shfl_sync(0xffffffffu, sfa, (lane & ~1) | 1);
-        const unsigned sb0 = __shfl_sync(0xffffffffu, sfb, tig * 8);
-        const unsigned sb1 = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
-        auto ue = [](unsigned u) -> float { return u ? __uint_as_float(u << 23) : 0.0f; };
-        const float fa0 = ue((sa0 >> (KS * 8)) & 0xffu);
-        const float fa1 = ue((sa1 >> (KS * 8)) & 0xffu);
-        const float fb0 = ue((sb0 >> (KS * 8)) & 0xffu);
-        const float fb1 = ue((sb1 >> (KS * 8)) & 0xffu);
-        c[0] += f[0] * (fa0 * fb0);
-        c[1] += f[1] * (fa0 * fb1);
-        c[2] += f[2] * (fa1 * fb0);
-        c[3] += f[3] * (fa1 * fb1);
-    }
+    // Below sm_100 the block-scaled MMA is emulated from f16 products for both weight types: E4M3 values are exact
+    // in f16, and the E4M3 m16n8k32 instruction's accumulation is coarser than the fp32 sums this path expects.
+    const int lane = threadIdx.x & 31, tig = lane & 3;
+    const unsigned sa0 = __shfl_sync(0xffffffffu, sfa, lane & ~1);
+    const unsigned sa1 = __shfl_sync(0xffffffffu, sfa, (lane & ~1) | 1);
+    const unsigned sb0 = __shfl_sync(0xffffffffu, sfb, tig * 8);
+    const unsigned sb1 = __shfl_sync(0xffffffffu, sfb, tig * 8 + 4);
+    auto ue = [](unsigned u) -> float { return u ? __uint_as_float(u << 23) : 0.0f; };
+    mma_mxfp8_ada<BF4>(c, a, b0, b1, ue((sa0 >> (KS * 8)) & 0xffu), ue((sa1 >> (KS * 8)) & 0xffu),
+                       ue((sb0 >> (KS * 8)) & 0xffu), ue((sb1 >> (KS * 8)) & 0xffu));
 #endif
 }
 

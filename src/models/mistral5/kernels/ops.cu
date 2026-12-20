@@ -579,7 +579,8 @@ constexpr int kScanRowsWarp = 4;
 constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;   // value rows of a block
 
 template <int N>
-__global__ void __launch_bounds__(kScanBlkWarps * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
+__global__ void __launch_bounds__(kScanBlkWarps * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
+                                                                               const float* __restrict__ ab,
                                                                                int64_t ld_ab, const float* __restrict__ state,
                                                                                float* __restrict__ state_out, int rows, int heads,
                                                                                float* __restrict__ out) {
@@ -587,7 +588,6 @@ __global__ void __launch_bounds__(kScanBlkWarps * 32) gdp_scan_prompt_kernel(con
     const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, part = lane & 7, rl = lane >> 3;
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
-    const int cols = qc + kc + heads * N * kGdpV;
     const int vl = wl * kScanRowsWarp + rl, v = v0 + vl;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
@@ -599,7 +599,7 @@ __global__ void __launch_bounds__(kScanBlkWarps * 32) gdp_scan_prompt_kernel(con
     }
     const float qscale = 1.0f / sqrtf((float) kGdpK);
     for (int r = 0; r < rows; ++r) {
-        const float* cr = conv + (size_t) r * cols;
+        const float* cr = conv + (size_t) r * ld;
         float x[N + 1];
 #pragma unroll
         for (int j = 0; j <= N; ++j) {
@@ -948,7 +948,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
     const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const cudaStream_t st = (cudaStream_t) stream;
     const auto go = [&](auto kernel, int) {
-        bk::launch_pdl(kernel, grid, dim3(kScanBlkWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out);
+        bk::launch_pdl(kernel, grid, dim3(kScanBlkWarps * 32), 0, st, conv, ld, ab, ld_ab, state, state_out, rows, s.heads, out);
     };
     switch (s.n) {
     case 1: go(gdp_scan_prompt_kernel<1>, 1); break;

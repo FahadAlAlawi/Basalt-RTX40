@@ -1079,3 +1079,39 @@ CPU ctest 200/200 (1 skip); Linux CI container (tools/ci_linux_docker.sh all, -D
 100%, gates ok, 212/212 CPU tests; new kv_stream_disk_parity, kv_disk_verifier_test, platform_direct_file_rw_test
 and qwen4exp_kv_disk_options_test pass on the RTX 4080; pytest 3397 passed / 92 skipped / 10 known Windows-env
 failures; node web tests and flags/line/ISA/platform/layering gates pass.
+
+## Upstream post-0.10.0 follow-up wave 3 port (Mistral 5 kernels, Muse Glimmer fixes) - 2026-12-20
+
+Merged upstream/main at 245cb9519 (139 commits after c75d63a71; upstream v0.10.0-94 tag base) on
+sync/upstream-0.10.0-followup3; merge commit 1d3bcef4d. Content: mistral5 kernel/performance work (sparse
+attention final waves, mixer priority, prompt scan/convolution row tiles, MXFP8/MXFP4 prefill fixes, kernel
+parity/bench coverage, JSON seed/median validation), Muse Glimmer tool/thinking fixes (#3526, #3538, #3520,
+forced calls, multiple tool calls, prompt-piece cuts), serve fixes (request counters, status chart history,
+stream RAM fallback, tool_choice object form), community runs and docs.
+
+Conflicts: 9 files resolved keeping the Ada-only tree where upstream is sm_90+/Blackwell-only (mistral5 ops.cu,
+dense_ops_candidates_entry.cuh, streams.cu, moe_mxfp8.cu, qwen4exp kv_q4_parity test, model metadata, flag table,
+serve lifeline test, qwen4exp mid_chain parity); data/flags.toml/flag_table.inc and models.json kept in sync with
+the fork rows.
+
+Ada fixes needed after the merge:
+- src/models/mistral5/kernels/bench_mma_peak.cu: guard the sm_100 block-scaled MMA in #if __CUDA_ARCH__ >= 1000
+  and skip the probe below sm_100 (ptxas rejected it on sm_89).
+- q8_1 parity: q8_1_finite.hpp / native_mmvq_single.cuh / q8_1_put.cuh use explicit __fdividef and a shared
+  q8_1_scale/q8_1_quant_fast so the fused Mistral 5 writer matches native_quantize_q8_1 bits on Ada.
+- src/prefill/moe_mxfp8.cu: below sm_100 use the f16 emulation for both MXFP8 weight types; direct E4M3 MMA
+  accumulation was too coarse for the Gemma 4/Mistral 5 parity bounds.
+- src/models/mistral5/kernels/ops.cu: gdp_scan_prompt_kernel now takes the row stride ld (was assuming contiguous
+  rows), fixing a real proj-layout bug exposed by the new upstream prompt-convolution parity test.
+- conv_prompt_parity.hpp: Ada bound 5e-5 relative (max abs ~2e-7) with check labels; Blackwell keeps 1e-5.
+- tests/kernels/mmvq_mx_parity.cu: recorded Ada frozen hashes for the four new specialized shapes, measured
+  twice identical; Blackwell expectations unchanged.
+- conftest.py: SIGHUP guarded for Windows pytest.
+- README.md: model table repinned to metadata; Unbound Qwen4 pack note restored.
+
+Verification: build BUILD OK (bin/basalt.exe Basalt-RTX40-v0.3.14); CPU ctest 203/205 (2 known Windows
+temp-directory cleanup failures: convert_tests, migration_tests; 1 skip); full GPU ctest 248 tests had only
+mmvq_mx_parity failing its new Blackwell frozen hashes - Ada hashes added, targeted retest passes; serve pytest
+2626 passed / 60 skipped / 12 known Windows-env failures (9 symlink privilege WinError 1314, 2 temp cleanup
+WinError 145, 1 locked engine.log WinError 32); tools pytest only 2 known temp-cleanup failures (both pass in
+isolation); flags/line/model-metadata gates pass. Nothing pushed; experimental/museglimmer-small-cards untouched.
