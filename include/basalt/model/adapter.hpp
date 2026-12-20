@@ -352,6 +352,14 @@ public:
     /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
     /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
+    /// The next drafts will be checked by the request's grammar (Guard::refine_drafts, which prunes illegal tokens and
+    /// may append forced continuations as a linear window). A drafter that would normally propose a tree proposes its
+    /// linear selector path while this is on, so the guard's chain refinement applies. Other drafters ignore it.
+    virtual void set_grammar_drafts(bool on) { (void) on; }
+    /// Sampled drafting: when `drawn` is true the next linear drafts are drawn from the drafter's selector score
+    /// distribution at `temperature` and their proposal (q_ids, q_p) is exported to the sampler for speculative
+    /// rejection acceptance. A drafter that has no stochastic proposal ignores this.
+    virtual void set_draft_sampling(float temperature, bool drawn) { (void) temperature; (void) drawn; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }

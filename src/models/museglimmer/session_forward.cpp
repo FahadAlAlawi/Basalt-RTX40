@@ -105,6 +105,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
 }
 
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    if (m.native) return native_product(m, act, y, ld_y, rows, st);
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
@@ -114,15 +115,15 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
-// head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16).
+// head over the last `head` rows into `logits` ([head][V], scaled and softcapped). GGUF products quantize the packed activations to Q8_1.
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
     const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
+    if (em.native) native_embed(em, tok, rows, g_.rms_eps, x.x, stream_);
+    else embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
@@ -141,10 +142,15 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
-        const LayerWeights& w = m_.layer(l);
+        const LayerWeights& w = m_.stage_layer(l, st);
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        else if (w.q.native) {
+            product(x, w.q, x.qg, QG, rows, x.act, st);
+            product(x, w.qgate, x.qg + qd, QG, rows, nullptr, st);
+            product(x, w.k, x.qg + 2 * qd, QG, rows, nullptr, st);
+            product(x, w.v, x.qg + 2 * qd + kd, QG, rows, nullptr, st);
+        } else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -176,7 +182,10 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+        if (w.gate.native) {
+            native_glu(w.gate, w.up, x.act, x.act_h, nullptr, rows, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
                           x.stq, st);
         } else if (w.stq_gate.blob && w.stq_up.blob) {
@@ -237,6 +246,20 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
+    if (r.drawn_drafts && r.row_tokens && r.n_tokens > 1 && !sp.greedy && sp.temperature > 0.0f && sp.draw_drafts && ds_ &&
+        ds_->drawn_ready && ds_->drawn_pos == r.pos && ds_->drawn_anchor == r.tokens[0]) {
+        int n = std::min(r.n_tokens - 1, ds_->drawn_n);
+        while (n > 0 && ds_->ids_h[n - 1] != r.tokens[n]) --n;
+        if (n > 0) {
+            sp.drafts = ds_->ids;
+            sp.q_ids = ds_->q_ids;
+            sp.q_p = ds_->q_p;
+            sp.q_n = m_.drafter().g.top_k;
+            sp.n_drawn = n;
+            sp.draw_drafts = true;
+            ds_->drawn_ready = false;
+        }
+    }
     bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";

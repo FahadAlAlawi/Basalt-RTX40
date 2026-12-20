@@ -24,7 +24,7 @@ bool MemoryPlan::fits_full() const {
     if (!why.empty()) return false;
     int64_t held = 0;
     for (const CardMemory& c : cards) held += c.experts_full;
-    return held >= experts_total;
+    return held >= experts_total && !streams_layers;
 }
 
 std::string plan_kv_floor(int64_t floor, const std::vector<KvFloorAt>& cards, std::vector<KvFloorLaid>& laid) {

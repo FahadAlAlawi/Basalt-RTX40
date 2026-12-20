@@ -1115,3 +1115,114 @@ mmvq_mx_parity failing its new Blackwell frozen hashes - Ada hashes added, targe
 2626 passed / 60 skipped / 12 known Windows-env failures (9 symlink privilege WinError 1314, 2 temp cleanup
 WinError 145, 1 locked engine.log WinError 32); tools pytest only 2 known temp-cleanup failures (both pass in
 isolation); flags/line/model-metadata gates pass. Nothing pushed; experimental/museglimmer-small-cards untouched.
+
+## Muse Glimmer 16 GB tight fit (branch museglimmer-16gb) - 2026-12-20
+
+Branch museglimmer-16gb off main e6683dbc8 (main untouched). Merge upstream/main at b98bd9d4f (68 commits after
+c75d63a71: wave 3 community runs, qwen4exp MXFP8 expert GEMM retile, mistral5 streams refactor, lifeline wrapper,
+serve fixes) as f8c13ad42; then upstream PRs #3521 (ad03a689c, slab packing + mapped token_embd on tight
+single-card loads) and #3520 (eba27e678, skip drafter scratch and cuBLAS when spec 0), cherry-picked as ebc570bac
+and 04fa692fc.
+
+Conflicts (Ada terms):
+- src/models/mistral5/kernels/streams.cu: upstream templated step_kernel<Width> for the cluster path; the fork
+  removes the cluster kernel on Ada, so our side (step_rows_kernel for every row count) kept.
+- src/prefill/moe_mxfp8.cu: upstream's W4 retile (kBT4=96, Tile 48, MT/LiveMT, mt_live, row_tiles, plan_blocks_w4,
+  compute<LiveMT> lambda). Fork's Ada body re-applied inside compute<LiveMT>: sa_w[LiveMT][2]
+  (asc[warp_m*Tile+...]), sb_w[4][2], and the <1000 call to mma_mxfp8_ada<W4> in the step lambda; >=1000 keeps
+  mma_mxfp8.
+- tests/models/qwen4exp/kernels/mid_chain_parity.cpp: upstream's --hold comment text + fork's Ada note line.
+- serve/tests/test_lifeline.py: upstream rewrote the POSIX wrapper tests (skipUnless LINUX); took upstream (the
+  fork only added skipIf nt decorators to tests upstream removed).
+- docs/models/models.json: upstream recommend fields and Muse text/image/video/maxGpus 8; fork HF pack URLs kept
+  (DeepSeek 1214, Mistral 5, Muse Glimmer RTX40).
+- src/models/mistral5/kernels/bench_mma_peak.cu (build fix, commit 8dd67b376): new upstream --bench probe used the
+  sm_100 block-scaled MMA unguarded; guard the device helper and skip on < sm_100.
+
+Model.cpp resolution when stacking #3521 on #3520: shared_bytes()/vision_room() now take a drafter flag, so #3521's
+map_embd_host check passes has_draft0 to both and defines has_draft0 before spare0.
+
+Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
+- gpu-plan: weights 13.89 GiB on card + 722 MiB token_embd pinned host; workspace 622 MiB.
+- Real loads, --spec 0 --vram-reserve-mib 0: fp8 ctx 14,336 fits (15,872 needs 829 MiB vs 826 available); int8
+  13,312 fits (13,824 needs 827 vs 826); nvfp4 5,120 fits (5,632 needs 827 vs 826).
+- Decode (basalt-bench -r 1 --seed 1, fp8 ctx 14336): conv 35.3, struct 34.9, prose 35.3 tok/s; conv int8 35.6,
+  nvfp4 35.5. Prefill pp2048 2,421 t/s, pp8192 2,535 t/s.
+- Greedy parity: fp16 and nvfp4 KV with --spec 0 reproduce the forward_test reference tokens
+  (13796, 26, 589, 7963, 323, 11698, 373, 13796, ...).
+- Default --spec (DFlash 2 drafter 1.74 GiB) refuses on 16 GB (needs 1010 MiB, 0 MiB available).
+- Docs: docs/models/museglimmer.md new section "16 GB cards".
+- Follow-ups: adapter_builtin_test knows museglimmer (built count + kv-row map) and conftest skips signals Windows
+  lacks; tools/test_model_metadata falls back to docs/models/index.md when the README has no model table.
+- mistral5_kernels_parity gdp_gate_norm failed on the q8_1 bit check: native_mmvq.cu is fast-math (approximate
+  division) and q8_1_put was a normal-math TU (IEEE division); q8_1_scale/q8_1_quant_fast pin both to __fdividef
+  (native bits unchanged). Verified 0 byte diff in a scratch probe.
+- Tuning (commit df6aebe39): a tight single-card start (embedding mapped to host) keeps 64 MiB of planning slack
+  instead of 256 MiB; near-full prompt test passes. New 16 GB limits at --spec 0 --vram-reserve-mib 0:
+  fp8 45,056 (was 14,336; 45,568 needs 826 MiB vs 826 available), int8 41,984 (was 13,312), nvfp4 58,368 (was
+  5,120), fp16 16,384. Decode 35.7 tok/s at 45,056; prefill pp2048 2,421 t/s, pp8192 2,535, pp32768 2,415,
+  pp44032 2,348 (44,032-token prompt + prose decode pass). `--vision` does not fit on 16 GB: image tower room
+  0.72 GiB less 0.31 lent = 0.41 GiB extra, start refuses at 4096 (needs 987 MiB, 816 available).
+- gpu-plan after the slack change: weights 13.89 GiB + 722 MiB host, workspace 622 MiB -> 430 MiB; largest fp8
+  45,056.
+- GPU suite after the fixes: 247 tests, 247 passed, 0 failed (pack-dependent museglimmer tests skip without
+  BASALT_MUSEGLIMMER_PACK). CPU suite after the fixes: 201 tests, 198 passed, 2 skipped, only convert_tests fails
+  (its known Windows temp-cleanup errors).
+- Tuning web check: never reuse `--ple-io` for dense layers (jesdga95 review #3418); dense offload wants a
+  dedicated flag + streamed bench; llama.cpp INT4-Q4_K on a 16 GB card is ~39 tok/s decode / 2,300 prefill (Muse
+  Glimmer 1.5 file sizes); our zero-spill Ada result is ~35 tok/s / 2,350-2,535 prefill with 45K context.
+- 12/8 GB + 256K spill (2026-12-20): when layers + context do not fit on one card, plan()/plan_memory() keep the
+  resident layers that fit and stream the rest from pinned host RAM through one GPU staging slab
+  (Session::layers / PromptPath::forward call stage_layer(l, stream) = cudaMemcpyAsync H2D in stream order;
+  prefill_beside_rows() returns 0 while spilling). Mirrors the mapping of spill bytes into host.pinned and adds
+  MemoryPlan::streams_layers so the dry-run verdict reads "ram". BASALT_MUSEGLIMMER_RESIDENT_LAYERS=N (env) lowers
+  the resident count for testing smaller cards. Verified: greedy output text md5 identical at 37/30/21/17/6
+  resident layers, spec0 and spec16; 256K fp8 on the 16 GB card auto-spills 15 layers (3.80 GiB pinned).
+  Emulated 256K fp8 --spec 16 decode (32-token greedy): 16 GB auto (37 on card) ~38 tok/s; 12 GB-like (21 on
+  card, 31 streamed, 7.86 GiB pinned) ~20 tok/s; 8 GB-like (6 on card, 46 streamed, 11.66 GiB pinned) ~14 tok/s.
+  Spec 0 is copy-bound: ~9.5 / 4 / 1.5-2 tok/s. 32 GB RAM assumed for the small cards.
+  Tests: adapter/forward/split/memory_plan/adapter_builtin/batch_draft pass; museglimmer_draft fails two
+  reference checks by Ada numeric drift (token 2 6996 vs 3168, max conf diff 0.0184 vs 0.018; identical across
+  resident 37 vs 20 -> pre-existing, not the spill).
+- Still open ideas (not done): optional `--layers-on-card N` CLI flag; smaller prompt chunk workspace (changes the
+  canonical chunk grid, expensive).
+- Phase 2 GGUF IQ3_S (2026-12-20, commit 0a5d63766 "museglimmer: IQ3_S GGUF pack path with native layer
+  streaming"): cherry-picked upstream PR #3566 (74c759034) with conflicts resolved in model.cpp/prompt.cpp/
+  adapter_test.cpp (kept our drafter-skip gating: prompt layout/init only allocate drafter buffers when
+  has_drafter(); native path skips cuBLAS & uses MMQ; slack native normal = 96 MiB, tight = 64). Extended spill
+  to native layers: per-layer 8-matrix slab (qr/qgate/k/v/o/gate/up/down; types 21/12/21..., aligned 256), one
+  resident device slab allocation, pinned host + shared staging via spill_host_/spill_stage_/spill_slab_, new
+  mat_native_dst/mat_native_streamed-like helper, plan_memory native slabs split & spill math. Native requires single
+  slot, single card, no vision (PR rule). Packs on E:/muse-glimmer-smallcard: IQ3_S uncensored GGUF 12,524,102,336 B
+  sha256 941fd0ab... (AtomicChat repo updated after the PR; PR's cff7b525... was an earlier revision),
+  dflash drafter GGUF 1,883,980,192 B sha f60ab6de... (matches PR), plain.basalt 11.683 GiB 627 tensors,
+  combo.basalt 13.425 GiB 712 tensors (matches PR sizes).
+  Measured RTX 4080 256K fp8 spec16 128-token greedy (same output md5 1f90... across NVFP4 & GGUF, all resident
+  counts): NVFP4 16GB auto 57 tok/s (37+15, 3.80 GiB pinned), 12GB-like 33 tok/s (21+31, 7.86), 8GB-like 22 (6+46,
+  11.66); IQ3_S combo 16GB auto 84 tok/s (46+6, 1.16), 12GB-like 38 (25+27, 5.23), 8GB-like 25 (5+47, 9.11).
+  spec0: GGUF 16GB 52 layers all-resident ~51 tok/s at 256K; spill spec0 12GB 5.7 / 8GB 3.0 (16-token).
+  Tests: adapter/forward with plain & combo packs pass; split/memory_plan/adapter_builtin pass; converter pytest
+  4 passed; line/flags gates pass. --verify run in background. Next: merge decision/release approvals, docs
+  polish, optional CLI flag, full bench on a real 12/8 GB machine.
+- 2026-12-20 bench follow-up (16 GB focus): no engine fix was needed for the apparent "CLI NVFP4 draft collapse":
+  the manual CLI tests had fed shared `data/bench/conv.ids` / `struct.ids` (another architecture's token ids up
+  to 248,069, above Muse Glimmer's 202,048 vocab), so prompt rows were NaN and the NVFP4 prompt-path drafter
+  products went NaN. With the model's own `data/bench/museglimmer/*.ids` the CLI accepts drafts normally on both
+  packs at 16 GB: `conv.ids` 64-token greedy 2.69 s (~23.8 tok/s, 51/195 accepted) and sampled t=0.6 3.10 s
+  (~20.6 tok/s, 48/225 accepted), matching `basalt-bench`. Corrected 128-token greedy CLI agent checks on
+  `data/bench/museglimmer/struct.ids` / `conv.ids --grammar on`: NVFP4 12 GB-like 15.3 / 10.0 tok/s, 8 GB-like
+  10.6 / 7.0; IQ3_S native 12 GB-like 25.4 / 11.7, 8 GB-like 16.8 / 7.7 (earlier asterisk values in the skill
+  reference were from the wrong fixture and are fixed there). Proper `basalt-bench --seed 1` sampled numbers at
+  16 GB 256K fp8 spec16: NVFP4 pp 1541/1923/1981/1960, tg conv 19 (21.0%), struct 72 (97.1%), prose 14 (12.9%),
+  grammar 18 (18.9%); IQ3_S pp 1733/1827/1814/1760, tg conv 26 (19.4%), struct 104 (98.3%), prose 19 (12.5%),
+  grammar 43 (37.9%). `basalt-bench` selects `data/bench/museglimmer/` itself; manual CLI fixture tests must use
+  that directory. Docs `docs/models/museglimmer.md` now carries the 16 GB sampled table above the streaming
+  ceilings; skill reference `museglimmer-16gb.md` updated with the fixture-id pitfall and corrected cells.
+- 2026-12-20 16 GB enhancement: adapter.cpp `default_spec()` now defaults a **native GGUF** Muse Glimmer pack to
+  `--spec 8` (NVFP4 keeps block 16); adapter_test expectation updated. Added 16 GB tuned `--kv nvfp4` profile to
+  docs: bench at 256K with nvfp4 KV: NVFP4 40/12 layers pp 1630/1924/1948/1898 conv23 struct88 prose17 grammar24;
+  IQ3_S 49/3 pp 1908/1924/1880/1793 conv42 struct94 prose31 grammar36 (vs fp8 spec16 19/72/14/18 and 26/104/19/43).
+  IQ3_S + nvfp4 KV all 52 resident through ~131,072 ctx (64-token CLI conv ~77 tok/s). Tried and reverted a
+  two-staging-slab prefetch pipeline (copy stream + events in spill.cpp): extra slab cost one resident layer and
+  measured 5-7% slower on 16 GB CLI tests. Tests after adapter change: adapter/forward/memory_plan/adapter_builtin
+  4/4 pass on both packs; gates pass.

@@ -272,6 +272,8 @@ public:
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);
+        rt_.session().set_grammar_drafts(grammar_window);
+        rt_.session().set_draft_sampling(req_sp.temperature, req_sp.draw_drafts && !req_sp.greedy && req_sp.temperature > 0.0f);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
         drafter_after_ = dr.ok();

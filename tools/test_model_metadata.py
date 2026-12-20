@@ -157,20 +157,23 @@ def test_kv_flag_is_declared_for_the_architectures_that_take_it():
 
 def test_context_and_pack_follow_the_docs():
     readme = readme_rows()
+    index = index_columns()
     for m in MODELS:
-        context, pack = readme[m["guide"]]
+        # The README of this fork has no model table; its index table still states the pack and the context.
+        in_readme = m["guide"] in readme
+        context, pack = readme[m["guide"]] if in_readme else ("", index[m["guide"]]["Packs"])
         size = re.match(r"(\d+)([KM])\b", context)
         if size:  # README states the length as 262K or 1M; a model whose pack states its own length has no number
             per = 1000 if size.group(2) == "K" else 1024 * 1024  # 262K is 262,144
             assert round(m["maxContext"] / per) == int(size.group(1)), m["id"]
-        else:
+        elif in_readme:
             assert "own" in context, (m["id"], context)
         linked = re.findall(r"https://huggingface\.co/[^)\s]+", pack)
         if m["pack"] is None:
             assert not linked, m["id"]
         else:
             assert m["pack"] in linked, m["id"]
-        numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", index_columns()[m["guide"]]["Context"])
+        numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", index[m["guide"]]["Context"])
         if numbers:
             assert m["maxContext"] == int(numbers[-1].replace(",", "")), m["id"]
 

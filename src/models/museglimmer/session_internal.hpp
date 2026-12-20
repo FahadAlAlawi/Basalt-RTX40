@@ -151,6 +151,16 @@ public:
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
+    // grammar refinement is a linear chain: propose the selector path, not a tree, while it is on
+    void set_grammar_drafts(bool on) override { grammar_drafts_ = on; }
+    // sampled drafting: a linear selector chain drawn from the selector's score distribution (q_p/q_ids), for
+    // speculative rejection acceptance; target temperature shapes the proposal
+    void set_draft_sampling(float temperature, bool drawn) override {
+        // selector scores run slightly hotter than the head logits they score; 2/3 lands the proposal at the
+        // target's draw temperature (target 0.6 -> proposal 0.4 measured best acceptance and rate)
+        draft_temperature_ = temperature > 0.0f ? temperature * (2.0f / 3.0f) : 1.0f;
+        drawn_drafts_ = drawn;
+    }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
@@ -180,7 +190,7 @@ public:
     std::string kv_pool_line() const override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
-    int prefill_beside_rows() const override { return 1; }
+    int prefill_beside_rows() const override { return m_.spilling() ? 0 : 1; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;
@@ -262,6 +272,9 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool grammar_drafts_ = false;   // the next draft is a linear selector chain for Guard::refine_drafts
+    bool drawn_drafts_ = false;     // the next draft samples from the selector distribution and exports q
+    float draft_temperature_ = 1.0f;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
 };
 

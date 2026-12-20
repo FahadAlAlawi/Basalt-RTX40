@@ -457,6 +457,32 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                         sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
                     }
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+                // the thread's own rows' scale words (rows group and group + 8 of each token tile) and its accumulator
+                // columns' (2 tig and 2 tig + 1 of each weight tile): the block-scaled mma hands these out by lane
+                unsigned sa_w[LiveMT][2], sb_w[4][2];
+#pragma unroll
+                for (int mt = 0; mt < LiveMT; ++mt) {
+                    sa_w[mt][0] = asc[warp_m * Tile + mt * 16 + group];
+                    sa_w[mt][1] = asc[warp_m * Tile + mt * 16 + group + 8];
+                }
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+#pragma unroll
+                    for (int cc = 0; cc < 2; ++cc) {
+                        const int sr = b_tile_row<SWIGLU>(warp_n, r) + 2 * tig + cc;
+                        if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
+                            const uint8_t* p = bs + sr * kB4Row;
+                            sb_w[r][cc] = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
+                                          (unsigned) p[3 * kB4Block] << 24;
+                        } else {
+                            const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes +
+                                                 (size_t) kt * kBlockBytes;
+                            const int pad = (int) (reinterpret_cast<uintptr_t>(src) & 15u);
+                            sb_w[r][cc] = *reinterpret_cast<const uint32_t*>(bs + sr * kBRowStride + pad);
+                        }
+                    }
+#endif
 
                 auto step = [&]<int KS>() {
                     unsigned af[LiveMT][4];
@@ -478,9 +504,17 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
                             b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
                         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+                        const float sb0 = ue8m0_f(sb_w[r][0] >> (8 * KS)), sb1 = ue8m0_f(sb_w[r][1] >> (8 * KS));
+#pragma unroll
+                        for (int mt = 0; mt < LiveMT; ++mt)
+                            mma_mxfp8_ada<W4>(acc[mt][r], af[mt], b0, b1, ue8m0_f(sa_w[mt][0] >> (8 * KS)),
+                                              ue8m0_f(sa_w[mt][1] >> (8 * KS)), sb0, sb1);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 #pragma unroll
                         for (int mt = 0; mt < LiveMT; ++mt)
                             mma_mxfp8<KS, W4>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
+#endif
                     }
                 };
                 step.template operator()<0>();

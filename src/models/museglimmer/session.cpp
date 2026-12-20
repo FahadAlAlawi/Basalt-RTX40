@@ -59,6 +59,8 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
     ds->conf = (float*) a(kRows * 4);
     ds->tree = (bk::DraftTree*) a(sizeof(bk::DraftTree));
     ds->tree_scale = (float*) a(2 * kTreeNodes * 4);
+    ds->q_ids = (int32_t*) a((size_t) kRows * bk::kLogprobMaxTop * 4);
+    ds->q_p = (float*) a((size_t) kRows * bk::kLogprobMaxTop * 4);
 }
 
 }  // namespace
