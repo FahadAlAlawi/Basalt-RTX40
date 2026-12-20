@@ -229,14 +229,6 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
 // Dense GGUF matrices keep their GGML block alignment inside one allocation.
 static uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
 
-static uint64_t native_bytes(const Pack& pack, bool draft) {
-    uint64_t size = 0;
-    for (const auto& [name, t] : pack.tensors)
-        if ((draft || !name.starts_with("dflash.")) && (t.type == 12 || t.type == 14 || t.type == 21))
-            size += aligned_matrix(t.bytes);
-    return size;
-}
-
 static uint64_t native_other_bytes(const Pack& pack, bool draft) {
     uint64_t size = 0;
     for (const auto& [name, t] : pack.tensors) {
