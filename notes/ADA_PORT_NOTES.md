@@ -1116,3 +1116,17 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   (13796, 26, 589, 7963, 323, 11698, 373, 13796, ...).
 - Default --spec (DFlash 2 drafter 1.74 GiB) refuses on 16 GB (needs 1010 MiB, 0 MiB available).
 - Docs: docs/models/museglimmer.md new section "16 GB cards".
+- Follow-ups: adapter_builtin_test knows museglimmer (built count + kv-row map) and conftest skips signals Windows
+  lacks; tools/test_model_metadata falls back to docs/models/index.md when the README has no model table.
+- mistral5_kernels_parity gdp_gate_norm failed on the q8_1 bit check: native_mmvq.cu is fast-math (approximate
+  division) and q8_1_put was a normal-math TU (IEEE division); q8_1_scale/q8_1_quant_fast pin both to __fdividef
+  (native bits unchanged). Verified 0 byte diff in a scratch probe.
+- Tuning (commit df6aebe39): a tight single-card start (embedding mapped to host) keeps 64 MiB of planning slack
+  instead of 256 MiB; near-full prompt test passes. New 16 GB limits at --spec 0 --vram-reserve-mib 0:
+  fp8 45,056 (was 14,336; 45,568 needs 826 MiB vs 826 available), int8 41,984 (was 13,312), nvfp4 58,368 (was
+  5,120), fp16 16,384. Decode 35.7 tok/s at 45,056; prefill pp2048 2,421 t/s, pp8192 2,535, pp32768 2,415,
+  pp44032 2,348 (44,032-token prompt + prose decode pass). `--vision` does not fit on 16 GB: image tower room
+  0.72 GiB less 0.31 lent = 0.41 GiB extra, start refuses at 4096 (needs 987 MiB, 816 available).
+- gpu-plan after the slack change: weights 13.89 GiB + 722 MiB host, workspace 622 MiB -> 430 MiB; largest fp8
+  45,056.
+- GPU suite after the fixes: see the final run below.

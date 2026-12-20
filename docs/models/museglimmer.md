@@ -76,18 +76,22 @@ A single 16 GB card runs the pack with a tight-fit placement and no layer offloa
   2 MiB rounding waste (~190 MiB over 52 layers).
 - With `--spec 0` the drafter's prompt buffers, scratch and cuBLAS workspace are not built, which frees about
   240 MiB for the buffers of the context.
+- Such a tight start keeps 64 MiB of planning slack for the driver's module loads and first launches instead of
+  the usual 256 MiB; the card's remaining room goes to the context.
 
-Measured on a 16 GB card with Windows (WDDM keeps about 1 GiB out of reach): 14,336 positions with `--kv fp8`
-(13,312 `int8`, 5,120 `nvfp4`) at `--spec 0 --vram-reserve-mib 0`; decode about 35 tok/s, a 2K prompt reads at
-about 2,400 tok/s and an 8K prompt at 2,500 tok/s. Example:
+Measured on a 16 GB card with Windows (WDDM keeps about 1 GiB out of reach): 45,056 positions with `--kv fp8`
+(41,984 `int8`, 58,368 `nvfp4`) at `--spec 0 --vram-reserve-mib 0`; decode about 35 tok/s, a 2K prompt reads at
+about 2,400 tok/s, an 8K prompt at 2,535 and a 44K prompt at 2,350 tok/s. Example:
 
 ```sh
-basalt serve PACK --gpu 0 --kv fp8 --max-context 14336 --spec 0 --vram-reserve-mib 0
+basalt serve PACK --gpu 0 --kv fp8 --max-context 45056 --spec 0 --vram-reserve-mib 0
 ```
 
 The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights on a 16 GB card, so `--spec 0` is
-required there. On Linux a 16 GB card has more of its memory free and reaches 88,064 positions with the drafter
-off and 153,600 with the drafter's buffers skipped.
+required there, and the image/video tower's request room does not fit either (`--vision` refuses even at a 1K
+context on such a card; use a card with more memory for images and video). On Linux a 16 GB card has more of its
+memory free and reaches 88,064 positions with the drafter off and 153,600 with the drafter's buffers skipped,
+each before the tight slack applies.
 
 ## Slots
 
