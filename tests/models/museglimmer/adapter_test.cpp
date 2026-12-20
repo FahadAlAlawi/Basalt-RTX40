@@ -75,8 +75,7 @@ int main(int argc, char** argv) {
         cuda_devices = 0;
     }
     if (cuda_devices == 0) {
-        std::printf("skip: size checks need a CUDA device
-");
+        std::printf("skip: size checks need a CUDA device\n");
     } else {
         mg::Pack synthetic;
         mg::Geometry& g = synthetic.geo;
