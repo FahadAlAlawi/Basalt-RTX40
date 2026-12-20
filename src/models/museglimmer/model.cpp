@@ -354,10 +354,10 @@ bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64
 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
 
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter) {
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, uint64_t slack) {
     Pack p;
     p.geo = g;
-    return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter) + slack;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -412,6 +412,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     } else {
         if (!mat("token_embd", Vr, E, reads, file, embd_, err)) return fail(err);
     }
+    const uint64_t shared_slack = map_embd_host ? kTightSharedSlack : kSharedSlack;
     if (!mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -504,7 +505,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter()) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), shared_slack) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
@@ -658,7 +659,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool drafter = req.draft && g.draft.layers > 0;
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter);
+    uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter);
     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
     uint64_t need = shared + c.reserve + conv;
     if (c.weights + need > c.free) {
@@ -667,6 +668,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             if (c.weights >= embd_vram && (ask.host_available == 0 || ask.host_available >= te->bytes)) {
                 c.weights -= embd_vram;
                 p.host.pinned = te->bytes;
+                shared = shared_bytes(g, want, kv, (int) n_sess, drafter, kTightSharedSlack);
+                need = shared + c.reserve + conv;
             }
         }
     }

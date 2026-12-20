@@ -168,8 +168,13 @@ std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::
 constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
+/// The planning slack above the forward's scratch and the prompt path's buffers: the driver's module loads, the
+/// cuBLAS handle and the first launches. A tight single-card start (the token embedding in host RAM) keeps the
+/// smaller value so the card's room goes to the context instead.
+constexpr uint64_t kSharedSlack = 256ull << 20;
+constexpr uint64_t kTightSharedSlack = 64ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, uint64_t slack = kSharedSlack);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
