@@ -3,7 +3,7 @@
 ## Highlights
 
 - **Muse Glimmer 1.5 30B**: dense 30B model with text, images and video, DFlash 2 drafting, NVFP4 packs and the four-tier dense STQ (`PAIR1`) pack lineup.
-- **Muse on 16 GB cards**: native IQ3_S GGUF conversion supports text-only and text + vision packs (`--vision-from`), with layer streaming and mapped embeddings.
+- **Muse on 16 GB cards**: native IQ3_S GGUF conversion supports text-only and text + vision packs (`--vision-from`), with layer streaming and mapped embeddings. Ready-made 16 GB packs: [normal](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) and [uncensored](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40), each with text-only and text + vision files.
 - **Upstream 0.10.0 sync**: 56 upstream commits including Muse Glimmer 1.5, faster Mistral 5 attention and drafting, Responses API thinking fixes, tool-call fixes, multi-card peer improvements and many server and model fixes.
 - **Ada fixes**: the STQ prompt path stays on the FP16 kernels and the MXFP8 block-scaled path is gated to sm_100+.
 

@@ -39,8 +39,22 @@ bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt --gpu 0 --kv i
 bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
 ```
 
+### IQ3_S packs
+
 For text or vision on one GPU with one session, the [IQ3_S GGUF conversion](../model-file/museglimmer.md#iq3_s-gguf)
 also accepts a matching Q4_K DFlash 2 drafter and `--vision-from BASE.basalt`. The two layouts use different weights and arithmetic.
+
+Ready-made 16 GB packs are published on Hugging Face, each with a text-only and a text + vision file:
+
+- [Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40): `Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40.basalt` (text only) and `Muse-Glimmer-1.5-30B-IQ3_S-Vision-Basalt-RTX40.basalt` (text + vision).
+- [Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40): `Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40.basalt` (text only) and `Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Vision-Basalt-RTX40.basalt` (text + vision).
+
+```sh
+hf download FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40 Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40.basalt --local-dir models
+bin/basalt serve models/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40.basalt --gpu 0 --kv nvfp4 --max-context 262144 --spec 8 --vram-reserve-mib 0
+```
+
+For the vision file, add `--vision dynamic` to the serve command.
 
 ## Architecture
 
