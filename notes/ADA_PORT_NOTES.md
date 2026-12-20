@@ -1168,3 +1168,17 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   Tests: adapter/forward with plain & combo packs pass; split/memory_plan/adapter_builtin pass; converter pytest
   4 passed; line/flags gates pass. --verify run in background. Next: merge decision/release approvals, docs
   polish, optional CLI flag, full bench on a real 12/8 GB machine.
+- 2026-12-20 bench follow-up (16 GB focus): no engine fix was needed for the apparent "CLI NVFP4 draft collapse":
+  the manual CLI tests had fed shared `data/bench/conv.ids` / `struct.ids` (another architecture's token ids up
+  to 248,069, above Muse Glimmer's 202,048 vocab), so prompt rows were NaN and the NVFP4 prompt-path drafter
+  products went NaN. With the model's own `data/bench/museglimmer/*.ids` the CLI accepts drafts normally on both
+  packs at 16 GB: `conv.ids` 64-token greedy 2.69 s (~23.8 tok/s, 51/195 accepted) and sampled t=0.6 3.10 s
+  (~20.6 tok/s, 48/225 accepted), matching `basalt-bench`. Corrected 128-token greedy CLI agent checks on
+  `data/bench/museglimmer/struct.ids` / `conv.ids --grammar on`: NVFP4 12 GB-like 15.3 / 10.0 tok/s, 8 GB-like
+  10.6 / 7.0; IQ3_S native 12 GB-like 25.4 / 11.7, 8 GB-like 16.8 / 7.7 (earlier asterisk values in the skill
+  reference were from the wrong fixture and are fixed there). Proper `basalt-bench --seed 1` sampled numbers at
+  16 GB 256K fp8 spec16: NVFP4 pp 1541/1923/1981/1960, tg conv 19 (21.0%), struct 72 (97.1%), prose 14 (12.9%),
+  grammar 18 (18.9%); IQ3_S pp 1733/1827/1814/1760, tg conv 26 (19.4%), struct 104 (98.3%), prose 19 (12.5%),
+  grammar 43 (37.9%). `basalt-bench` selects `data/bench/museglimmer/` itself; manual CLI fixture tests must use
+  that directory. Docs `docs/models/museglimmer.md` now carries the 16 GB sampled table above the streaming
+  ceilings; skill reference `museglimmer-16gb.md` updated with the fixture-id pitfall and corrected cells.

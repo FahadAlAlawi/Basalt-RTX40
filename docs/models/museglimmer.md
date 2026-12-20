@@ -105,10 +105,22 @@ the same as an all-resident start. The context, head, norms, scales and (when en
 card. A split (`--gpu-mode split`) still keeps every layer resident.
 
 The drafter matters even more here: with `--spec 16` one draft round copies the streamed layers once for up to 15
-verified tokens. Measured on an RTX 4080 16 GB at 256K fp8 context, `--spec 16`, 128-token greedy runs with the
-same output text across every row (32 GB system RAM assumed; Windows keeps about 1.3 GiB of each card). Smaller
-cards were emulated by capping the resident layers to what their free memory would hold at that context
-(`BASALT_MUSEGLIMMER_RESIDENT_LAYERS`):
+verified tokens. Measured on an RTX 4080 16 GB at 256K fp8 context, `--spec 16`, with `basalt-bench --seed 1`
+(daily/agent fixtures; numbers in parentheses are draft acceptance, `struct` is the 8192-token fixture and
+`grammar` the JSON-schema tool fixture):
+
+| 16 GB at 256K | NVFP4 (13.9 GiB) | IQ3_S GGUF (11.68 GiB / 13.43 with drafter) |
+| --- | ---: | ---: |
+| prefill 2K / 8K / 16K / 32K tok/s | 1541 / 1923 / 1981 / 1960 | 1733 / 1827 / 1814 / 1760 |
+| decode `conv` (about 1,200 tokens) | 19 (21.0%) | 26 (19.4%) |
+| decode `struct` (8192 max, temp 0) | 72 (97.1%) | 104 (98.3%) |
+| decode `prose` (about 970 tokens) | 14 (12.9%) | 19 (12.5%) |
+| decode `grammar` (JSON schema, temp 0) | 18 (18.9%) | 43 (37.9%) |
+
+Short 128-token greedy runs (a 5-token prompt, same output text across every row of the table below) show the
+ceiling; daily sampled chat and writing accept far fewer drafts and pay the streamed-layer copy every window.
+Smaller cards were emulated by capping the resident layers to what their free memory would hold at that context
+(`BASALT_MUSEGLIMMER_RESIDENT_LAYERS`; 32 GB system RAM assumed, Windows keeps about 1.3 GiB of each card):
 
 | weights | card | layers on card | streamed | pinned RAM | decode |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -120,15 +132,17 @@ cards were emulated by capping the resident layers to what their free memory wou
 | IQ3_S GGUF | 8 GB | 5 | 47 | 9.11 GiB | about 25 tok/s |
 
 Without the drafter (`--spec 0`) it is PCIe-copy bound: about 9.5 tok/s on the 16 GB card, 4 on 12 GB and 1.8 on
-8 GB with NVFP4 (the IQ3_S GGUF is somewhat faster there: 51 / 5.7 / 3.0 tok/s on 16-token greedy runs). Prompt
-chunks copy each streamed layer once per 2048-token chunk, so a 256K prompt is slow to read (minutes) but works;
-prefer `--kv fp8` or `int8` and `--vram-reserve-mib 0`. Example for a 12 GB card with 32 GB RAM:
+8 GB with NVFP4 (the IQ3_S GGUF is somewhat faster there: 51 / 5.7 / 3.0 tok/s on 16-token greedy runs). Sampled
+`basalt-bench` `conv` on the emulated cards: NVFP4 10.1 tok/s (12 GB-like) and 7 tok/s (8 GB-like), `prose` 7.2
+tok/s on 12 GB-like; IQ3_S 12 and 8 tok/s. Prompt chunks copy each streamed layer once per 2048-token chunk, so a
+256K prompt is slow to read (minutes) but works; prefer `--kv fp8` or `int8` and `--vram-reserve-mib 0`. Example
+for a 12 GB card with 32 GB RAM:
 
 ```sh
 basalt serve PACK --gpu 0 --kv fp8 --max-context 262144 --vram-reserve-mib 0
 ```
 
-The larger 16 GB table shows that the IQ3_S GGUF layout (11.68 GiB plain, 13.43 GiB with the Q4_K DFlash 2
+The 16 GB table above shows that the IQ3_S GGUF layout (11.68 GiB plain, 13.43 GiB with the Q4_K DFlash 2
 drafter; text only, one slot, one card) streams fewer layers and decodes faster than NVFP4 at 256K, at lower
 weight precision. Convert it with `tools/convert/convert.py --gguf ... --out ...` (see
 [model file](../model-file/museglimmer.md#text-only-iq3_s-gguf)).
