@@ -528,7 +528,6 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     // The GGUF path uses MMQ and does not create the prompt path's cuBLAS handle.
     return attach_bytes(p, context, kv, sessions, drafter) + (g.native && slack == kSharedSlack ? 96 * kMiB : slack);
 }
-}
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "museglimmer: no model path"};
@@ -984,7 +983,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool drafter = req.draft && g.draft.layers > 0;
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq);
+    uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq);
     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
     uint64_t need = shared + c.reserve + conv;
     if (!g.native && !pack.has_stq && c.weights + need > c.free) {
