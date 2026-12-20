@@ -124,6 +124,15 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         // reports the kept path's length, as deep as the tree goes
         const bk::DraftTree& tr = *ds.tree_h;
         n = std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1;
+        // The last row of an 8-row native window is accepted on about one sampled window in ten, while a
+        // structured tree keeps its path chance above 0.25. Drop that tail draft only when the selector's
+        // path chance is below 0.15: the wider window stays for confident structured trees, and sampled
+        // chat/prose/schema windows save a verify row and keep a higher acceptance rate.
+        if (n == 7) {
+            float path[8] = {1.0f};
+            for (int i = 1; i <= n; ++i) path[i] = path[tr.parent[i]] * tr.edge_p[i];
+            if (path[7] < 0.15f) n = 6;
+        }
         for (int i = 0; i < n; ++i) {
             ids[i] = tr.tokens[i + 1];
             conf[i] = 2.0f;

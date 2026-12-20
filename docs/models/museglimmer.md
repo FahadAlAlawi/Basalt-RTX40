@@ -119,10 +119,10 @@ and `grammar` the JSON-schema tool fixture; the native GGUF pack defaults to `--
 | --- | ---: | ---: |
 | layers on card / streamed | 40 / 12 | 52 / 0 |
 | prefill 2K / 8K / 16K / 32K tok/s | 1630 / 1924 / 1948 / 1898 | 2199 / 2154 / 2089 / 1969 |
-| decode `conv` (about 1,200 tokens) | 23 (20.4%) | 60 (36.7%) |
+| decode `conv` (about 1,200 tokens) | 23 (20.4%) | 63 (40.1%) |
 | decode `struct` (8192 max, temp 0) | 88 (97.1%) | 131 (98.2%) |
-| decode `prose` (about 970 tokens) | 17 (12.8%) | 43 (22.5%) |
-| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 51 (29.4%) |
+| decode `prose` (about 970 tokens) | 17 (12.8%) | 45 (24.3%) |
+| decode `grammar` (JSON schema, temp 0) | 24 (22.3%) | 53 (32.4%) |
 
 `--kv nvfp4` stores the 13 global layers in 144 bytes a position (Meta's cache layout; the window layers' rings
 stay fp16), freeing about 0.76 GiB at 256K for three more resident layers; quality is close to int8 (mean KLD
@@ -130,7 +130,11 @@ stay fp16), freeing about 0.76 GiB at 256K for three more resident layers; quali
 and an explicit `--spec 16` the same run held 37/46 layers and measured NVFP4 19 / 72 / 14 / 18 and IQ3_S 26 /
 104 / 19 / 43 (conv / struct / prose / grammar): nvfp4 KV gives +20–60% on sampled chat and prose and +20–33%
 on agent fixtures. On the native pack, `--spec 8` raises daily/prose and grammar throughput over `--spec 16`; use
-an explicit `--spec 16` if structured output matters more. The native GGUF start maps its 0.54 GiB `token_embd`
+an explicit `--spec 16` if structured output matters more. On an 8-row native window the last draft is
+dropped when its selector path chance is below 0.15: sampled chat, prose and schema windows keep a shorter,
+higher-acceptance window (conv 36.7% -> 40.1%, prose 22.5% -> 24.3%, grammar 29.4% -> 32.4%, about 4-5%
+faster), while confident structured trees keep all 8 rows (98.2%, unchanged). The native GGUF start maps its
+0.54 GiB `token_embd`
 row-lookup table to page-locked host RAM, freeing its slab: with `--kv nvfp4` all 52 layers stay resident at 256K
 (52/0 above; before that mapping it held 49/3 and measured 42 / 94 / 31 / 36 tok/s). At 131K a 64-token sampled
 CLI check measured ~77 tok/s conv, ~47 prose, ~77 struct and ~63 grammar.
