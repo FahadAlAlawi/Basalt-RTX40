@@ -65,6 +65,30 @@ quantize the rings too. Every reader decodes the cells to fp16 tiles for the sam
 (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
 quantized) and a tree window's kept path.
 
+## 16 GB cards
+
+A single 16 GB card runs the pack with a tight-fit placement and no layer offload:
+
+- The token embedding (722 MiB) is placed in mapped page-locked host RAM when the packed weights, the workspace and
+  one conversation would not fit the card's free memory. All 52 layers and the head stay on the card (13.9 GiB);
+  the embedding is a row lookup per token, so the host read costs nothing measurable.
+- Each layer's five NVFP4 projection matrices share one 4 KiB-aligned allocation, which removes the per-matrix
+  2 MiB rounding waste (~190 MiB over 52 layers).
+- With `--spec 0` the drafter's prompt buffers, scratch and cuBLAS workspace are not built, which frees about
+  240 MiB for the buffers of the context.
+
+Measured on a 16 GB card with Windows (WDDM keeps about 1 GiB out of reach): 14,336 positions with `--kv fp8`
+(13,312 `int8`, 5,120 `nvfp4`) at `--spec 0 --vram-reserve-mib 0`; decode about 35 tok/s, a 2K prompt reads at
+about 2,400 tok/s and an 8K prompt at 2,500 tok/s. Example:
+
+```sh
+basalt serve PACK --gpu 0 --kv fp8 --max-context 14336 --spec 0 --vram-reserve-mib 0
+```
+
+The 1.74 GiB DFlash 2 drafter does not fit beside the 13.9 GiB of text weights on a 16 GB card, so `--spec 0` is
+required there. On Linux a 16 GB card has more of its memory free and reaches 88,064 positions with the drafter
+off and 153,600 with the drafter's buffers skipped.
+
 ## Slots
 
 One request runs at a time unless `--max-running N` asks for up to 64 ([running](../running.md#concurrent-requests)). A

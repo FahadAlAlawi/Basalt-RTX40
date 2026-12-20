@@ -1079,3 +1079,40 @@ CPU ctest 200/200 (1 skip); Linux CI container (tools/ci_linux_docker.sh all, -D
 100%, gates ok, 212/212 CPU tests; new kv_stream_disk_parity, kv_disk_verifier_test, platform_direct_file_rw_test
 and qwen4exp_kv_disk_options_test pass on the RTX 4080; pytest 3397 passed / 92 skipped / 10 known Windows-env
 failures; node web tests and flags/line/ISA/platform/layering gates pass.
+
+## Muse Glimmer 16 GB tight fit (branch museglimmer-16gb) - 2026-12-20
+
+Branch museglimmer-16gb off main e6683dbc8 (main untouched). Merge upstream/main at b98bd9d4f (68 commits after
+c75d63a71: wave 3 community runs, qwen4exp MXFP8 expert GEMM retile, mistral5 streams refactor, lifeline wrapper,
+serve fixes) as f8c13ad42; then upstream PRs #3521 (ad03a689c, slab packing + mapped token_embd on tight
+single-card loads) and #3520 (eba27e678, skip drafter scratch and cuBLAS when spec 0), cherry-picked as ebc570bac
+and 04fa692fc.
+
+Conflicts (Ada terms):
+- src/models/mistral5/kernels/streams.cu: upstream templated step_kernel<Width> for the cluster path; the fork
+  removes the cluster kernel on Ada, so our side (step_rows_kernel for every row count) kept.
+- src/prefill/moe_mxfp8.cu: upstream's W4 retile (kBT4=96, Tile 48, MT/LiveMT, mt_live, row_tiles, plan_blocks_w4,
+  compute<LiveMT> lambda). Fork's Ada body re-applied inside compute<LiveMT>: sa_w[LiveMT][2]
+  (asc[warp_m*Tile+...]), sb_w[4][2], and the <1000 call to mma_mxfp8_ada<W4> in the step lambda; >=1000 keeps
+  mma_mxfp8.
+- tests/models/qwen4exp/kernels/mid_chain_parity.cpp: upstream's --hold comment text + fork's Ada note line.
+- serve/tests/test_lifeline.py: upstream rewrote the POSIX wrapper tests (skipUnless LINUX); took upstream (the
+  fork only added skipIf nt decorators to tests upstream removed).
+- docs/models/models.json: upstream recommend fields and Muse text/image/video/maxGpus 8; fork HF pack URLs kept
+  (DeepSeek 1214, Mistral 5, Muse Glimmer RTX40).
+- src/models/mistral5/kernels/bench_mma_peak.cu (build fix, commit 8dd67b376): new upstream --bench probe used the
+  sm_100 block-scaled MMA unguarded; guard the device helper and skip on < sm_100.
+
+Model.cpp resolution when stacking #3521 on #3520: shared_bytes()/vision_room() now take a drafter flag, so #3521's
+map_embd_host check passes has_draft0 to both and defines has_draft0 before spare0.
+
+Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
+- gpu-plan: weights 13.89 GiB on card + 722 MiB token_embd pinned host; workspace 622 MiB.
+- Real loads, --spec 0 --vram-reserve-mib 0: fp8 ctx 14,336 fits (15,872 needs 829 MiB vs 826 available); int8
+  13,312 fits (13,824 needs 827 vs 826); nvfp4 5,120 fits (5,632 needs 827 vs 826).
+- Decode (basalt-bench -r 1 --seed 1, fp8 ctx 14336): conv 35.3, struct 34.9, prose 35.3 tok/s; conv int8 35.6,
+  nvfp4 35.5. Prefill pp2048 2,421 t/s, pp8192 2,535 t/s.
+- Greedy parity: fp16 and nvfp4 KV with --spec 0 reproduce the forward_test reference tokens
+  (13796, 26, 589, 7963, 323, 11698, 373, 13796, ...).
+- Default --spec (DFlash 2 drafter 1.74 GiB) refuses on 16 GB (needs 1010 MiB, 0 MiB available).
+- Docs: docs/models/museglimmer.md new section "16 GB cards".
