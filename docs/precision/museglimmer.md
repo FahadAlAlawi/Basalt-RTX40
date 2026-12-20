@@ -5,8 +5,9 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
 
 ## IQ3_S GGUF
 
-The text-only [GGUF layout](../model-file/museglimmer.md#text-only-iq3_s-gguf) retains the source IQ3_S matrices,
-Q4_K values, Q6_K head and optional Q4_K drafter projections. Its prompt and decode products use Q8_1 activations.
+The [GGUF layout](../model-file/museglimmer.md#iq3_s-gguf) retains the source IQ3_S matrices,
+Q4_K values, Q6_K head and optional Q4_K drafter projections; a vision tower can be copied in with `--vision-from`.
+Its prompt and decode products use Q8_1 activations.
 The NVFP4 measurements below do not cover these separately quantized weights.
 
 On the [AtomicChat IQ3_S weights](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF),
