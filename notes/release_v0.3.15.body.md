@@ -4,7 +4,6 @@
 
 - **Muse Glimmer 1.5 30B (new)**: 30B dense model with text, images and video, DFlash 2 drafting and up to 1M context. Ready-made 16 GB IQ3_S packs (text-only and text + vision): [normal](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) and [uncensored](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40). NVFP4 and dense STQ (`PAIR1`) packs also supported; see the [Muse Glimmer guide](https://github.com/FahadAlAlawi/Basalt-RTX40/blob/main/docs/models/museglimmer.md).
 - **Upstream 0.10.0 sync**: 56 upstream commits including faster Mistral 5 attention and drafting, Responses API thinking fixes, tool-call fixes, peer mode improvements and model fixes.
-- **Ada updates**: the STQ prompt path stays on the FP16 kernels and the MXFP8 block-scaled path is gated to sm_100+.
 
 ## Performance
 
