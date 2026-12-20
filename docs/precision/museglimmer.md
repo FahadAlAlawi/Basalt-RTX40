@@ -114,7 +114,7 @@ unchanged:
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding. Outputs preserve exact 32-bit row identity across
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
+  accumulation) on Blackwell (sm_100+); on Ada (sm_89) they run on the FP16 prompt kernels. Both use row-invariant chunk splits (independent of chunk boundaries or split card cuts).
 
 Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),
