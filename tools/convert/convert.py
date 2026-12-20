@@ -107,6 +107,7 @@ From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint
 From a Muse Glimmer 1.5 text GGUF (tools/convert/museglimmer_gguf.py)
   --gguf FILE        IQ3_S weights with Q4_K values and a Q6_K output head, preserving GGML blocks
   --drafter FILE     optional matching DFlash 2 Q4_K GGUF. Supply the same files to --verify
+  --vision-from PACK.basalt  optional Muse Glimmer pack with a vision tower (v.*); copied byte for byte
 
 From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/checkpoint_museglimmer.py)
   --checkpoint DIR   meta-models/Muse-Glimmer-1.5-30B-NVFP4: every NVFP4 matrix (projections, embedding, head) keeps its
@@ -607,6 +608,8 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
+    ap.add_argument("--vision-from", metavar="PACK.basalt",
+                    help="with a Muse Glimmer IQ3_S GGUF: copy the v.* vision tower and its metadata from this Muse Glimmer pack")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")

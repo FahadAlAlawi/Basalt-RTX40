@@ -73,6 +73,34 @@ def feature_chunk(part, h, j):
     yield blocks[:, j, :].tobytes()
 
 
+def vision_sections(a):
+    """The vision tower copied byte for byte from a Muse Glimmer pack that already has it."""
+    if not a.vision_from:
+        return {}, {}, []
+    base = ModelFile(a.vision_from, one_file=True)
+    meta = json.loads(base.read("meta"))
+    if meta.get("arch") != "museglimmer":
+        raise ValueError(f"{a.vision_from}: not a museglimmer pack")
+    kv = meta.get("gguf_kv", {})
+    if not kv.get("museglimmer.vision.block_count"):
+        raise ValueError(f"{a.vision_from}: the pack has no vision tower")
+    bfile, boff, _ = base.at("gguf")
+    tensors, parts = {}, []
+    for key, t in meta["tensors"].items():
+        if not key.startswith("v."):
+            continue
+        sec = t.get("section", "gguf")
+        if sec != "gguf":
+            raise ValueError(f"{a.vision_from}: vision tensor {key} is not in the gguf section")
+        tensors[key] = dict(t)
+        parts.append((bfile, boff + int(t["offset"]), int(t["bytes"])))
+    if not tensors:
+        raise ValueError(f"{a.vision_from}: no vision tensors")
+    vkv = {k: v for k, v in kv.items() if k.startswith("museglimmer.vision.")}
+    vkv["museglimmer.image_token_id"] = kv["museglimmer.image_token_id"]
+    return vkv, tensors, parts
+
+
 def verify(path, table, parts, kv, files):
     pack = ModelFile(path, one_file=True)
     bad = verify_all(path)
@@ -203,6 +231,13 @@ def build(a):
             key = aliases.get(t.name, t.name).replace("ffn_norm.", "post_attention_norm.")
             key = key.replace("_conv_proj.weight", "_conv.weight").replace("_conv_base", "_conv.base")
             add("dflash." + key, t.type_id, t.shape, part)
+    vkv, vtensors, vparts = vision_sections(a)
+    kv.update(vkv)
+    for key, t in vtensors.items():
+        if key in table:
+            raise ValueError(f"duplicate vision tensor {key}")
+        table[key] = t
+    parts.extend(vparts)
     if a.dry_run:
         print(f"payload: {sum(t['bytes'] for t in table.values()) / 2**30:.3f} GiB")
         return

@@ -507,7 +507,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (g.native) {
-        if (req.sessions > 1 || req.gpus.cards.size() > 1 || req.vision)
+        if (req.sessions > 1 || req.gpus.cards.size() > 1)
             return {model::Status::Error, "native Muse Glimmer requires a single text slot and one card"};
         const size_t bytes = (size_t) kRows * g.n_ff * sizeof(float);
         auto* p = (float*) device_buf(5 * bytes);
@@ -881,7 +881,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
-    if (g.native && (req.sessions > 1 || ask.cards.size() > 1 || req.vision)) {
+    if (g.native && (req.sessions > 1 || ask.cards.size() > 1)) {
         p.reason = "native Muse Glimmer requires a single text slot and one card";
         return;
     }
@@ -900,7 +900,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                     core::cuda_malloc_bytes(5ull * kRows * g.n_ff * sizeof(float)) +
                     core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
         for (const auto& [name, t] : pack.tensors)
-            if ((req.draft || !name.starts_with("dflash.")) && (t.type == 0 || t.type == 30))
+            if ((req.draft || !name.starts_with("dflash.")) && !name.starts_with("v.") && (t.type == 0 || t.type == 30))
                 c.weights += core::cuda_malloc_bytes(t.bytes);
         if (const TensorRef* te = pack.find("token_embd.weight")) p.host.pinned += te->bytes;
         c.weights += (uint64_t) g.n_layers * nslab.slab_bytes;

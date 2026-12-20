@@ -11,8 +11,8 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
-For text on one GPU with one session, the [IQ3_S GGUF conversion](../model-file/museglimmer.md#text-only-iq3_s-gguf)
-also accepts a matching Q4_K DFlash 2 drafter. The two layouts use different weights and arithmetic.
+For text or vision on one GPU with one session, the [IQ3_S GGUF conversion](../model-file/museglimmer.md#iq3_s-gguf)
+also accepts a matching Q4_K DFlash 2 drafter and `--vision-from BASE.basalt`. The two layouts use different weights and arithmetic.
 
 ## Architecture
 
@@ -98,7 +98,9 @@ RAM, and a request's picture borrows a 0.72 GiB card region, 0.50 GiB of it the 
 0.22 GiB reserved (one fewer resident layer: 39/13 instead of 40/12 at 256K with `--kv nvfp4`). With `--vision
 --kv nvfp4 --spec 16` at 256K, `basalt-bench --seed 1` measured conv 21.6, struct 83.4, prose 15.7 and grammar
 22.7 tok/s, prefill 1590 / 1896 / 1925 / 1878 tok/s (2K / 8K / 16K / 32K), and a 112 x 112 picture encoded in
-164 ms (16 rows prefilled in 266 ms). The native GGUF layout is text only and refuses `--vision`. On Linux a
+164 ms (16 rows prefilled in 266 ms). The native GGUF layout accepts the vision tower with `--vision-from
+BASE.basalt`: the tower is staged in page-locked RAM, the picture region is planned beside the caches, and text
+layers stream from pinned RAM when the card is tight. On Linux a
 16 GB card has more of its memory free and reaches 88,064 positions with the drafter off and 153,600 with the
 drafter's buffers skipped, each before the tight slack applies.
 
@@ -175,10 +177,10 @@ basalt serve PACK --gpu 0 --kv nvfp4 --max-context 262144 --vram-reserve-mib 0
 On 12 GB use the same line with `--kv fp8` (32 GB RAM for the pinned layers).
 
 The 16 GB table above shows that the IQ3_S GGUF layout (11.68 GiB plain, 13.43 GiB with the Q4_K DFlash 2
-drafter; text only, one slot, one card) keeps all 52 layers resident at 256K with the mapped embedding, streams
-fewer layers on smaller cards and decodes faster than NVFP4 at 256K, at lower weight precision. Convert it with
-`tools/convert/convert.py --gguf ... --out ...` (see
-[model file](../model-file/museglimmer.md#text-only-iq3_s-gguf)).
+drafter; text or text + vision with `--vision-from`, one slot, one card) keeps all 52 layers resident at 256K with
+the mapped embedding, streams fewer layers on smaller cards and decodes faster than NVFP4 at 256K, at lower weight
+precision. Convert it with `tools/convert/convert.py --gguf ... --out ...` (see
+[model file](../model-file/museglimmer.md#iq3_s-gguf)).
 
 `BASALT_MUSEGLIMMER_RESIDENT_LAYERS=N` lowers the number of resident layers for testing a smaller card on a
 larger one.
