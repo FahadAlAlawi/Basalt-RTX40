@@ -1148,5 +1148,23 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   Tests: adapter/forward/split/memory_plan/adapter_builtin/batch_draft pass; museglimmer_draft fails two
   reference checks by Ada numeric drift (token 2 6996 vs 3168, max conf diff 0.0184 vs 0.018; identical across
   resident 37 vs 20 -> pre-existing, not the spill).
-- Still open ideas (not done): optional `--layers-on-card N` CLI flag; IQ3_S/IQ2 GGUF pack port (upstream PR
-  #3566); smaller prompt chunk workspace (changes the canonical chunk grid, expensive).
+- Still open ideas (not done): optional `--layers-on-card N` CLI flag; smaller prompt chunk workspace (changes the
+  canonical chunk grid, expensive).
+- Phase 2 GGUF IQ3_S (2026-12-20, commit 0a5d63766 "museglimmer: IQ3_S GGUF pack path with native layer
+  streaming"): cherry-picked upstream PR #3566 (74c759034) with conflicts resolved in model.cpp/prompt.cpp/
+  adapter_test.cpp (kept our drafter-skip gating: prompt layout/init only allocate drafter buffers when
+  has_drafter(); native path skips cuBLAS & uses MMQ; slack native normal = 96 MiB, tight = 64). Extended spill
+  to native layers: per-layer 8-matrix slab (qr/qgate/k/v/o/gate/up/down; types 21/12/21..., aligned 256), one
+  resident device slab allocation, pinned host + shared staging via spill_host_/spill_stage_/spill_slab_, new
+  mat_native_dst/mat_native_streamed-like helper, plan_memory native slabs split & spill math. Native requires single
+  slot, single card, no vision (PR rule). Packs on E:/muse-glimmer-smallcard: IQ3_S uncensored GGUF 12,524,102,336 B
+  sha256 941fd0ab... (AtomicChat repo updated after the PR; PR's cff7b525... was an earlier revision),
+  dflash drafter GGUF 1,883,980,192 B sha f60ab6de... (matches PR), plain.basalt 11.683 GiB 627 tensors,
+  combo.basalt 13.425 GiB 712 tensors (matches PR sizes).
+  Measured RTX 4080 256K fp8 spec16 128-token greedy (same output md5 1f90... across NVFP4 & GGUF, all resident
+  counts): NVFP4 16GB auto 57 tok/s (37+15, 3.80 GiB pinned), 12GB-like 33 tok/s (21+31, 7.86), 8GB-like 22 (6+46,
+  11.66); IQ3_S combo 16GB auto 84 tok/s (46+6, 1.16), 12GB-like 38 (25+27, 5.23), 8GB-like 25 (5+47, 9.11).
+  spec0: GGUF 16GB 52 layers all-resident ~51 tok/s at 256K; spill spec0 12GB 5.7 / 8GB 3.0 (16-token).
+  Tests: adapter/forward with plain & combo packs pass; split/memory_plan/adapter_builtin pass; converter pytest
+  4 passed; line/flags gates pass. --verify run in background. Next: merge decision/release approvals, docs
+  polish, optional CLI flag, full bench on a real 12/8 GB machine.
