@@ -56,12 +56,13 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
     check("candidate_path_slots");
 }
 
-// A candidate's edge score, us * logprob + cs * dot, with explicit rounding: the anchor's expansion (p = 0) as
-// fma(cs, dot, us * logprob), every later one as fma(logprob, us, cs * dot). Both tree kernels use it, so the two trees
-// agree bit for bit on every compiler and architecture (the plain expression's contraction differed by call site on 8.9).
+// A candidate's edge score in the tree, us * logprob + cs * dot: the anchor's expansion as fma(cs, dot, us * logprob),
+// every later one as fma(logprob, us, cs * dot). Both tree kernels round it here, with explicit intrinsics, so their
+// trees agree bit for bit whatever the compiler contracts.
 __device__ __forceinline__ float tree_edge(int p, float us, float lp, float cs, float v) {
     return p == 0 ? __fmaf_rn(cs, v, __fmul_rn(us, lp)) : __fmaf_rn(lp, us, __fmul_rn(cs, v));
 }
+
 __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
