@@ -84,7 +84,12 @@ class Index(unittest.TestCase):
         (self.base / "sub" / "b.md").write_text("# Other\n\nzebra zebra\n")
         (self.base / "community" / "c.md").write_text("# Hidden\nzebra\n")
         (Path(self.tmp.name) / "secret.md").write_text("# Secret\n")
-        (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
+        try:
+            (self.base / "link.md").symlink_to(Path(self.tmp.name) / "secret.md")
+            self.links = True
+        except (OSError, NotImplementedError):
+            # Windows without Developer Mode / admin holds no symlink privilege (WinError 1314)
+            self.links = False
         self.idx = DocsIndex(self.base)
 
     def test_search_ranks_by_words_matched_and_heading_weight(self):
@@ -121,7 +126,10 @@ class Index(unittest.TestCase):
         self.assertEqual(e.exception.status, 404)
 
     def test_read_refuses(self):
-        for bad in ("../secret.md", "/etc/passwd", "a.txt", "", "link.md", "sub/../../secret.md", "community/c.md", "nope.md", "a.md\x00.md"):
+        bad_paths = ["../secret.md", "/etc/passwd", "a.txt", "", "sub/../../secret.md", "community/c.md", "nope.md", "a.md\x00.md"]
+        if self.links:
+            bad_paths.append("link.md")
+        for bad in bad_paths:
             with self.subTest(path=bad), self.assertRaises(DocsError) as e:
                 self.idx.read(bad)
             self.assertEqual(e.exception.status, 400)
