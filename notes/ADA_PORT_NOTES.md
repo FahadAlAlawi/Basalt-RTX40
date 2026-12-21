@@ -1226,3 +1226,13 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   two-staging-slab prefetch pipeline (copy stream + events in spill.cpp): extra slab cost one resident layer and
   measured 5-7% slower on 16 GB CLI tests. Tests after adapter change: adapter/forward/memory_plan/adapter_builtin
   4/4 pass on both packs; gates pass.
+- 2026-12-21 issue #74 (Mistral 5 Nano, v0.3.15: `<unk>` flood on any prompt above ~320 tokens, MTP drafts 0% after long
+  prompts): root cause was the Ada emulation of the MXFP4-weight prompt GEMM (`src/prefill/moe_mxfp8.cu`, `gemm_kernel`,
+  the < sm_100 scale collection). The W4 branch read the four block scales at `bs + sr * kB4Row` (68-byte stride, no pad)
+  while `load_stage` copies each stage row 80 bytes wide (`kB4RowStride`) from a 16-byte aligned-down source, so a block
+  starts at `pad`; the scales were random bytes, up to 2^127, and the first prompt chunk's expert products went inf/NaN
+  (`moe_mxfp8_test`: `FAIL MXFP4 weights`, max_rel=inf). Fixed to `bs + sr * kB4RowStride + pad` like the non-W4 branch;
+  `ue8m0_f` returns 0 for the reserved 0xFF scale as the block-scaled weights path treats it. Only Ada compiles the
+  < sm_100 branch and only mistral5 sets `w_mxfp4`, so no other model was affected. `moe_mxfp8_test` now PASS (MXFP4
+  max_rel 1.19e-7); reproduced on a 4080 16 GB (Mistral-5-Nano-Preview-MXFP4.basalt, 27,829-token prompt): before = `<unk>`
+  flood and acc 0%, after = coherent reply and acc 63%, sweep 500..27k tokens all answer, prefill ~2.2k tok/s.
