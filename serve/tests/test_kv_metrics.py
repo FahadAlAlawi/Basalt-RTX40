@@ -402,23 +402,24 @@ class EngineProcess(unittest.TestCase):
             script.write_text(FAKE, encoding="utf-8")
             real = subprocess.Popen
             with mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script)], **kw)):
-                engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
-                self.addCleanup(engine.close)
-                stamps = {}
-                before = time.time()
-                self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
-                                  if t is not None], [65])
-                self.assertGreaterEqual(stamps["admitted"], before)
-                first = stamps["admitted"]
-                list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
-                self.assertEqual(stamps["admitted"], first)           # a later pass keeps the first read
-                deadline = time.monotonic() + 5
-                while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                self.assertEqual(engine.info["preemptions"], 1)
-                took = engine.preempts.seconds()
-                self.assertGreater(took, 0)
-                self.assertEqual(engine.preempts.seconds(), took)    # nothing preempted now: it stays
+                # close the engine inside the temporary directory: on Windows an open engine.log cannot be unlinked
+                # (WinError 32), and an addCleanup would run after the directory was already removed
+                with contextlib.closing(ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))) as engine:
+                    stamps = {}
+                    before = time.time()
+                    self.assertEqual([t for t in engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps)
+                                      if t is not None], [65])
+                    self.assertGreaterEqual(stamps["admitted"], before)
+                    first = stamps["admitted"]
+                    list(engine.generate([1, 2, 3], 4, {}, threading.Event(), stamps=stamps))
+                    self.assertEqual(stamps["admitted"], first)       # a later pass keeps the first read
+                    deadline = time.monotonic() + 5
+                    while engine.info.get("preempted") != 0 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(engine.info["preemptions"], 1)
+                    took = engine.preempts.seconds()
+                    self.assertGreater(took, 0)
+                    self.assertEqual(engine.preempts.seconds(), took) # nothing preempted now: it stays
 
 
 if __name__ == "__main__":
