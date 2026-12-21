@@ -46,28 +46,32 @@ RTX 40-Series hardware.
 
 ## Performance
 
-The following results are from the **Basalt-RTX40 v0.3.13** release,
+The following results are from the **Basalt-RTX40 v0.3.16** release,
 measured on an NVIDIA GeForce RTX 4080 16 GB.
 
 ### Latest release benchmark
 
 | Model / Pack | Prefill 32K (tok/s) | Decode: Conversation (tok/s) |
 |:-------------|--------------------:|-----------------------------:|
-| [Qwen4-35B-A3B NVFP4](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-NVFP4.basalt) (int8 KV) | 11,960.9 | 190.3 |
-| [Qwen4-35B-A3B MXFP8](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-MXFP8.basalt) (int8 KV) | 10,469.1 | 162.0 |
-| [Inkling 2 Mini](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40/blob/main/Inkling-2-Mini-NVFP4-MX8.basalt) (fp8 KV) | 4,910.4 | 172.4 |
-| Swift Qwen3.8-Flash-Next IQ3_S (int8 KV) | 4,636.6 | 96.9 |
-| [Qwen3.8-Flash-Next UD IQ3_XXS](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40/blob/main/Qwen3.8-FN-UD-IQ3_XXS.basalt) (int8 KV) | 4,597.5 | 82.9 |
-| [Gemma 4 26B A4B](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40/blob/main/Gemma-4-26B-A4B-it-NVFP4-F8.basalt) (fp8 KV) | 1,872.5 | 205.1 |
+| Swift-Qwen4-35B-A3B NVFP4 (int8 KV) | 11,999.6 | 271.7 |
+| [Qwen4-35B-A3B NVFP4](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-NVFP4.basalt) (int8 KV) | 11,995.3 | 198.8 |
+| Qwen4-35B-A3B GSQ-RCO-IQ3_S (int8 KV, MTP) | 10,986.8 | 284.2 |
+| [Qwen4-35B-A3B MXFP8](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-MXFP8.basalt) (int8 KV) | 10,144.0 | 158.6 |
+| [Inkling 2 Mini](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40/blob/main/Inkling-2-Mini-NVFP4-MX8.basalt) (fp8 KV) | 4,756.3 | 164.4 |
+| [Qwen3.8-Flash-Next UD IQ3_XXS](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40/blob/main/Qwen3.8-FN-UD-IQ3_XXS.basalt) (int8 KV) | 4,615.4 | 86.5 |
+| Swift Qwen3.8-Flash-Next IQ3_S (int8 KV) | 4,471.8 | 95.7 |
+| [Mistral 5 Nano Preview MXFP4](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40) (fp8 KV) | 2,416.1 | 86.5 |
+| [Muse Glimmer 1.5 30B IQ3_S](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) (nvfp4 KV, spec 8) | 1,973.9 | 60.4 |
+| [Gemma 4 26B A4B](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40/blob/main/Gemma-4-26B-A4B-it-NVFP4-F8.basalt) (fp8 KV) | 1,850.6 | 203.4 |
 
-<sub>Warm/steady-state top speeds using the v0.3.13 binaries on an RTX
+<sub>Warm/steady-state top speeds using the v0.3.16 binaries on an RTX
 4080 16 GB; the cold startup pass is excluded. Results depend on the
 model pack, quantization, KV format, context length and hardware
 configuration. See the
-<a href="https://github.com/FahadAlAlawi/Basalt-RTX40/releases/tag/Basalt-RTX40-v0.3.13">v0.3.13
+<a href="https://github.com/FahadAlAlawi/Basalt-RTX40/releases/tag/Basalt-RTX40-v0.3.16">v0.3.16
 release notes</a> for the full benchmark methodology and results.</sub>
 
-### Qwen4-35B-A3B KV cache benchmark (v0.3.13)
+### Qwen4-35B-A3B KV cache benchmark (v0.3.16)
 
 Measured on the same RTX 4080 16 GB with the Qwen4-35B-A3B NVFP4 pack,
 262,144 context. Rows are sorted by KV cache VRAM at 256K, highest to
@@ -75,12 +79,12 @@ lowest.
 
 | KV format | KV cache VRAM at 256K | Prefill 8K / 16K / 32K tok/s | Decode conv / struct / prose tok/s |
 |:----------|----------------------:|-----------------------------:|-----------------------------------:|
-| `fp16` | 5.44 GiB | 11,242 / 11,810 / 11,767 | 206.6 / 516.5 / 171.1 |
-| `int8` | 3.01 GiB | 11,152 / 12,014 / 11,961 | 190.3 / 517.3 / 162.8 |
-| `k8v5` | 2.71 GiB | 10,682 / 11,678 / 11,758 | 207.7 / 508.8 / 166.1 |
-| `k8v4` | 2.44 GiB | 10,933 / 11,997 / 12,091 | 205.4 / 503.4 / 172.9 |
-| `nvfp4` | 1.85 GiB | 10,723 / 11,810 / 11,901 | 215.3 / 522.8 / 164.0 |
-| `q4_0` | 1.85 GiB | 10,891 / 11,963 / 12,069 | 187.8 / 509.6 / 172.2 |
+| `fp16` | 5.29 GiB | 8,093 / 11,781 / 11,760 | 200.4 / 503.6 / 176.9 |
+| `int8` | 2.90 GiB | 8,061 / 12,019 / 11,984 | 210.8 / 516.0 / 172.5 |
+| `k8v5` | 2.60 GiB | 7,805 / 11,649 / 11,794 | 197.0 / 500.8 / 170.1 |
+| `k8v4` | 2.33 GiB | 7,820 / 11,989 / 12,128 | 208.6 / 497.8 / 162.8 |
+| `nvfp4` | 1.75 GiB | 7,848 / 11,890 / 12,017 | 209.2 / 516.9 / 170.9 |
+| `q4_0` | 1.75 GiB | 7,925 / 11,950 / 12,111 | 203.5 / 510.2 / 170.2 |
 
 ### Benchmark hardware
 
@@ -88,7 +92,7 @@ lowest.
 - **CPU:** Intel Core i9-14900K
 - **RAM:** 64 GB DDR5
 - **OS:** Windows 11
-- **Build:** Basalt-RTX40 v0.3.13
+- **Build:** Basalt-RTX40 v0.3.16
 
 > Benchmark results are measurements from one hardware configuration.
 > They are not guaranteed performance figures for every RTX 40-Series
@@ -252,9 +256,9 @@ particular, `k8v5` does not support `--kv-resident`; `k8v4` has separate
 resident and streamed behavior.
 
 For KV format compatibility details, see the [Qwen4-35B-A3B
-guide](docs/models/qwen4-35b-a3b.md). For v0.3.13 speed, memory use and
-quality, see the [v0.3.13 release
-notes](https://github.com/FahadAlAlawi/Basalt-RTX40/releases/tag/Basalt-RTX40-v0.3.13).
+guide](docs/models/qwen4-35b-a3b.md). For v0.3.16 speed, memory use and
+quality, see the [v0.3.16 release
+notes](https://github.com/FahadAlAlawi/Basalt-RTX40/releases/tag/Basalt-RTX40-v0.3.16).
 
 ------------------------------------------------------------------------
 
@@ -280,7 +284,7 @@ Refer to each source for pack availability and licensing.
 | [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K | text, image, video | `Qwen3.8-FN-NVFP4-DQ6_K`, `Qwen3.8-FN-UD-IQ3_XXS` | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40) |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | text, image | `DeepSeek-V4.1-Flash-1214-UD-IQ1_M`, `DeepSeek-V4.1-Flash-1214-01` + `-02` | [Hugging Face](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40) |
 | [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | text, image, video | `Qwen3.8-27B-QUASAR-NVFP4` | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | text, image, video | `Qwen4-35B-A3B-NVFP4`, `Qwen4-35B-A3B-MXFP8` | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | text, image, video | `Qwen4-35B-A3B-NVFP4`, `Qwen4-35B-A3B-MXFP8`, `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40), [GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
 | [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | text, image, video | `Qwen3.6-35B-A3B-NVFP4` | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) |
 | [Hy4-flash](docs/models/hy4-flash.md) | 1M | text, image | `Hy4-flash-NVFP4` | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) |
 | [Inkling 2 Mini](docs/models/inkling2.md) | 1M | text, image | `Inkling-2-Mini-NVFP4-MX8` | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt), [RTX40 build](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40) |
