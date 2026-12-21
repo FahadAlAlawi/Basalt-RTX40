@@ -1267,4 +1267,5 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   Verification at commit: arch-89 build OK; CPU ctest 100% (209, 2 skip); pytest 3549 passed / 98 skipped / 0 fail;
   gates clean (file-lines, flags, platform/stderr/cu-includes); smokes: Mistral 5 MXFP4 375-token prompt coherent,
   no <unk>, 37/99 drafts accepted, 78.7 tok/s; Muse Glimmer combo (drafter on) coherent, 29/79 accepted, 78.3 tok/s,
-  plain pack 49.5 tok/s; GPU ctest 253 (rerun after the moe_mxfp8 CM fix): see below.
+  plain pack 49.5 tok/s; GPU ctest 253: 227 pass / 26 skip / 0 fail (2055 s, only the tiny-screen/mid-chain/mx8/fp4-TMA
+  skips; all 12 upstream tests touched here pass; moe_mxfp8_test and mistral5_sdsa_parity included).
