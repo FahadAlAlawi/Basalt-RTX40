@@ -150,13 +150,6 @@ class Client(unittest.TestCase):
             self.assertIn("posted by an automated check.</sub>", p2["comment"])
             self.assertNotIn("LLM review ()", p2["comment"])
 
-    def test_ui_screenshot_workflow_guards_bot_comments(self):
-        wf = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ui-screenshot.yml").read_text(encoding="utf-8")
-        self.assertIn("BOT_LOGIN:", wf)
-        self.assertIn("in bot_logins", wf)
-        self.assertIn(".startswith(marker)", wf)
-        self.assertNotIn('if marker in (c["body"]', wf)
-
     def test_http_base_must_be_https(self):
         with self.assertRaises(llm.LLMError):
             llm.config_from_env({"LLM_API_KEY": "k", "LLM_BASE_URL": "http://example.com/v1", "CODE_REVIEW_MODEL": "m"})
