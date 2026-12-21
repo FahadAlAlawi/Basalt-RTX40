@@ -4,6 +4,7 @@
 #include "help.hpp"
 #include "serve.hpp"
 
+#include "basalt_git.h"
 #include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
