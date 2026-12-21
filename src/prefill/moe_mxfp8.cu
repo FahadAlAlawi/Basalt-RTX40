@@ -100,7 +100,7 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], unsigned a0, unsigned a1,
 // a UE8M0 byte's power of two (0xFF, NaN in the format, reads as 0 as the block-scaled mma's weights take it)
 [[maybe_unused]] __device__ __forceinline__ float ue8m0_f(unsigned u) {
     u &= 255u;
-    if (u == 255u) u = 0u;
+    if (u == 255u) return 0.0f;
     return u ? __uint_as_float(u << 23) : __uint_as_float(0x00400000u);
 }
 template <bool BF4 = false>
@@ -472,7 +472,11 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     for (int cc = 0; cc < 2; ++cc) {
                         const int sr = b_tile_row<SWIGLU>(warp_n, r) + 2 * tig + cc;
                         if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
-                            const uint8_t* p = bs + sr * kB4Row;
+                            // The stage row is kB4RowStride wide and an aligned-down copy: the block starts at pad.
+                            const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes +
+                                                 (size_t) kt * kB4Row;
+                            const int bpad = (int) (reinterpret_cast<uintptr_t>(src) & 15u);
+                            const uint8_t* p = bs + sr * kB4RowStride + bpad;
                             sb_w[r][cc] = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
                                           (unsigned) p[3 * kB4Block] << 24;
                         } else {
