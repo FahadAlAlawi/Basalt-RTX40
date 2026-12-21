@@ -13,6 +13,10 @@
 
 namespace basalt::prefill::mxfp8 {
 
+/// Whether this build's device can run the block-scaled FP8 mma `dense` uses (compute capability 10.x / 12.x).
+/// False on Ada (8.9): every *_fits predicate refuses and the callers keep their moe_mxfp8 / MMQ path.
+bool dense_supported();
+
 /// One weight of a dense product: block_mxfp8 rows [rows][cols / 128] (16-byte aligned; rows a multiple of 128), its
 /// output rows dst[t * ld_dst + r] (ld_dst even, >= rows), FP32 or (bf16) BF16.
 struct DenseOut {

@@ -188,9 +188,9 @@ struct DraftOps {
         c.n = 3;
         run(c, a, R);
     }
-    void swiglu(int l, const float*, const void* a, float*, int R) {
+    void swiglu(int l, const float*, const void* a, float* h, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
-        if (L.gate.native) return native_glu(L.gate, L.up, a, nullptr, h, R, s);
+        if (L.gate.native) return native_glu(L.gate, L.up, a, hbuf, h, R, s);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;

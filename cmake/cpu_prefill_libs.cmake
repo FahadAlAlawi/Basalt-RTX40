@@ -251,10 +251,17 @@ add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu)
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES 120a-real)
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC prefill_fp4_dense mmq ${_gpu_runtime_target})
-add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu src/prefill/mx8_dense.cu)
+add_library(prefill_mx8_dense STATIC src/prefill/mx8_dense.cu)
+# The dense MXFP8 kernels are the block-scaled FP8 mma (sm_100a/120a, unguarded PTX): built for 120a only, never
+# reached on Ada: dense_supported() is false in this fork, so dense_fits / dense_paired_* / dense_relu2_fits all
+# refuse and every caller keeps its MMQ / moe_mxfp8 fallback (the pre-sync path).
+set_target_properties(prefill_mx8_dense PROPERTIES CUDA_ARCHITECTURES 120a-real)
+target_include_directories(prefill_mx8_dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(prefill_mx8_dense PUBLIC core ${_gpu_runtime_target})
+add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)
 set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
+target_link_libraries(prefill_mxfp8 PUBLIC core prefill_mx8_dense ${_gpu_runtime_target})
 # MMQ's MXFP8 products run on this GEMM
 target_link_libraries(mmq PUBLIC prefill_mxfp8)
 if(BUILD_TESTING)

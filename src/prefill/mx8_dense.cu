@@ -487,7 +487,15 @@ int l2_bytes() {
 
 }  // namespace
 
+bool dense_supported() {
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess)
+        return false;
+    return major >= 10;
+}
+
 bool dense_fits(int64_t cols, const DenseOut* outs, int n) {
+    if (!dense_supported()) return false;   // Ada: the block-scaled mma kernels are not runnable
     if (n < 1 || n > kDenseMaxOut || cols <= 0 || cols % 512 != 0) return false;   // the row pitch a multiple of 16 bytes
     for (int i = 0; i < n; ++i) {
         const DenseOut& o = outs[i];
@@ -499,6 +507,7 @@ bool dense_fits(int64_t cols, const DenseOut* outs, int n) {
 }
 
 bool dense_paired_shape_fits(int64_t cols, int64_t rows, const void* w) {
+    if (!dense_supported()) return false;   // Ada keeps the unpaired layout; pack_paired_downs skips
     return cols > 0 && cols % 128 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0;
 }
 
@@ -508,6 +517,7 @@ bool dense_paired_fits(int64_t cols, const DenseOut& o) {
 }
 
 bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out_mxfp8) {
+    if (!dense_supported()) return false;
     return cols > 0 && cols % 512 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0 &&
            ((uintptr_t) out_mxfp8 & 15) == 0;
 }

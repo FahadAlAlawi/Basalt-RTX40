@@ -770,6 +770,10 @@ int main(int argc, char** argv) {
         std::printf("mx8_dense_test: no CUDA device, skipped\n");
         return 77;
     }
+    if (!mx::dense_supported()) {
+        std::printf("mx8_dense_test: device has no block-scaled FP8 mma (Ada), skipped\n");
+        return 77;
+    }
     const bool bench_full = argc > 1 && std::string(argv[1]) == "--bench";
     const int fails = run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full);
     if (!bench_full) std::printf("mx8_dense_test: %s\n", fails == 0 ? "all bitwise equal" : "FAILED");

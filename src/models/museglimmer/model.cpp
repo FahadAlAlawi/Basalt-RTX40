@@ -461,7 +461,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             const uint64_t spare0 = (uint64_t) res0.mib * kMiB + vision_room(pack_, req.vision, has_draft0);
             const uint64_t n_sess0 = (uint64_t) std::max(req.sessions, 1);
             const uint64_t need0 = packed_card_weight_bytes(pack_, req, want) + shared_bytes(g, want, kv_, (int) n_sess0, has_draft0, pack_.has_stq, kRows, kSharedSlack) + spare0 +
-                                   kSessionOwn + conv_bytes(g, want, kv_, has_draft0);
+                                   kSessionOwn + conv_bytes(g, want, kv_, has_draft0, kRows);
             if (need0 > (uint64_t) free_b0) map_embd_host = true;
         }
     }
@@ -513,7 +513,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
         const uint64_t n_sess_l = (uint64_t) std::max(req.sessions, 1);
         const uint64_t conv_l = shared_bytes(g, want, kv_, (int) n_sess_l, has_drafter(), pack_.has_stq, kRows, shared_slack) + (uint64_t) res_l.mib * kMiB +
-                                vision_room(pack_, req.vision, has_drafter()) + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+                                vision_room(pack_, req.vision, has_drafter()) + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), kRows);
         const uint64_t slab_alloc = g.native ? nslab.slab_bytes : core::cuda_malloc_bytes(slab.slab_bytes);
         if ((uint64_t) g.n_layers * slab_alloc + conv_l > (uint64_t) free_l) {
             const uint64_t margin = 16 * kMiB;   // the layers' norms and scales load on the card beside their slabs
@@ -668,7 +668,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const int rows = verify_rows(pack_, req, false);
+    const int rows = museglimmer::verify_rows(pack_, req, false);
     const uint64_t one_conv =
         shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, rows, shared_slack) + spare + vision_extra +
         kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), rows);
@@ -859,7 +859,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, rows);
+    uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, rows);
     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
     uint64_t need = shared + c.reserve + conv;
     if (!g.native && !pack.has_stq && c.weights + need > c.free) {
