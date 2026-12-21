@@ -543,7 +543,11 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                     for (int cc = 0; cc < 2; ++cc) {
                         const int sr = b_tile_row<SWIGLU>(warp_n, r) + 2 * tig + cc;
-                        if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
+                        if constexpr (CM) {   // staged tile: the row's four scales at p[0..3], in MMA order
+                            const int sr2 = b_tile_row<SWIGLU>(warp_n, r) + 2 * tig + cc;
+                            const uint8_t* p = bs + sr2 * kB4CmRowStride;
+                            sb_w[r][cc] = (unsigned) p[0] | (unsigned) p[1] << 8 | (unsigned) p[2] << 16 | (unsigned) p[3] << 24;
+                        } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
                             // The stage row is kB4RowStride wide and an aligned-down copy: the block starts at pad.
                             const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes +
                                                  (size_t) kt * kB4Row;

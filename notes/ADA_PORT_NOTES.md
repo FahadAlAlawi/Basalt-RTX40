@@ -1260,3 +1260,11 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   gates them on tc_attention() (device cc >= 12): mc_rows fp64 bound 6e-3 (vs 5e-3 TC) and Fp8 stress max_rel <= bf_rel*1.05
   and < 8e-2 (vs 3e-2 TC), with a comment naming the cause. plan() need0/conv_l in museglimmer model.cpp use
   verify_rows width like plan(), fixing a ~100 MiB underestimate on 16 GB tight-fit loads.
+  moe_mxfp8.cu (c415c3a72 column-major MXFP4 W_down): the < sm_100 Ada scale-word loop ignored CM and read the
+  row-major source rows; added the CM branch reading the staged tile's four scale bytes (bs + row*kB4CmRowStride, bytes
+  0..3 in MMA K-block order) for the lane's two rows, matching the tensor-core path's cm_store. moe_mxfp8_test now passes
+  including the 33 column-major products (MXFP4 MAX_REL numbers unchanged at 1.19e-7).
+  Verification at commit: arch-89 build OK; CPU ctest 100% (209, 2 skip); pytest 3549 passed / 98 skipped / 0 fail;
+  gates clean (file-lines, flags, platform/stderr/cu-includes); smokes: Mistral 5 MXFP4 375-token prompt coherent,
+  no <unk>, 37/99 drafts accepted, 78.7 tok/s; Muse Glimmer combo (drafter on) coherent, 29/79 accepted, 78.3 tok/s,
+  plain pack 49.5 tok/s; GPU ctest 253 (rerun after the moe_mxfp8 CM fix): see below.
