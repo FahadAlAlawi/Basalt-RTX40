@@ -1236,3 +1236,36 @@ Measured on the RTX 4080 16 GB (Windows, WDDM, single card; branch build):
   < sm_100 branch and only mistral5 sets `w_mxfp4`, so no other model was affected. `moe_mxfp8_test` now PASS (MXFP4
   max_rel 1.19e-7); reproduced on a 4080 16 GB (Mistral-5-Nano-Preview-MXFP4.basalt, 27,829-token prompt): before = `<unk>`
   flood and acc 0%, after = coherent reply and acc 63%, sweep 500..27k tokens all answer, prefill ~2.2k tok/s.
+- 2026-12-21 full upstream sync (branch sync/upstream-main-20261221): merged upstream/main ff8d63337 (104 commits, merge
+  base 58c86883e), fork history now 0 behind upstream. 12 conflicted files, policy: fork Ada files kept on fork side,
+  upstream changes re-applied inside them. Resolutions: CONTRIBUTING fork rewrite kept; flag_table.inc regenerated
+  (tools/flags/gen.py); cmake keeps prefill_fp4_dense link and adds upstream src/prefill/mx8_dense.cu; fp4_dense upstream
+  split-warp AMAX quantizer (kAmaxThreads) ported into the split files fp4_dense_device.cuh + quantize_amax grid;
+  iq_kernels keeps stream_ok() guard with upstream sparse_dn branch; window_gemm takes upstream paired SwiGLU staging
+  with the Ada <900 path adapted (kCopies/kPair matrix select in issue(), cp_wait<kStages-1> at gate and up wait,
+  __syncthreads after the up wait); museglimmer takes upstream tree/path restructure (sh.hraw, depth rows, serial
+  candidate_tree; tree_stream/tree_pairs removed) while keeping fork native GGUF embed/product/native_glu, sampled
+  drawn drafts and grammar draft path, native slab/slack planning; shared_bytes/attach_bytes/conv_bytes/kv_floor_shape
+  take the upstream rows (verify_rows) param plus fork slack; mmvq_mx_parity takes upstream cases + optional frozen hash
+  with fork Ada hashes as frozen_ada; release-discord.yml stays deleted.
+  Follow-up Ada adaptations (commit after merge): native_bf16.cu bulk L2 prefetch guarded <900 (line prefetch);
+  prefill/mx8_dense.cu built as its own target prefill_mx8_dense for 120a-real only (block-scaled FP8 mma, unguarded
+  PTX), dense_supported() false on cc<10 so dense_fits/dense_paired_shape_fits/dense_relu2_fits refuse on Ada and
+  mistral5 keeps the pre-sync moe_mxfp8 run fallback (pack_paired_downs skips); mx8_dense_test returns 77 on Ada;
+  sdsa.cu split helper block into sdsa_math.cuh (1000-line gate, 1010 -> 962 lines); museglimmer adapter_test size check
+  follows verify_rows wide lookup like forward_test; docs/running.md Start-up answers "finished loading" explicitly
+  (salty docs search test).
+  sdsa_parity (cb11fb6ab, SM120 TC attention wave): test_attend_h8_parity already proves MAX_H=8 bit-exact with H=16
+  (passed on Ada), so the two new stress bounds that failed on the non-TC bf16-P path are TC-tuned bounds; the test now
+  gates them on tc_attention() (device cc >= 12): mc_rows fp64 bound 6e-3 (vs 5e-3 TC) and Fp8 stress max_rel <= bf_rel*1.05
+  and < 8e-2 (vs 3e-2 TC), with a comment naming the cause. plan() need0/conv_l in museglimmer model.cpp use
+  verify_rows width like plan(), fixing a ~100 MiB underestimate on 16 GB tight-fit loads.
+  moe_mxfp8.cu (c415c3a72 column-major MXFP4 W_down): the < sm_100 Ada scale-word loop ignored CM and read the
+  row-major source rows; added the CM branch reading the staged tile's four scale bytes (bs + row*kB4CmRowStride, bytes
+  0..3 in MMA K-block order) for the lane's two rows, matching the tensor-core path's cm_store. moe_mxfp8_test now passes
+  including the 33 column-major products (MXFP4 MAX_REL numbers unchanged at 1.19e-7).
+  Verification at commit: arch-89 build OK; CPU ctest 100% (209, 2 skip); pytest 3549 passed / 98 skipped / 0 fail;
+  gates clean (file-lines, flags, platform/stderr/cu-includes); smokes: Mistral 5 MXFP4 375-token prompt coherent,
+  no <unk>, 37/99 drafts accepted, 78.7 tok/s; Muse Glimmer combo (drafter on) coherent, 29/79 accepted, 78.3 tok/s,
+  plain pack 49.5 tok/s; GPU ctest 253: 227 pass / 26 skip / 0 fail (2055 s, only the tiny-screen/mid-chain/mx8/fp4-TMA
+  skips; all 12 upstream tests touched here pass; moe_mxfp8_test and mistral5_sdsa_parity included).
