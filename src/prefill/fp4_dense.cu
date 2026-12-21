@@ -255,7 +255,8 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    constexpr int per_block = 256 / kAmaxThreads;
+    const unsigned grid = (unsigned) ((padded(rows) + per_block - 1) / per_block);
     quantize_kernel<false, true, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
                                                                           static_cast<float*>(nullptr), rowmax);
     ck(cudaGetLastError(), "quantize_amax");
