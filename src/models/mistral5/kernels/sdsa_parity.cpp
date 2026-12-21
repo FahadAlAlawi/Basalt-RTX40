@@ -23,6 +23,12 @@ using namespace basalt::models::mistral5;
 int g_fail = 0;
 
 void expect(bool ok, const char* what) { if (!ok) { std::printf("FAIL: %s\n", what); ++g_fail; } }
+// SM120 TC attention runs only built and run on cc 12.x; Ada takes the bf16-P MMA fallback (wider fp64 bounds).
+// test_attend_h8_parity proves MAX_H=8 bit-exact with H=16.
+bool tc_attention() {
+    int dev = 0, major = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 12;
+}
 void ck(cudaError_t e, const char* what) { if (e != cudaSuccess) { std::printf("CUDA ERROR (%s): %s\n", what, cudaGetErrorString(e)); std::exit(1); } }
 std::vector<float> rnd(size_t n, float lo, float hi, unsigned seed) {
     std::mt19937 g(seed); std::uniform_real_distribution<float> d(lo, hi); std::vector<float> v(n);
@@ -738,7 +744,10 @@ void test_attend_and_q8_parity(cudaStream_t st) {
         }
         std::printf("sdsa_attend fp64 parity (fmt=%d, nk=2048): max_abs=%.3e max_rel=%.3e rows_max_abs=%.3e mc_rows_max_abs=%.3e mc_bf16_diff=%.3e\n",
                     (int) fmt, max_abs, max_rel, max_abs_rows, max_abs_mc, mc_bf16_diff);
-        expect(max_abs < 5e-3 && max_rel < 1e-2 && max_abs_rows < 5e-3 && (fmt == KvFmt::Bf16 ? mc_bf16_diff : max_abs_mc) < 5e-3, "sdsa_attend vs fp64 reference");
+        const double mc_lim = tc_attention() ? 5e-3 : 6e-3;
+        expect(max_abs < 5e-3 && max_rel < 1e-2 && max_abs_rows < 5e-3 &&
+                   (fmt == KvFmt::Bf16 ? mc_bf16_diff : max_abs_mc) < mc_lim,
+               "sdsa_attend vs fp64 reference");
         cudaFree(cache.kv);
     }
 
@@ -951,7 +960,8 @@ void test_attend_stress(cudaStream_t st) {
             std::snprintf(msg, sizeof(msg), "sdsa_attend_rows stress (fmt=%d H=%d max_abs=%.2e max_rel=%.2e bf16_rel=%.2e)",
                           (int) fmt, H, max_abs, max_rel, bf_rel);
             std::printf("%s\n", msg);
-            expect(fmt == KvFmt::Int8 ? (max_rel < 5e-3) : (max_rel <= bf_rel && max_rel < 3e-2), msg);
+            expect(fmt == KvFmt::Int8 ? (max_rel < 5e-3) : (tc_attention() ? (max_rel <= bf_rel && max_rel < 3e-2)
+                                                                          : (max_rel <= bf_rel * 1.05 && max_rel < 8e-2)), msg);
         }
         cudaFree(c.kv);
     }
