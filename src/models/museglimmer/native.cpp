@@ -22,8 +22,9 @@ void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, floa
 bool MuseGlimmerModel::mat_native_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                               Mat& m, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != 21 || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
-        t->bytes != rows * bk::iq_row_bytes(21, K)) {
+    const int type = t ? t->type : 0;
+    if (!t || !bk::embed_type_supported(type) || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != (uint64_t) rows * bk::iq_row_bytes(type, K)) {
         err = name + ": invalid native embedding matrix";
         return false;
     }
@@ -45,7 +46,7 @@ bool MuseGlimmerModel::mat_native_host_mapped(const std::string& name, int64_t r
     it.host = static_cast<uint8_t*>(hp);
     it.dev = nullptr;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(dp), nullptr, rows, K, 21, &native_};
+    m = {static_cast<const uint8_t*>(dp), nullptr, rows, K, type, &native_};
     host_weight_bytes_ += t->bytes;
     return true;
 }
@@ -64,8 +65,8 @@ void native_product(const Mat& m, const void* bf16, float* y, int64_t ld, int ro
     for (int i = 0; i < rows; i += 8) {
         const auto* q = static_cast<const uint8_t*>(b.q8) + i * (K / 32) * 36;
         const int n = std::min(rows - i, 8);
-        if (m.type == 21) bk::iq_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
-        else bk::native_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
+        if (bk::native_mmvq_supported(m.type)) bk::native_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
+        else bk::iq_mmvq(m.type, m.w, q, dst + i * N, K, N, n, st);
     }
     if (dst != y && cudaMemcpy2DAsync(y, ld * sizeof(float), dst, N * sizeof(float), N * sizeof(float), rows,
                                      cudaMemcpyDeviceToDevice, st) != cudaSuccess)

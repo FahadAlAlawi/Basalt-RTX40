@@ -50,12 +50,42 @@ class NativeLayouts(unittest.TestCase):
         for tensors, draft, msg in [
             ([head], False, "missing tensor"),
             ([head, head], False, "duplicate tensor"),
-            ([tensor("output.weight", 21, 6656, 202048)], False, "unexpected"),
+            ([tensor("output.weight", 15, 6656, 202048)], False, "unexpected"),
             ([tensor("fc.weight", 12, 6656, 33280)], True, "unexpected"),
             ([tensor("fc.weight", 21, 33280, 6656)], True, "unexpected"),
+            ([tensor("selector_hidden.weight", 15, 6656, 256)], True, "unexpected"),
         ]:
             with self.subTest(tensors=tensors), self.assertRaisesRegex(ValueError, msg):
                 mg.check_tensors(SimpleNamespace(tensors=tensors), draft)
+
+    def test_mixed_gsq_types_and_quantized_drafter_are_accepted(self):
+        def tensor(name, typ, *shape):
+            return SimpleNamespace(name=name, type_id=typ, shape=shape)
+
+        h, f, v = 6656, 19968, 202048
+        layers = {"attn_q.weight": (11, h, 4096), "attn_k.weight": (8, h, 256), "attn_v.weight": (8, h, 256),
+                  "attn_output.weight": (18, 4096, h), "ffn_gate.weight": (10, h, f), "ffn_up.weight": (16, h, f),
+                  "ffn_down.weight": (19, f, h), "attn_norm.weight": (0, h), "ffn_norm.weight": (0, h),
+                  "attn_q_norm.weight": (0, 128), "attn_k_norm.weight": (0, 128), "attn_gate.weight": (23, h, 4096),
+                  "post_attention_norm.weight": (0, h), "post_ffw_norm.weight": (0, h)}
+        tensors = [tensor("output.weight", 23, h, v), tensor("output_norm.weight", 0, h),
+                   tensor("token_embd.weight", 30, h, v)]
+        tensors += [tensor(f"blk.{i}.{k}", t, *s) for i in range(52) for k, (t, *s) in layers.items()]
+        mg.check_tensors(SimpleNamespace(tensors=tensors), False)
+
+        dlayers = {"attn_q.weight": (12, h, 4096), "attn_k.weight": (12, h, 1024), "attn_v.weight": (14, h, 1024),
+                   "attn_output.weight": (12, 4096, h), "ffn_gate.weight": (12, h, f), "ffn_up.weight": (12, h, f),
+                   "ffn_down.weight": (14, f, h), "attn_norm.weight": (0, h), "ffn_norm.weight": (0, h),
+                   "attn_q_norm.weight": (0, 128), "attn_k_norm.weight": (0, 128),
+                   "attn_conv_base": (0, h, 2, 2), "attn_conv_proj.weight": (12, h, 1664),
+                   "ffn_conv_base": (0, h, 2, 2), "ffn_conv_proj.weight": (12, h, 1664)}
+        dtensors = [tensor("enc.output_norm.weight", 0, h, 1, 1, 1), tensor("fc.weight", 12, 5 * h, h, 1, 1),
+                    tensor("output_norm.weight", 0, h, 1, 1, 1),
+                    tensor("selector_hidden.weight", 12, h, 256, 1, 1),
+                    tensor("selector_predecessor.weight", 12, 256, v, 1, 1),
+                    tensor("selector_successor.weight", 12, 256, v, 1, 1)]
+        dtensors += [tensor(f"blk.{i}.{k}", t, *s) for i in range(5) for k, (t, *s) in dlayers.items()]
+        mg.check_tensors(SimpleNamespace(tensors=dtensors), True)
 
     def test_verify(self):
         path = str(self.path.with_suffix(".basalt"))

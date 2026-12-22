@@ -83,6 +83,10 @@ private:
     std::unique_ptr<prefill::mmq::Context> mmq_;
     float *native_x_ = nullptr, *gate_ = nullptr, *up_ = nullptr;
     void* q8_ = nullptr;
+    int q8_type_ = -1;                 // the weight type and input q8_ was last quantized for
+    const float* q8_src_ = nullptr;
+    int q8_rows_ = 0;
+    int64_t q8_K_ = 0;
     void quant_product(const Mat& w, const float* x, float* y, int64_t ld, int rows, cudaStream_t st);
     void* base_ = nullptr;
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
