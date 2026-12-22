@@ -3,9 +3,6 @@
 Where Flash-Next rounds and what each rounding costs. Guide: [Flash-Next](../models/qwen38-flash-next.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
-Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as the peer expert tier, 128 GB of system RAM. Each number names its
-build. Geometry: 2560 hidden, 4 hyper-connection streams, 48 layers (36 GDN, 12 QSA), 512 experts, top-10.
-
 ## Summary
 
 - **Drafting does not change output** unless `--relaxed-drafting` is set. With the tiers pinned, 275 of 275 greedy prompts gave
@@ -72,15 +69,6 @@ Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens)
 
 Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):
 
-| Measurement | Result |
-|---|---|
-| FP4 tensor cores vs MMQ, 2,049-token prompts, 24 chunks | KLD 0.0455 against 0.0437 (+0.0018 [+0.0002, +0.0035]); top-1 -0.19 points |
-| FP4 vs MMQ, 8,193-token prompts, 6 chunks | KLD +0.0008 [-0.0015, +0.0030]; not resolved at 6 chunks |
-| FP4 vs MMQ speed, 400 W + 180 W, cold | MMQ 17 to 19% slower: 16K 6,456 against 7,807 tok/s; 64K 8,201 against 10,126 tok/s |
-| CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
-| Fused int8 kernels for every format of a native pack, against the earlier kernels (GSQ-RCO IQ3_XXS, RTX 5080, 360 W; wikitext-2 KLD against llama.cpp on the same GGUF, 4 chunks of 16,384, 8,192 prefilled, paired) | KLD +0.00003 [-0.00032, +0.00035]; top-1 -0.09 points [-0.27, +0.12]; within noise |
-| K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
-
 ## QAD checkpoint
 
 The [QAD pack](../model-file/qwen38-flash-next.md#flash-next-qad-pack) keeps the routed experts bit for bit and re-quantizes the checkpoint's
@@ -92,10 +80,6 @@ MXFP8 projections and NVFP4 shared experts to Q6_K. Gate: 100 chunks, 400 W + 18
 | NVFP4 | 3.3076 | 0.0628 | 91.55% | 484 tok/s |
 | QAD | 3.1516 | 0.0833 | 90.49% | 470 tok/s |
 | QAD, Q8_0 dense | 3.1552 | 0.0794 | 90.78% | 469 tok/s |
-
-QAD against NVFP4, paired: dKLD +0.0205 [+0.0175, +0.0236], dNLL -0.048 [-0.055, -0.041]. The Q6_K re-quantization is
-+0.0039 [+0.0025, +0.0053] of that KLD; the rest is the checkpoint, which the distillation made sharper on wikitext and
-further from the BF16 model. On one RTX 5090 decode is the same (355 against 357 tok/s).
 
 ## Candidate expert quantization
 
@@ -176,8 +160,6 @@ means it excludes 0.
 All roundings off at once (BF16 dense, fp32 activations everywhere, fp16 KV, exact math): PPL 3.2866 against 3.2975 default,
 KLD 0.05308 against 0.06213, top-1 92.55% against 91.59%. Removing every rounding lowers KLD by about 0.009 (15%). The Q8_0-dense
 pack alone gives -0.0059 of that. The Q8_0-dense pack is about 7% slower on prose and 3% on struct than the default.
-
-### K8V5 experiment (single RTX 5090, 475 W)
 
 `--kv k8v5` is rotated Q8_0 K plus rotated Q5_1 V (928 bytes per cell). Measured on `Qwen3.8-FN-NVFP4.v2`, 100 wikitext
 chunks of 512 tokens, T 3 verify windows, `--spec 5`, adaptation off, and `--expert-cache 9000` pinned: without a fixed slot

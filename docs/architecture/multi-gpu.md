@@ -35,34 +35,6 @@ JSON line with the cards, mode and shares; it takes the model, so the model's mo
 start before any load. `choose_gpus` checks the cards and `check_gpu_modes` the model's `gpu_modes()`; the shared deal and cut
 (`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its registry name):
 
-```
-gpu "auto": expected a card number like 0, a list like 0,1 (the first is the main card), or all
-gpu 0,1: GPU 0 is listed twice
-gpu-mode "auto": expected peer, split or tensor
-gpu-mode peer: gpu names one card (gpu "0"); a mode needs two or more
-gpu-share: gpu names one card (gpu "0"); shares need two or more
-gpu-mode split: Hy4-flash does not run it; it runs peer
-gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split
-gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5
-gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: ...; use gpu 0
-gpu-mode split: GPU 1 (RTX 5060 Ti) would hold nothing: its share ...
-gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
-```
-
-- The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
-  or an sm_86 or sm_80 card in a `-DPEER_AMPERE=ON` build, and only for a model whose `GpuModes::peer_ada` is true (its peer
-  kernels are among those that build compiles for the older card).
-- The `--vision` sidecar may be an older card too, in a build whose encoder is compiled for it: like the peer, it runs no model
-  layers, so the main card and every split and tensor card stay sm_120.
-- A part that still does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
-  (`gpu-share`, `max-context` or `max-running`). A split cut that already fits is the share of every byte. Without `gpu-share`, one
-  that does not fit moves layers onto a card with room before that. A peer that would hold nothing is refused, with `use gpu 0`.
-- A visible card `gpu` does not name is no error: when `gpu` is unset every model warns once at start, in the CLI, the server and
-  the bench: `GPU 1 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode`.
-- In the config `gpu` and `gpu-share` may be a number, a list or a string; the server forwards `--gpu-mode` and `--gpu-share`
-  beside a `--gpu` narrowed to the chosen cards (`CUDA_VISIBLE_DEVICES` is set to them before any CUDA call, so inside the
-  engine the main card is CUDA device 0).
-
 ### The start line
 
 One line before the load and one after, the same for every model:
@@ -189,24 +161,6 @@ which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `Laye
 and Inkling's `InklingModel` derive both hooks.
 
 Model-specific peer behaviour worth knowing when extending:
-
-- **Flash-Next** takes its prompt stage cuts over layers 2..n and splits a part into stages only while no other slot decodes; a
-  peer takes a prompt chunk's routed-only rows up to `kPeerSlowRows`. `--diag-main-card-bits` makes a stage on another card compute
-  the main card's bits (its cuBLAS algorithms and the main card's SM count in kernel planning) so a peer or split is comparable
-  bitwise against one card.
-- **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
-  (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
-  state on its card.
-- **Muse Glimmer** split: a window runs one graph per card, the fp32 residual and the next layer's bf16 input crossing in
-  mapped page-locked memory, the final-normed rows back to the main card for the head; a prompt chunk or a picture runs each
-  card's prompt path in turn. Its window products plan by the main card's SM count and a later card's prompt products run the
-  main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
-  without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
-  later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
-  there after the main card's own taps, in their order, so the drafts are those of one card.
-- **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
-  prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
-  rows with a pair on the peer go to a second lane whose partial sums come back.
 
 ## Conformance
 

@@ -5,22 +5,6 @@ Method: the [quality suite](quality-suite.md).
 
 ## Summary
 
-- **Pack source & BF16 reference:** The `.basalt` pack converts Baidu's official `baidu/ERNIE-5.5-Flash-Preview` release
-  (native `MXFP4` routed experts + 128×128 blockwise `FP8` dense projections). Baidu also publishes
-  `baidu/ERNIE-5.5-Flash-Preview-BF16` (~560 GB), so a true BF16 quality-suite reference is possible on a machine that fits the ~560 GB BF16 checkpoint.
-- **Routed experts are bit for bit the release's bits.** All 42 MoE layers × 512 experts (top-10 routed + 1 shared) keep the
-  release's MXFP4 E2M1 codes and UE8M0 scales unchanged (`GGML_TYPE_MXFP4 = 39`, 17 bytes per 32 values).
-- **CPU and GPU MXFP4 parity:** The multi-row AVX2 / AVX-VNNI (`vpdpbusd`) CPU MXFP4 kernel is bitwise identical (`memcmp == 0`)
-  to scalar `ggml_vec_dot_mxfp4_q8_0` across `nt = 1..8` (including SiTU-GLU `4.0 / 25.0`), verified by
-  `native_expert_parity --mxfp4`.
-- **HCA Q-RMSNorm:** Every HCA layer (37/43) and every DSpark layer (3/3) applies weightless per-head Q RMSNorm
-  (`head_dim = 512`, `eps = 1e-6`) before interleaved RoPE, matching upstream `vllm`.
-- **KV cache (`--kv fp8` vs. `--kv fp16`):** At `65,536` context on a 16 GB RTX 5070 Ti, `fp8` saves `0.26 GiB` VRAM (+42
-  expert slots on GPU 0); at `262,144` context, `fp8` leaves `3.40 GiB` for the VRAM expert tier (13/512 experts/layer), whereas
-  `fp16` exceeds 16 GB GPU 0 VRAM.
-- **Lossy routing flags:** `--route-tail-skip 9` lifts decode throughput by `+7%` to `+16%` (dropping `3.2%` of all routed
-  entries), `--route-tail-skip 8` by `+18%` to `+27%` (`7.1%` dropped), and `--route-prior 0.05` by `+11%` to `+32%`.
-
 ## Weights
 
 Every conversion rounding is deterministic and runs once in [`checkpoint_ernie55.py`](../../tools/convert/checkpoint_ernie55.py)
@@ -63,8 +47,6 @@ and [`dspark_ernie55_attach.py`](../../tools/convert/dspark_ernie55_attach.py) (
 
 ### Measured VRAM and paired output (`--kv fp8` vs. `--kv fp16`)
 
-Measured on 2× RTX 5070 Ti (16 GB each, `--gpu 0,1 --gpu-mode peer --ram-reserve-mib 24576 --pool-workers 20 --peer-reserve-mib 350`):
-
 | Context | `--kv` | GPU 0 VRAM expert tier | Main-card copies | Notes |
 | --- | --- | ---: | ---: | --- |
 | `65,536` | `fp16` (`--spec 0`) | `4.71 GiB` | `18 / 512` per layer (`756` slots) | `8.50 GiB` dense |
@@ -97,8 +79,6 @@ prompts and DSpark drafting:
 - `--route-tail-skip [R]`: skips uncached RAM experts ranked `R` or lower (`R` in `1..9` out of top-10; bare flag = `9`).
 - `--route-prior [LAMBDA]`: biases GPU-resident experts by `+LAMBDA` during top-10 selection while preserving the router's own
   weights (bare flag = `0.05`).
-
-Measured with `basalt-bench -t conv,struct,prose` on 2× RTX 5070 Ti (`300 W`, `--gpu 0,1 --gpu-mode peer --kv fp8 --ram-reserve-mib 24576 --pool-workers 20 --peer-reserve-mib 350`):
 
 | Setting | `tg conv` | `tg struct` | `tg prose` | CPU lookups | Dropped routed entries |
 | --- | ---: | ---: | ---: | ---: | --- |

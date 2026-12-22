@@ -113,29 +113,13 @@ arguments.
 
 ## Images
 
-`--vision dynamic` ([vision](../running.md#vision---vision)). The picture is resized (aspect kept, bicubic) to the largest
-size of whole 48 x 48 cells within 280 cells, up or down, as the checkpoint's processor does; one token per cell, so a
-picture takes up to 280 tokens. Transparent pixels are laid over white. The encoder's weights are staged in page-locked RAM
-(1.1 GiB) and keep no card memory at rest: the tower's 27 layers stream through two slots of a region (0.35 GiB) that a
-request's pictures borrow from the prompt path's buffers (idle while pictures are read: they are read before the chunk that
-holds them), and the buffers come back when the pictures are read. On an RTX 5090 a request with one fresh picture gives
-its first token in 70 to 120 ms (the region's copy, the encoder and the prompt).
-
 ## Speed
-
-An RTX 5090 at 400 W, `--kv fp8`, drafting on, one slot, vision on for the 26B A4B and the 31B, the second of two runs of
-three chat requests (thinking off: an explanation at temperature 0.6, a JSON list at 0 and an essay at 0.6) and a 16K-token
-prompt:
 
 | Model | Context | Explanation | JSON | Essay | Prompt read, 16K |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 26B A4B | 262,144 | 438 tok/s | 705 | 380 | 21,882 tok/s |
 | 31B | 229,376 | 165 tok/s | 263 | 125 | 5,526 tok/s |
 | 12B | 262,144 | 259 tok/s | 485 | 223 | 10,922 tok/s |
-
-An RTX 5060 Ti alone at 180 W with a Ryzen 9 9950X (`basalt-bench`, fp16 caches, a context sized to its fixtures): the
-26B A4B with 24 of each layer's 128 experts in RAM decodes the three fixtures at 144, 218 and 128 tok/s and reads a 16K
-prompt at 6,061 tok/s; the 12B at 76, 143 and 62 tok/s and 3,376 tok/s.
 
 ## Quality
 

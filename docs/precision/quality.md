@@ -107,10 +107,6 @@ Every score is against the original model in BF16:
 | GLM-5.3-Flash | unsloth's BF16 GGUF (14 shards, 597.6 GiB) through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-c 512 -b 2048 -ub 2048 -ngl 2 --n-cpu-moe 99`: the 597.6 GiB of weights fit neither the 16 GB card nor the 128 GB of host RAM, so they page from NVMe at 3.2 tok/s and the run takes 4 h 31 m; `glm5-bf16-base.kld` ([yomgui1/GLM-5.3-Flash-Basalt](https://huggingface.co/yomgui1/GLM-5.3-Flash-Basalt)), sha256 `374d93d6e2719f2de50cfb0076d2c040f9039f1ad6fb0e029cf8bc073f98de48` | 3.2276 (3.2260 on the scored rows) |
 | ERNIE-5.5-Flash | Baidu publishes an official BF16 checkpoint (`baidu/ERNIE-5.5-Flash-Preview-BF16`, ~560 GB); a wikitext-2 100-chunk BF16 KLD base needs a machine that fits the checkpoint | none |
 
-The official Flash-Next packs are scored against the Flash-Next base on their
-[Hugging Face card](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt#quality). That gate is 100 chunks, T 3, int8 KV, resident
-experts and tiers pinned, on an RTX 5090 at 400 W with an RTX 5060 Ti at 180 W.
-
 The bases are published as the [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases) dataset on Hugging Face,
 with checksums: pass one to `basalt-bench --kld --kld-base FILE` to score a build or a self-converted pack.
 

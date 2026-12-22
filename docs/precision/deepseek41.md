@@ -3,9 +3,6 @@
 Where DeepSeek rounds and how its output compares. Guide: [DeepSeek](../models/deepseek41.md).
 Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
 
-Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geometry: 5120 hidden, 40 layers,
-384 routed experts (top-6) plus one shared, a 128-token window, a two-level top-512 indexer, and an Engram table on two layers.
-
 ## Summary
 
 - **Placement decides rounding.** A GPU expert and a CPU expert differ by about 1% of a layer's routed output, so a different RAM
@@ -127,9 +124,6 @@ on one:
 | [STQ-1.75bpw-Q8Trunk](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) (1.750 bpw, 121.0 GiB active) | 2.8691 | 0.2153 | 0.0304 | 2.59 | 86.23% |
 | [STQ-FullLoopCoda](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) (2.139 bpw avg, 145.6 GiB active) | 2.7332 | 0.1518 | 0.0202 | 1.79 | 88.56% |
 
-The UD-Q2_K_XL row is one RTX PRO 6000 Blackwell Max-Q at 300 W with 121 GiB of RAM (homes main card 153, RAM 159, file 72).
-The STQ rows are two RTX 5070 Ti 16 GB cards at 300 W each with 183 GiB of RAM (`--gpu-mode split --kv fp8`, 0% spill).
-
 The cache roundings cost nothing measurable: the same run with `--kv fp16` scores PPL 3.0387, KLD 0.2777, top-1 83.97%.
 
 The Engram projection as one MMQ GEMM and the indexer scores on the tensor cores change the prompt's rounding, not its quality
@@ -137,8 +131,6 @@ The Engram projection as one MMQ GEMM and the indexer scores on the tensor cores
 
 Decode sparse MQA on FP16 tensor cores (`--kv fp8` and `--kv fp16`) likewise preserves quality against the scalar FP32 kernel
 (40 chunks / 10,200 rows at `ppl_t=4` with pinned placement: PPL 3.1531 vs 3.1546, KLD 0.25867 vs 0.25980, top-1 84.42% vs 84.47%).
-
-Quantizing STQ CPU activations directly to `q15` (bit-exact across scalar, AVX2, AVX2-VNNI and AVX-512) and batching resident small STQ experts in prefill likewise stay within noise against the previous Q8_0 CPU path (100 chunks / 25,500 rows on STQ-1.75bpw-Q8Trunk, one RTX 5070 Ti at 300 W, `--expert-cache 520 --reproducible`, 27% CPU picks: PPL 2.8699 vs 2.8682, KLD 0.21620 vs 0.21561, paired by chunk +0.00060 with 95% CI -0.00054 to +0.00174; top-1 86.21% vs 86.22%, -0.01 points with 95% CI -0.17 to +0.15).
 
 Prompt skip cannot be scored this way (512-token chunks). On a 64K prompt, the 200 tokens after it match `--no-prompt-skip` closely
 (KL mean 6.2e-4 between the two runs).
@@ -150,9 +142,6 @@ On WikiText-2 it scored **3.3746 PPL** (100 chunks, 25,500 scored tokens, one to
 The [published reference](quality.md#the-bf16-reference) is **1017 BF16**. Against it, mean KLD was 0.39776
 (median 0.10294, p99 3.6053) and top-1 agreement was 80.24%. These measure both the checkpoint change and
 quantization. Isolating quantization error requires a 1214 reference.
-
-One cold decode run on an RTX 5090 at 400 W and RTX 5060 Ti at 180 W, 121 GiB RAM, FP8 KV, default drafting.
-The quality and decode runs both placed 37 experts per layer on the main card, 45 on the peer, 302 in RAM and none on disk.
 
 | Fixture | Generated tokens | tok/s | ms/window |
 |---|---:|---:|---:|

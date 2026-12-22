@@ -10,11 +10,6 @@ What the `qwen35moe` pack costs against the BF16 model. What each stage stores a
 
 ## Quality against BF16
 
-Method: the [quality suite](quality-suite.md). The reference is the BF16 model in vLLM writing its own greedy assistant turns
-(thinking off, Qwen's chat template) for the suite's 417 conversations, then its top-K log-probabilities over those streams. The
-pack scores through the decode path with every conversation, the long ones included (`--quality-max-context 34000`), on the
-RTX 5090 alone.
-
 | Pack | Conversations, rows | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | NVFP4 experts, Q8_0 attention, FP8 head | 417, 190,794 | 0.0119 ± 0.0004 | 0.0002 | 0.146 | 96.85 ± 0.09% | 1.0113 |
@@ -23,8 +18,6 @@ The reference and its corpus are in [jesdga/basalt-quality-v2](https://huggingfa
 (`qwen36-35b-a3b/`).
 
 ## Wikitext KLD
-
-100 chunks of 512 tokens, 25,500 rows, one RTX 5090 at 475 W, `--spec 5`, one-token verify windows:
 
 | KV cache | KLD mean | KLD p99.9 | Top-1 | PPL |
 | --- | ---: | ---: | ---: | ---: |

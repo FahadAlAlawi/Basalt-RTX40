@@ -27,7 +27,6 @@ and OpenAI-compatible and Anthropic-compatible APIs.
   <img src="docs/img/basalt-qwen4-35b-a3b.webp" alt="Benchmark" width="400" />
 </div>
 
-
 ## Why Basalt-RTX40?
 
 Basalt-RTX40 brings Basalt’s inference capabilities to NVIDIA Ada
@@ -128,10 +127,6 @@ Basalt-RTX40 targets NVIDIA Ada Lovelace (`sm_89`).
 - NVIDIA L40
 - NVIDIA L40S
 - NVIDIA RTX 6000 Ada Generation
-
-> **Architecture note:** This fork targets Ada (`sm_89`). RTX 50-Series
-> / Blackwell users should use the [original Basalt
-> project](https://github.com/jesdga95/basalt).
 
 ## Supported models
 

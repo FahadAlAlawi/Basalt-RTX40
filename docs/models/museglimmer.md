@@ -304,9 +304,6 @@ the [precision](../precision/museglimmer.md) page.
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, one RTX 5090 at 400 W, each row a cold engine (the mean of two runs). Decode, one
-request at a time, tok/s (the fixtures are `conv`, `struct` and `prose`):
-
 | Drafter | Conversation | Structured output | Prose |
 | --- | ---: | ---: | ---: |
 | off (`--spec 0`) | 91 | 89 | 90 |

@@ -108,31 +108,10 @@ the peer's CUDA ordinal, which is 1 inside the narrowed view however `nvidia-smi
 order the two were given in - and reads `expert homes of 288 per layer: main card A, second card B, RAM C, file D`;
 `TIER final` gains a `B% second card` term between VRAM and bus copy.
 
-The peer computes its experts with the card's own grouped kernels, over a `q8_1` copy of the same block activations
-the card quantizes on the device, so its rows are card rows rather than pool rows: the difference between the two
-paths above is card-versus-pool, not one card versus another. Its share of a block goes out before the lookup, so the
-peer works while the main card's launches and the pool's rows are in flight, and its rows land in the same pinned
-block the pool writes into: `cudaDeviceCanAccessPeer` is 0 between consumer cards (checked on a GeForce RTX 4070 Ti
-SUPER and a 5080, both ways), so every row a peer computes comes home over the host. In a prompt chunk the peer takes
-its own experts and, priced against its link, a share of the RAM ones, through the prompt share the other expert
-models use (`prefill::PeerShare`); its rows join the main card's before the weighted sum.
-
 An sm_89 (Ada) card is accepted as the peer of a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 (Ampere) card in a
 `-DPEER_AMPERE=ON` build ([an older peer card](../configuration/gpus.md#an-older-peer-card)); the tier's kernels this
 path uses are among those it compiles for the older peer. The drafter's tier stays on the main card whatever the cards: a draft is one row, and its block would compete
 with 45 model layers for the peer's slots.
-
-Peer speed, measured against the RTX 5080 alone with a GeForce RTX 4070 Ti SUPER as its peer - IQ1_S pack,
-`--max-context 4096 --max-new 128 --diag-tier-frozen`, one 6-token prompt: 128 tokens in **8,288 ms** against
-**7,369 ms** with the peer, 15.4 against **17.4 tok/s (+12.5%)**, and those five prompt rows in 323 against 295 ms.
-The peer took `peer GPU 1: 2205 experts`: 49 of the 288 a layer across layers 0-44, 12.9 GiB of its 16 GiB at the
-default `--peer-reserve-mib 600`. `TIER final` read `10.4% VRAM, 0.0% second card, 89.6% CPU` on one card and
-`10.6% VRAM, 15.5% second card, 73.8% CPU` with it - the 6,977 lookups the peer took are the ones the pool gave up,
-and the pool is the bottleneck path, so the move pays almost as much as it costs: two thirds of the ideal gain. The
-shortfall is the per-block handshake - the activation copy into pinned memory and the `arm`/`raise`/`run_fetched`/
-`finish` launches that go with it - and not the host's wait for the writers: the block's sum now queues behind a word
-the host raises once those rows land (`core::JoinWord`), which is all that wait could be hidden behind while the pass
-runs one stream and one block per window.
 
 Pin the tier when a number has to read across runs; the arms never agree pick for pick, because a peer takes homes
 the main card or RAM would otherwise have had:
@@ -141,9 +120,6 @@ the main card or RAM would otherwise have had:
 bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0              --diag-tier-frozen ...
 bin/basalt --model GLM5.3-Flash-UD-IQ1_S.basalt --gpu 0,1 --gpu-mode peer --diag-tier-frozen ...
 ```
-
-Both arms name the main card first. Where the Blackwell card is not ordinal 0, its ordinal goes first: `--gpu 1`
-alone and `--gpu 1,0 --gpu-mode peer` reach the same two arms on such a machine.
 
 `--diag-tier-vram` is the other pin, but it caps the main card's slots only: it leaves the deal of the peer's homes
 alone, so use `--diag-tier-frozen` across a peer comparison. It is also a different regime, because frozen switches
@@ -244,14 +220,6 @@ An NVFP4 pack (170.1 GiB, 159.5 GiB routed experts) can be built from `nvidia/GL
 python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint NVFP4_DIR --out GLM-5.3-Flash-NVFP4.basalt
 ```
 
-T 1, 100 chunks, the tier pinned (`--diag-tier-vram 8`: a token's worth of slots on the card, 8 of the 288 experts a
-layer in 2.17 GiB, the whole 78.0 GiB pool in RAM), 18.5 tokens/s on an RTX 5080 at `--gpu 0 --vram-reserve-mib 512`,
-`TIER final` reading 20.5% VRAM, 12.1% bus copy and 67.4% CPU. It is the largest gap of any pack in the
-[gate](../precision/quality.md): 0.671 nats a row over the base, where the published packs sit at 0.003 (Inkling 2 Mini's
-NVFP4), 0.020 (Flash-Next's Q8_0), 0.209 (Hy4-flash) and 0.278 (DeepSeek-V4.1-Flash). IQ1_S is the most aggressive
-quantisation on that table, and the number agrees with the tensor audit above, where the gate/up rows of the same pack's
-experts sit 48.8% relative rms from the FP8 source at correlation 0.891.
-
 The gap is quantisation, not state carried between requests, and these rows separate the two signatures. Excess nll over
 the base is flat across the scored window: +0.639 at positions 256-287, +0.724 at 288-319, +0.668 at 480-511. Carried
 state is worst at the first scored row and decays, and it does not appear. Per-chunk KL runs against the base's own
@@ -267,18 +235,11 @@ not depend on which base it is read against, so the two runs reproduce to the la
 
 ## Speed
 
-`basalt-bench` on `GLM5.3-Flash-UD-IQ3_XXS.basalt`, RTX 5090 at 400 W with an RTX 5060 Ti at 180 W as `--gpu-mode peer`,
-`--max-context 32768 -p 16384 -t conv,prose --seed 7`, one run, the routed experts 52.6% main card, 24.6% second card,
-8.5% bus copy and 14.3% CPU over the decode fixtures:
-
 | test | t/s |
 | --- | ---: |
 | pp16384 | 1275 |
 | tg conv | 35.2 |
 | tg prose | 40.2 |
-
-`GLM-5.3-Flash-NVFP4.basalt` on an RTX 5090 alone at 475 W, `-t conv,struct,prose -r 1 --seed 7`, decode only (its
-prompt speed on the prompt path above is not measured here):
 
 | test | t/s | ms a window |
 | --- | ---: | ---: |

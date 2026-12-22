@@ -26,7 +26,6 @@ Anthropic-compatible API is in `serve/`.
 | `docs\` | model, configuration and platform pages |
 | `notes\` | `ADA_PORT_NOTES.md` (the sm_89 port's decisions); a working checkout also keeps its own status notes here |
 
-Read `notes/ADA_PORT_NOTES.md` before touching a model's kernels: it records what each sm_89 fallback does and why.
 `CONTRIBUTING.md` remains the engineering rulebook. Model packs and serve profiles are machine-local and are not
 tracked: pass the pack path to `basalt serve`.
 

@@ -50,8 +50,6 @@ by greedy decoding with the model thinking: Mistral's template has no setting th
 reasoning effort `low`, and the assistant rows include the `[THINK]` blocks. Token caps are four times the other models', and 359
 of the conversations ended on their own. Because of the thinking, these numbers are not directly comparable with other models'.
 
-The pack scores through the decode path that serves requests (`--spec 0`), on one RTX 5090 with `--kv fp8` (the default):
-
 | Kind | KLD mean |
 | --- | ---: |
 | chat | 0.0067 |

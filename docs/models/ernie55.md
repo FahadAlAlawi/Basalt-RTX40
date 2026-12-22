@@ -87,8 +87,6 @@ residuals, and hybrid attention:
   replaces a small main-card LRU with deep dynamic LRU tiers on both cards; on strongly asymmetric pairs, `peer` remains faster.
 - **`tensor`:** refused.
 
-Example `basalt_config.json` for two 16 GB Blackwell cards and 192 GB RAM:
-
 ```json
 {
   "version": 2,
@@ -129,9 +127,6 @@ The model runs one slot and takes no slot flag (`--max-running`).
 - `--diag-rows N` / `--draft-log PATH` — diagnostic chunk cap and drafter acceptance log.
 
 ## Benchmarks
-
-- **Hardware:** 2× NVIDIA RTX 5070 Ti (16 GB each, SM 12.0), Intel Core Ultra 7 270K Plus (AVX2 + AVX-VNNI), 192 GB DDR5-6200
-- **Footprint:** `152.6 GiB` loaded in `37.9–46 s` (`GPU 0: 9.1 GiB`, `GPU 1: 14.6 GiB`, `RAM: 128.9 GiB`, `--gpu 0,1 --gpu-mode peer --kv fp8`)
 
 ### `basalt-bench` (`--kv fp8`, `power limit 300 W`, `--gpu 0,1 --gpu-mode peer`)
 

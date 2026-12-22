@@ -32,11 +32,7 @@ Testing on different RTX 40-Series GPUs is extremely valuable.
 
 If you own an RTX 4090, 4080, 4070, or 4060, your feedback can help verify compatibility, identify hardware-specific issues, and improve performance across the entire lineup.
 
-The fastest contribution that needs no code: a benchmark row from your card.
-
-1. Run `basalt-bench --community --model PACK --submitter YourName`. It writes the row to its own file under `docs/community/runs/`.
-2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
-3. Commit the new or changed file and open a pull request; the `community` workflow runs the same check.
+Benchmark results on Ada `sm_89` cards are welcome in issue reports or pull requests, with the exact model, pack, command, and hardware details included.
 
 Useful contributions include:
 
