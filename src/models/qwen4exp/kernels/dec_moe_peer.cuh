@@ -69,8 +69,8 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
             if (blockIdx.x == 0) {
                 if (tid == 0) {
                     uint32_t v = 0xffffffffu;
-                    if (*(volatile unsigned int*) abort == 0u)
-                        while (((v = *a.mseq_m) & 0xffffu) < ring) spin_pause();
+                    if (dm_ld(abort) == 0u)
+                        while (((v = doorbell_load_relaxed(const_cast<const uint32_t*>(a.mseq_m))) & 0xffffu) < ring) spin_pause();
                     __threadfence_system();
                     s_seq = v;
                     if (warm && s > 0)   // the warm-up stops
@@ -137,16 +137,16 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
             if constexpr (MIX) stamp(a.steps + s, 4);
             if (blockIdx.x == 0 && tid == 0) {
                 __threadfence_system();
-                *(volatile uint32_t*) a.mdone_m = ring;
+                doorbell_store_release(a.mdone_m, ring);
                 __threadfence_system();
-                if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.mdone_m = 0xffffffffu;
+                if (dm_ld(abort) != 0u) doorbell_store_release(a.mdone_m, 0xffffffffu);
             }
         }
         if (blockIdx.x == 0) {
             if (tid == 0) {
                 uint32_t v = 0xffffffffu;   // an aborted window stops here
-                if (*(volatile unsigned int*) abort == 0u)
-                    while (((v = *a.seq_m) & 0xffffu) < ring) spin_pause();
+                if (dm_ld(abort) == 0u)
+                    while (((v = doorbell_load_relaxed(const_cast<const uint32_t*>(a.seq_m))) & 0xffffu) < ring) spin_pause();
                 __threadfence_system();
                 s_seq = v;
                 if (warm && s > 0)   // the warm-up stops
@@ -237,10 +237,10 @@ __global__ void __launch_bounds__(kDmThreads, TILE ? 2 : 4) dm_peer_kernel(DmPee
         ++served;
         if (dm_arrive(a.arrive, served * (unsigned int) nb, done, TILE ? sm.ntile : sm.ng)) {
             __threadfence_system();
-            *(volatile uint32_t*) a.done_m = ring;
+            doorbell_store_release(a.done_m, ring);
             __threadfence_system();
             // an abort raised meanwhile: its own store past every ring may have landed first
-            if (*(volatile unsigned int*) abort != 0u) *(volatile uint32_t*) a.done_m = 0xffffffffu;
+            if (dm_ld(abort) != 0u) doorbell_store_release(a.done_m, 0xffffffffu);
             if (a.stamps_m != nullptr) {
                 unsigned long long t;
                 asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
