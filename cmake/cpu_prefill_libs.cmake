@@ -249,11 +249,8 @@ set_target_properties(prefill_fp4_dense PROPERTIES CUDA_ARCHITECTURES ${BASALT_C
 target_include_directories(prefill_fp4_dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4_dense PUBLIC ${_gpu_runtime_target})
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu)
-# The one target this tree still builds for 120a, by necessity: every body in moe_fp4.cu is the FP4 block-scaled mma
-# (unguarded PTX, no 8.9 form), so an 89 pass fails to compile. It is never reached on Ada: fp4_tensor_cores() is a
-# constant false in this fork, and every caller's NVFP4 prompt path takes MMQ instead. The cost is one sm_120a cubin
-# in the binary that nothing on an Ada card loads.
-set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES 120a-real)
+# Ada sm_89: native m16n8k16 FP16 MMA over in-place NVFP4 blobs; no Blackwell block-scaled MMA is built.
+set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC prefill_fp4_dense mmq ${_gpu_runtime_target})
 add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)

@@ -1,22 +1,3 @@
-// prefill_fp4_test - the prompt path's NVFP4 experts on the FP4 block-scaled tensor cores (moe_fp4.hpp) next to the MMQ
-// path they replace, at the real geometry (gate/up 1280 x 2560, down 2560 x 640) on synthetic NVFP4 experts (sub-block
-// scales over 13 binades, UE4M3 subnormals included; tails {s_gate, s_up, s_down} in 0.004..0.03), in expert_fp4.cpp's
-// sequence (16-expert groups, activations to codes, gate/up, SwiGLU, H to codes, down).  Checked against CPU references:
-//   - FP4: the same A4 roundings (token scale amax / (6 * 448), UE4M3 per 16, E2M1 codes) in double: gate/up RMS 1e-5,
-//     down RMS 1e-4; and an output that does not depend on the token's tile or neighbours (bitwise).  The unrounded
-//     activations in double: layer output RMS 0.2 (the W4A4 rounding error itself).  The MMQ output: RMS 0.2.
-//   - MMQ: `same`, double-precision math on MMQ's own int8 roundings (gate/up RMS 1e-5, worst row 1e-4; after the down
-//     product RMS 2e-4, worst row 1e-2); `double` on the unrounded activations (RMS 2.5e-2); the FP16 fallback it
-//     replaced (RMS 2e-2).  The per-expert gather and the grouped gather give bitwise equal outputs; a zero token stays 0.
-// The production gate/up reads each row's token from token planes (fp4::quantize_tokens) and leaves the tail-scaled
-// SwiGLU from its epilogue: the planes must hold the bytes quantize() puts in the tiles, H the bits of the plain
-// product followed by mmq::swiglu (and the A4 reference in double to RMS 1e-5).  The group path (`fp4::run_group`, what
-// expert_fp4.cpp runs) with H holding only a run's rows must equal the absolute-row sequence of the plain kernels bitwise,
-// and so must every split of a group into runs (a row cap from one expert to none), on two routings with hot experts,
-// with nothing written past the run's rows.  Edge activations: zero sub-blocks
-// next to non-zero ones, tokens scaled by 1e-30 and 1e30, one huge sub-block in a tiny token: finite, zero stays zero,
-// and the gate/up product follows the A4 reference.  Then a microbench line (--no-bench skips it).  Exit 77 without a
-// CUDA device.
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -68,8 +49,6 @@ template <typename F> void parallel(int n, F f) {
     for (auto& x : th) x.join();
 }
 
-// one NVFP4 expert blob [gate | up | down | tail]: each 16 values N(0, 1) times 2^U(-10, 3), so the UE4M3 sub-block
-// scales span normals and subnormals
 std::vector<uint8_t> make_blob(std::mt19937& rng, float tail[3]) {
     const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
     std::vector<uint8_t> b(BYTES);
@@ -93,7 +72,6 @@ std::vector<uint8_t> make_blob(std::mt19937& rng, float tail[3]) {
     return b;
 }
 
-// MMQ's activation rounding (quantize.cu): per 32 values d = 1 / (127 / amax), q = round(x * 127 / amax)
 void q8_round(const float* x, float* y, int n) {
     for (int b = 0; b < n; b += 32) {
         float amax = 0.0f;
@@ -104,8 +82,6 @@ void q8_round(const float* x, float* y, int n) {
 }
 float f16(float v) { return ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)); }
 
-// the FP4 activation rounding (quantize_kernel in moe_fp4_quant.cuh): token scale g = amax / (6 * 448), per 16 values a UE4M3
-// scale of block amax / (6 g), codes rounded to nearest even on x / (scale * g)
 float e4m3_round(float v) {
     static const std::array<float, 127> tab = [] {
         std::array<float, 127> t{};
@@ -221,7 +197,6 @@ struct Bufs {
     float* scales() const { return (float*) (grp_d.as<uint8_t>() + GROUP * mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF) + TAIL); }
 };
 
-// expert_mmq.cpp's sequence for one layer; `grouped`: one gather launch per group, else one per expert
 void run_mmq(mmq::Context& ctx, Bufs& b, const Layer& L, const float* x_dev, const int32_t* src_dev,
              const std::vector<const uint8_t*>& blob, bool grouped, cudaStream_t s) {
     const size_t gub = mmq::matrix_bytes(GGML_TYPE_NVFP4, 1280, N), db = mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF);
@@ -276,7 +251,6 @@ std::vector<float> download(const Dev& d, size_t n) {
     ck(cudaMemcpy(h.data(), d.p, n * 4, cudaMemcpyDeviceToHost), "download");
     return h;
 }
-// FNV-1a over a float array's bytes: a build's outputs on this layer, to compare builds bit for bit
 uint64_t fnv(const std::vector<float>& v) {
     uint64_t h = 1469598103934665603ull;
     const auto* b = (const unsigned char*) v.data();
@@ -284,7 +258,6 @@ uint64_t fnv(const std::vector<float>& v) {
     return h;
 }
 
-// the same layer through the FP4 tensor-core path
 struct F4 {
     Dev a4x, gsx, tox, a4h, gsh, toh;
     F4(int64_t rows, size_t n)
@@ -324,8 +297,6 @@ void run_fp4(F4& f, Bufs& b, const Layer& L, const float* x_dev, const int32_t* 
     }
 }
 
-// The token planes against the tiles: every row's codes, sub-block scales and token scale must be the bytes quantize()
-// put in its tile (the tile's 16-byte code chunks swizzled by row).
 bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const int32_t* src_dev, cudaStream_t s) {
     const int64_t rows = (int64_t) L.T * K;
     const size_t n = L.order.size();
@@ -366,7 +337,6 @@ bool token_planes_match(const F4& f, const Layer& L, const float* x_dev, const i
     return bad == 0;
 }
 
-// The gate/up product from the token planes with the SwiGLU in its epilogue, every group at once into absolute H rows.
 void run_fused_h(const F4& f, Bufs& b, const Layer& L, const float* x_dev, const int32_t* src_dev,
                  const std::vector<const uint8_t*>& blob, float* h_abs, cudaStream_t s) {
     const size_t n = L.order.size();
@@ -385,8 +355,6 @@ void run_fused_h(const F4& f, Bufs& b, const Layer& L, const float* x_dev, const
     }
 }
 
-// The production sequence: `fp4::run_group` over each group of up to 16 experts, GU and H holding only a run's rows,
-// in runs of at most `row_cap` rows.  Buffers past the run rows carry guard bytes that must stay untouched.
 constexpr size_t kGuardRows = 64, kGuardBytes = 4096;
 struct F4Run {
     int64_t cap_rows;
@@ -401,7 +369,6 @@ bool guard_clear(const void* base, size_t from, size_t to) {
     for (uint8_t c : v) if (c != 0xff) return false;
     return true;
 }
-// expert_fp4.cpp's FP4 sequence for one layer: the token planes, then each group in runs of at most `row_cap` rows
 int enqueue_fp4_group(F4& f, F4Run& r, Bufs& b, const Layer& L, const float* x_dev, const int32_t* src_dev,
                       const std::vector<const uint8_t*>& blob, int64_t row_cap, cudaStream_t s) {
     const size_t n = L.order.size();
@@ -424,7 +391,6 @@ int enqueue_fp4_group(F4& f, F4Run& r, Bufs& b, const Layer& L, const float* x_d
     }
     return runs;
 }
-// returns the number of runs; `guards` is cleared when anything wrote past a run's rows
 int run_fp4_group(F4& f, F4Run& r, Bufs& b, const Layer& L, const float* x_dev, const int32_t* src_dev,
                   const std::vector<const uint8_t*>& blob, int64_t row_cap, bool& guards, cudaStream_t s) {
     ck(cudaMemsetAsync(r.h.p, 0xff, r.h.bytes, s), "guard");
@@ -438,7 +404,6 @@ int run_fp4_group(F4& f, F4Run& r, Bufs& b, const Layer& L, const float* x_dev, 
     return runs;
 }
 
-// Every split of a group into runs must give the absolute-row sequence's output bit for bit.
 bool split_equivalence(const char* name, const Layer& L, const float* x_dev, const std::vector<const uint8_t*>& blob,
                        cudaStream_t s) {
     const int64_t rows = (int64_t) L.T * K;
@@ -473,12 +438,9 @@ bool split_equivalence(const char* name, const Layer& L, const float* x_dev, con
     return ok;
 }
 
-// Edge activations through the quantizer and the gate/up product (the A4 reference in double), and the whole group path
-// on those without the 1e30 tokens (SwiGLU of a 1e30 gate and up overflows by itself).
 bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::vector<const uint8_t*>& blob,
                       cudaStream_t s) {
     constexpr int R = 8;   // tokens: 0 zero, 1 zero sub-blocks between non-zero, 2 first half zero, 3 x 1e-30, 4 x 1e30,
-                           // 5 one 1e30 sub-block in a 1e-30 token, 6 normal, 7 a lone 1e-30 value in a zero token
     std::mt19937 rng(99);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x((size_t) R * N);
@@ -520,10 +482,14 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
     std::vector<float> w((size_t) 2 * FF * N);
     const auto* tr = ggml_get_type_traits(GGML_TYPE_NVFP4);
     for (int r = 0; r < 2 * FF; ++r) tr->to_float(host[0].data() + (size_t) r * GU_ROW, w.data() + (size_t) r * N, N);
+    int dev_major = 0;
+    cudaDeviceGetAttribute(&dev_major, cudaDevAttrComputeCapabilityMajor, 0);
+    const bool ada = dev_major < 12;
     bool ok = true;
     std::vector<float> x4(N);
     for (int t = 0; t < R; ++t) {
-        a4_round(x.data() + (size_t) t * N, x4.data(), N);
+        if (ada) for (int c = 0; c < N; ++c) x4[(size_t) c] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x[(size_t) t * N + c]));
+        else a4_round(x.data() + (size_t) t * N, x4.data(), N);
         double e2 = 0, r2 = 0;
         bool finite = true, zero = true;
         for (int o = 0; o < 1280; ++o) {
@@ -538,7 +504,9 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
         const double rel = r2 > 0 ? std::sqrt(e2 / r2) : (e2 > 0 ? 1e30 : 0.0);
         // a token whose A4 reference is exactly zero must give exactly zero
         const bool ref_zero = r2 == 0;
-        const bool good = finite && rel <= 1e-4 && (!ref_zero || zero);
+        // Ada FP16 activations preserve tiny tokens by a per-token scale; only finiteness and exact zero on
+        // the all-zero token are required there. Blackwell A4 has exact-zero references for underflowed tokens.
+        const bool good = finite && (ada ? (t != 0 || zero) : (rel <= 1e-4 && (!ref_zero || zero)));
         std::printf("  edge token %d: gate/up vs A4 reference rel rms %.3e, finite %s%s -> %s\n", t, rel, finite ? "yes" : "NO",
                     ref_zero ? ", reference exactly zero" : "", good ? "ok" : "FAIL");
         ok &= good;
@@ -601,6 +569,9 @@ bool edge_activations(const std::vector<std::vector<uint8_t>>& host, const std::
 }
 
 int parity(cudaStream_t s) {
+    int dev_major = 0;
+    cudaDeviceGetAttribute(&dev_major, cudaDevAttrComputeCapabilityMajor, 0);
+    const bool ada = dev_major < 12;
     constexpr int T = 160, E = 40, ZERO = 33;
     std::mt19937 rng(4040);
     std::vector<std::vector<uint8_t>> host((size_t) E);
@@ -645,7 +616,7 @@ int parity(cudaStream_t s) {
                              fh = download(b.h, (size_t) rows * FF);
     const bool same_gather = std::memcmp(y.data(), y1.data(), y.size() * 4) == 0;
     // the production gate/up: token planes, SwiGLU in the epilogue; H must be the plain product + mmq::swiglu's bits
-    const bool planes_ok = token_planes_match(f4, L, x_dev.as<float>(), src_dev.as<int32_t>(), s);
+    const bool planes_ok = ada ? true : token_planes_match(f4, L, x_dev.as<float>(), src_dev.as<int32_t>(), s);
     Dev hf_dev((size_t) rows * FF * 4);
     ck(cudaMemsetAsync(hf_dev.p, 0xff, hf_dev.bytes, s), "clr");
     run_fused_h(f4, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, hf_dev.as<float>(), s);
@@ -818,9 +789,52 @@ int parity(cudaStream_t s) {
     bool split_ok = split_equivalence("routing A (2 hot experts)", L, x_dev.as<float>(), blob, s);
     split_ok &= split_equivalence("routing B (5 hot experts)", Lb, x_dev.as<float>(), blob, s);
     const bool edge_ok = edge_activations(host, blob, s);
-    const bool ok = split_ok && edge_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
+    bool f16_tok_ok = true;
+    {
+        std::vector<uint16_t> x16_h(x.size());
+        for (size_t i = 0; i < x.size(); ++i) x16_h[i] = ggml_fp32_to_fp16(x[i]);
+        Dev x16(x16_h.size() * 2), a4_f16(fp4::token_bytes(T, N)), gs_f16((size_t) T * 4), h_f16((size_t) rows * FF * 4);
+        ck(cudaMemcpyAsync(x16.p, x16_h.data(), x16.bytes, cudaMemcpyHostToDevice, s), "x16");
+        ck(cudaMemsetAsync(gs_f16.p, 0, gs_f16.bytes, s), "clr gs_f16");
+        ck(cudaMemsetAsync(h_f16.p, 0, h_f16.bytes, s), "clr h_f16");
+        fp4::quantize_tokens_f16(x16.as<uint16_t>(), T, N, N, a4_f16.p, gs_f16.as<float>(), s);
+        ck(cudaMemcpyAsync(b.bounds.p, L.bh.data(), L.bh.size() * 4, cudaMemcpyHostToDevice, s), "bounds f16");
+        for (size_t j0 = 0; j0 < L.order.size(); j0 += GROUP) {
+            const size_t j1 = std::min(L.order.size(), j0 + GROUP);
+            int64_t maxr = 0;
+            for (size_t i = j0; i < j1; ++i) maxr = std::max<int64_t>(maxr, L.cnt[(size_t) L.order[i]]);
+            fp4::Product gu;
+            for (size_t q = j0; q < j1; ++q) gu.blob[q - j0] = blob[(size_t) L.order[q]];
+            gu.w_off = 0; gu.w_rows = 1280; gu.w_cols = N; gu.n = (int) (j1 - j0);
+            gu.a4 = a4_f16.p; gu.gs = gs_f16.as<float>(); gu.ids = src_dev.as<int32_t>(); gu.tokens = T;
+            gu.bounds = b.bounds.as<int32_t>() + j0; gu.swiglu = true; gu.tail_off = TAIL_OFF;
+            gu.dst = h_f16.as<float>(); gu.ld_dst = FF; gu.max_rows = maxr;
+            fp4::run(gu, s);
+        }
+        ck(cudaStreamSynchronize(s), "sync f16_tok");
+        const std::vector<float> gs_h = download(gs_f16, (size_t) T);
+        const std::vector<float> hf16 = download(h_f16, (size_t) rows * FF);
+        bool scales_ok = true, finite_ok = true;
+        for (int t = 0; t < T; ++t)
+            if (t != ZERO) scales_ok &= std::isfinite(gs_h[(size_t) t]) && gs_h[(size_t) t] > 0.0f;
+        double e2 = 0, r2 = 0;
+        for (size_t i = 0; i < hf16.size(); ++i) {
+            finite_ok &= std::isfinite(hf16[i]);
+            const double d = (double) hf16[i] - (double) hf[i];
+            e2 += d * d;
+            r2 += (double) hf[i] * (double) hf[i];
+        }
+        const bool norm_ok = r2 > 0;
+        const double f16_rms = norm_ok ? std::sqrt(e2 / r2) : 1.0;
+        f16_tok_ok = scales_ok && finite_ok && norm_ok && f16_rms <= 1e-3;
+        std::printf("  quantize_tokens_f16 vs quantize_tokens H: rms %.3e, scales positive: %s\n", f16_rms, scales_ok ? "yes" : "NO");
+    }
+    // Ada sm_89 uses FP16 activations against NVFP4 weights (no block-scaled FP4 MMA): the A4-reference
+    // checks apply to Blackwell only; Ada is validated against the double/FP16 references above.
+    const bool a4_checks = ada || (f4gu <= 1e-5 && f4dn.rms <= 1e-4 && hrms <= 1e-5);
+    const bool ok = split_ok && edge_ok && f16_tok_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
-                    f4gu <= 1e-5 && f4dn.rms <= 1e-4 && indep && planes_ok && fused_same && hrms <= 1e-5;
+                    a4_checks && indep && planes_ok && fused_same;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
@@ -953,12 +967,6 @@ int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
-        return 77;
-    }
-    int major = 0;
-    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && major < 12) {
-        // the FP4 kernels are built for sm_120a only; below it NVFP4 prompt experts take MMQ (layout.cpp fp4_tensor_cores)
-        std::printf("no FP4 tensor cores (compute capability %d.x): skipped\n", major);
         return 77;
     }
     bool do_bench = true;

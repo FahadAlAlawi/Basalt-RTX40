@@ -57,7 +57,6 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/mid_chain.cu
   src/models/qwen4exp/kernels/mid_chain_ada.cu
   src/models/qwen4exp/kernels/mid_chain_a3b.cu
-  src/models/qwen4exp/kernels/mid_chain_a3b_tp2.cu
   src/models/qwen4exp/kernels/qsa_mid.cu
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc_fused_a3b.cu

@@ -635,9 +635,6 @@ void mid_chain_init_a3b();
 void mid_chain_ready_a3b(int n_embd, int type_q, int type_z, int type_o, bool stamps);
 bool mid_chain_supported_a3b(const MidChainArgs& a);
 void mid_chain_a3b(const MidChainArgs& a, void* stream);
-void mid_chain_init_a3b_tp2();
-bool mid_chain_supported_a3b_tp2(const MidChainArgs& a);
-void mid_chain_a3b_tp2(const MidChainArgs& a, void* stream);
 #endif
 
 // Ada fork: the mid chain on 8.9 hardware is mid_chain_ada.cu's one persistent kernel. Upstream's k_mid
@@ -720,7 +717,6 @@ void MID_FN(mid_chain_init)() {
 #ifndef MID_VARIANT
     if (mid_ada_device()) { mid_ada_init(); return; }
     mid_chain_init_a3b();
-    mid_chain_init_a3b_tp2();
 #endif
     MidDev& d = mid_dev();
     if (d.checked) return;
@@ -783,7 +779,7 @@ bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 #ifndef MID_VARIANT
     if (mid_ada_device()) return mid_ada_supported(a);
-    if (a.rec.n_embd == 2048) return a.rec.h_v == 16 ? mid_chain_supported_a3b_tp2(a) : mid_chain_supported_a3b(a);
+    if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif
     const MidDev& d = mid_dev();
     return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT &&
@@ -798,8 +794,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 #ifndef MID_VARIANT
     if (mid_ada_device()) { mid_ada(a, stream); return; }
     if (a.rec.n_embd == 2048) {
-        if (a.rec.h_v == 16) mid_chain_a3b_tp2(a, stream);
-        else mid_chain_a3b(a, stream);
+        mid_chain_a3b(a, stream);   // Ada uses mid_ada above; non-Ada uses the single-card a3b path
         return;
     }
 #endif
