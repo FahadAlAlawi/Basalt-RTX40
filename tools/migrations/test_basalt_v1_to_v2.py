@@ -22,7 +22,7 @@ from model_file import ModelFile, ModelWriter  # noqa: E402
 
 class Migrate(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.t = Path(self.tmp.name)
         rng = np.random.default_rng(2)
         self.w = (rng.standard_normal((2, 64)).astype(np.float32).view(np.uint32) >> 16).astype("<u2")
