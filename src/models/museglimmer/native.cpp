@@ -22,8 +22,9 @@ void native_embed(const Mat& m, const int32_t* tokens, int rows, float eps, floa
 bool MuseGlimmerModel::mat_native_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                               Mat& m, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != 21 || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
-        t->bytes != rows * bk::iq_row_bytes(21, K)) {
+    if (!t || !kernels::native_mmvq_supported(t->type) || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != (uint64_t) rows * kernels::native_mmvq_weight_bytes(t->type, K, 1)) {
         err = name + ": invalid native embedding matrix";
         return false;
     }
@@ -45,7 +46,7 @@ bool MuseGlimmerModel::mat_native_host_mapped(const std::string& name, int64_t r
     it.host = static_cast<uint8_t*>(hp);
     it.dev = nullptr;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(dp), nullptr, rows, K, 21, &native_};
+    m = {static_cast<const uint8_t*>(dp), nullptr, rows, K, t->type, &native_};
     host_weight_bytes_ += t->bytes;
     return true;
 }

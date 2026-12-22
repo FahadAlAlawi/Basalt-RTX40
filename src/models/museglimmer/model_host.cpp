@@ -109,12 +109,13 @@ const LayerWeights& MuseGlimmerModel::stage_layer(int l, cudaStream_t stream) co
 bool MuseGlimmerModel::mat_native_dst(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                       uint8_t* host_dst, const uint8_t* dev_dst, Mat& m, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
-    const int type = name == "output" ? 14 : name.ends_with("attn_v") ? 12 : 21;
-    if (!t || t->type != type || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
-        t->bytes != (uint64_t) rows * kernels::iq_row_bytes(type, K)) {
+    if (!t || !kernels::native_mmvq_supported(t->type) || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != kernels::native_mmvq_weight_bytes(t->type, K, rows)) {
         err = name + ": invalid native matrix";
         return false;
     }
+    const int type = t->type;
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;

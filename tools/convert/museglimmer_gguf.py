@@ -11,6 +11,11 @@ import model_sections as S
 import tokenizer
 
 
+NATIVE_TYPES = frozenset({
+    2, 6, 7, 8, 11, 12, 13, 14, 16, 17, 18, 20, 21, 22, 23, 29, 30, 42, 46,
+})
+
+
 def split_half_rows(part, rows):
     """GGML pairs adjacent dimensions. Basalt pairs the two halves of each head."""
     path, offset, size = part
@@ -53,11 +58,24 @@ def check_tensors(src, draft=False):
                        "post_ffw_norm.weight": (0, h)})
     for i in range(5 if draft else 52):
         expected.update({f"blk.{i}.{key}": value for key, value in layers.items()})
+    native_names = set()
+    if not draft:
+        for i in range(52):
+            prefix = f"blk.{i}."
+            native_names.update({prefix + key for key in (
+                "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_gate.weight",
+                "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+            )})
+        native_names.update({"token_embd.weight", "output.weight"})
     for t in src.tensors:
         dims = list(t.shape)
         while dims and dims[-1] == 1:
             dims.pop()
-        if expected.pop(t.name, None) != (t.type_id, *dims):
+        want = expected.pop(t.name, None)
+        if t.name in native_names:
+            if want is None or dims != list(want[1:]) or t.type_id not in NATIVE_TYPES:
+                raise ValueError(f"unexpected or duplicate tensor {t.name} (type {t.type_id}, shape {dims})")
+        elif want != (t.type_id, *dims):
             raise ValueError(f"unexpected or duplicate tensor {t.name} (type {t.type_id}, shape {dims})")
     if expected:
         raise ValueError(f"missing tensor {next(iter(expected))}")

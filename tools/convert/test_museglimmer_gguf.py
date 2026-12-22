@@ -50,7 +50,8 @@ class NativeLayouts(unittest.TestCase):
         for tensors, draft, msg in [
             ([head], False, "missing tensor"),
             ([head, head], False, "duplicate tensor"),
-            ([tensor("output.weight", 21, 6656, 202048)], False, "unexpected"),
+            ([tensor("output.weight", 23, 6656, 202048)], False, "missing tensor"),
+            ([tensor("output.weight", 99, 6656, 202048)], False, "unexpected"),
             ([tensor("fc.weight", 12, 6656, 33280)], True, "unexpected"),
             ([tensor("fc.weight", 21, 33280, 6656)], True, "unexpected"),
         ]:

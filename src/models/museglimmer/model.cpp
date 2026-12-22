@@ -247,14 +247,22 @@ struct NativeSlab {
     uint64_t off[8] = {}, slab_bytes = 0;
 };
 
-static NativeSlab make_native_slab(const Geometry& g) {
+static NativeSlab make_native_slab(const Pack& pack) {
+    const Geometry& g = pack.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
-    struct M { int64_t rows, K; int type; };
-    const M ms[8] = {{qd, E, 21}, {qd, E, 21}, {kd, E, 21}, {kd, E, 12}, {E, qd, 21}, {g.n_ff, E, 21}, {g.n_ff, E, 21}, {E, g.n_ff, 21}};
+    struct M { const char* name; int64_t rows, K; };
+    const M ms[8] = {{"attn_q", qd, E}, {"attn_gate", qd, E}, {"attn_k", kd, E}, {"attn_v", kd, E},
+                     {"attn_output", E, qd}, {"ffn_gate", g.n_ff, E}, {"ffn_up", g.n_ff, E}, {"ffn_down", E, g.n_ff}};
     NativeSlab s;
     for (int i = 0; i < 8; ++i) {
         s.off[i] = s.slab_bytes;
-        const uint64_t bytes = (uint64_t) ms[i].rows * kernels::iq_row_bytes(ms[i].type, ms[i].K);
+        uint64_t bytes = 0;
+        for (int l = 0; l < g.n_layers; ++l) {
+            const std::string name = "blk." + std::to_string(l) + "." + ms[i].name;
+            const TensorRef* t = pack.find(name + ".weight");
+            if (t && kernels::native_mmvq_supported(t->type))
+                bytes = std::max(bytes, (uint64_t) kernels::native_mmvq_weight_bytes(t->type, ms[i].K, ms[i].rows));
+        }
         s.slab_bytes += aligned_matrix(bytes);
     }
     return s;
@@ -264,12 +272,13 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     if (pack_.geo.native) {
-        const int type = name == "output" ? 14 : name.starts_with("dflash.") || name.ends_with("attn_v") ? 12 : 21;
-        if (!t || t->type != type || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
-            (int64_t) t->shape[1] != rows || t->bytes != rows * kernels::iq_row_bytes(type, K)) {
+        if (!t || !kernels::native_mmvq_supported(t->type) || t->shape.size() != 2 ||
+            (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+            t->bytes != kernels::native_mmvq_weight_bytes(t->type, K, rows)) {
             err = name + ": invalid native matrix";
             return false;
         }
+        const int type = t->type;
         const uint64_t bytes = aligned_matrix(t->bytes);
         if (bytes > blocks_left_) {
             err = "matrix exceeds native weight allocation";
@@ -501,7 +510,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     const LayerSlab slab = make_layer_slab(g);
-    const NativeSlab nslab = g.native ? make_native_slab(g) : NativeSlab{};
+    const NativeSlab nslab = g.native ? make_native_slab(pack_) : NativeSlab{};
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
     // Which layers stay on the card: a single-card start that cannot hold every slab beside the context streams the
@@ -845,7 +854,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
     } else if (g.native) {
-        const NativeSlab nslab = make_native_slab(g);
+        const NativeSlab nslab = make_native_slab(pack);
         c.weights = core::cuda_malloc_bytes(native_other_bytes(pack, req.draft)) +
                     core::cuda_malloc_bytes(5ull * kRows * g.n_ff * sizeof(float)) +
                     core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
@@ -881,7 +890,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     bool streams = false;
     if (!pack.has_stq && c.weights + need > c.free) {
         const LayerSlab slab = make_layer_slab(g);
-        const uint64_t layer_raw = g.native ? make_native_slab(g).slab_bytes : slab.slab_bytes;
+        const uint64_t layer_raw = g.native ? make_native_slab(pack).slab_bytes : slab.slab_bytes;
         const uint64_t layer_unit = g.native ? layer_raw : core::cuda_malloc_bytes(layer_raw);
         const uint64_t stage_bytes = g.native ? layer_raw : layer_unit;
         const uint64_t layer_total = (uint64_t) g.n_layers * layer_unit;
