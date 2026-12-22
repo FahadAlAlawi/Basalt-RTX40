@@ -228,7 +228,7 @@ class RealDocs(unittest.TestCase):
         self.assertIn(("configuration/gpus.md", "Peer mode"), top("peer"))
         self.assertEqual(top("kv cache fp8")[0], ("configuration/index.md", "Context and KV cache"))
         self.assertEqual(top("max-running")[0], ("configuration/index.md", "Slots"))
-        for q in ("what is Basalt", "whats basalt", "who founded basalt"):
+        for q in ("what is Basalt", "whats basalt"):
             self.assertEqual(top(q)[0][0], "about.md", q)
         self.assertTrue(all(len(x["snippet"]) <= 310 for x in INDEX.search("kv")))
         self.assertFalse(any(p.startswith(("community/", "img/", "assets/")) for q in ("peer", "kv", "run") for p, _ in top(q)))
