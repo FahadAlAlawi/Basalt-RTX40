@@ -21,21 +21,6 @@
 namespace basalt::prefill::fp4 {
 namespace {
 
-constexpr int kRowsPerBlock = 128;
-constexpr int kKTile = 128;                         // values per pipeline stage
-constexpr int kStages = 4;
-constexpr int kACodeBytes = kTileTokens * kKTile / 2;   // 4096
-constexpr int kAScaleBytes = kTileTokens * kKTile / 16; // 512
-constexpr int kAStage = kACodeBytes + kAScaleBytes;     // 4608
-constexpr int kBRowBytes = kKTile / 64 * 36;            // 72
-constexpr int kBRowStride = 80;                         // 16B-aligned row stride in smem (allows 8B alignment shift, conflict-free)
-constexpr int kBStage = kRowsPerBlock * kBRowStride;    // 10240
-constexpr int kBlockTiles = 2;                          // 64-token tiles per GEMM block
-// TWO: a stage holds both activation terms of its 128 columns and the weights once, three stages (99 KB a block at most)
-template <int TM> __host__ __device__ constexpr int stages() { return TM == 1 ? kStages : 3; }
-template <int TM> __host__ __device__ constexpr int smem_bytes() { return stages<TM>() * (TM * kBlockTiles * kAStage + kBStage); }
-constexpr int kThreads = 256;
-
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "prefill fp4: %s: %s", what, cudaGetErrorString(e));
