@@ -3,6 +3,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/build_archs.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
 
@@ -20,7 +21,7 @@ namespace {
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        throw CudaError(std::string(what) + ": " + cudaGetErrorString(e), (int) e);
+        throw CudaError(std::string(what) + ": " + cuda_error_text(e), (int) e);
     }
 }
 
@@ -141,7 +142,7 @@ DeviceRates device_rates(int ordinal) {
 namespace {
 
 std::string device_fault(const char* call, cudaError_t e, int ordinal) {
-    return std::string(call) + ": " + cudaGetErrorString(e) + " (code " + std::to_string((int) e) + "), device " +
+    return std::string(call) + ": " + cuda_error_text(e) + " (code " + std::to_string((int) e) + "), device " +
            std::to_string(ordinal) + " of " + std::to_string(device_count());
 }
 
@@ -254,7 +255,7 @@ std::string device_code_error() {
     const cudaError_t e = cudaFuncGetAttributes(&a, poison_kernel);
     if (e == cudaSuccess) return {};
     cudaGetLastError();
-    return cudaGetErrorString(e);
+    return cuda_error_text(e);
 }
 
 DeviceInfo device_info(int ordinal) {
