@@ -42,7 +42,8 @@ bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv i
 ### IQ3_S packs
 
 For text or vision on one GPU with one session, the [IQ3_S GGUF conversion](../model-file/museglimmer.md#iq3_s-gguf)
-also accepts a matching Q4_K DFlash 2 drafter and `--vision-from BASE.basalt`. The two layouts use different weights and arithmetic.
+also accepts a matching Q4_K DFlash 2 drafter and `--vision-from BASE.basalt`, and the same converter reads
+ISTA-DASLab's GSQ-RCO mixed-type GGUFs. The two layouts use different weights and arithmetic.
 
 Ready-made 16 GB packs are published on Hugging Face, each with a text-only and a text + vision file:
 

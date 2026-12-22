@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -71,6 +72,31 @@ struct LayerWeights {
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
 };
+
+/// A layer's eight GGUF matrices (attn_q, gate, k, v, output, ffn gate, up, down) at 256-byte offsets in one slab.
+struct NativeSlab {
+    uint64_t off[8] = {}, bytes = 0;
+};
+
+/// Dense GGML types the native path keeps as stored (the ones the MMQ prompt and native MMVQ kernels read).
+inline bool native_dense_type(int t) noexcept {
+    switch (t) {
+        case 6: case 7: case 8: case 10: case 11: case 12: case 13: case 14:
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29: case 42:
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline uint64_t native_row_bytes(int t, int64_t n) noexcept {
+    return (uint64_t) basalt::kernels::iq_row_bytes(t, n);
+}
+
+/// GGUF path: bytes of the native matrices outside the layer slabs (the head and the drafter's quantized weights).
+uint64_t native_other_bytes(const Pack& pack, bool draft);
+/// GGUF path: every layer's eight-matrix slab layout, from the pack's tensor types and byte sizes.
+std::vector<NativeSlab> native_slabs_for(const Pack& pack);
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
 
@@ -182,6 +208,12 @@ private:
     uint64_t spill_slab_ = 0;                ///< bytes of one layer's slab (also the staging copy's size)
     uint64_t spill_host_bytes_ = 0;          ///< NVFP4 bytes of the streamed layers
     uint8_t* native_layers_dev_ = nullptr;   ///< GGUF path: the resident layers' slabs in one device allocation
+    std::vector<NativeSlab> native_slabs_;   ///< GGUF path: each layer's slab layout from its tensor types and bytes
+    uint64_t native_slab_offset(int from, int to) const {
+        uint64_t n = 0;
+        for (int i = from; i < to; ++i) n += native_slabs_[(size_t) i].bytes;
+        return n;
+    }
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;

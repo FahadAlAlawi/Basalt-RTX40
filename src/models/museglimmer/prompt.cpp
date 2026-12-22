@@ -231,7 +231,10 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 
 // A single dense matrix in the shared MMQ path. Null indices keep the prompt in input order.
 void PromptPath::quant_product(const Mat& w, const float* x, float* y, int64_t ld, int rows, cudaStream_t st) {
-    if (x) prefill::mmq::quantize(x, nullptr, q8_, w.type, w.K, w.K, rows, st);
+    if (x && (q8_src_ != x || q8_type_ != w.type || q8_rows_ != rows || q8_K_ != w.K)) {
+        prefill::mmq::quantize(x, nullptr, q8_, w.type, w.K, w.K, rows, st);
+        q8_src_ = x, q8_type_ = w.type, q8_rows_ = rows, q8_K_ = w.K;
+    }
     prefill::mmq::Product p;
     p.w = w.w;
     p.type = w.type;
@@ -251,6 +254,7 @@ void PromptPath::quant_product(const Mat& w, const float* x, float* y, int64_t l
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
     if (w.native) {
         bk::to_f32(static_cast<const uint16_t*>(act), native_x_, rows * w.K, st);
+        q8_src_ = nullptr;
         return quant_product(w, native_x_, y, ld, rows, st);
     }
     bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
@@ -285,6 +289,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     if (l0 == 0) attn_input(0);
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
+        q8_src_ = nullptr;              // the native x_ rows are rewritten every layer; re-quantize for each type
         if (paced && l % kSlice == 0) {
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
@@ -295,8 +300,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else if (g.native) {
             quant_product(w.q, native_x_, qg_, QG, rows, st);
-            quant_product(w.qgate, nullptr, qg_ + qd, QG, rows, st);
-            quant_product(w.k, nullptr, qg_ + 2 * qd, QG, rows, st);
+            quant_product(w.qgate, native_x_, qg_ + qd, QG, rows, st);
+            quant_product(w.k, native_x_, qg_ + 2 * qd, QG, rows, st);
             quant_product(w.v, native_x_, qg_ + 2 * qd + kd, QG, rows, st);
         } else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
@@ -314,7 +319,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
             bk::rms_norm_rows(x_, w.ffn_norm, native_x_, rows, E, g.rms_eps, st);
             quant_product(w.gate, native_x_, gate_, F, rows, st);
-            quant_product(w.up, nullptr, up_, F, rows, st);
+            quant_product(w.up, native_x_, up_, F, rows, st);
             prefill::mmq::swiglu_clamped_quantize(gate_, up_, q8_, w.down.type, rows, F, 0.f, st, nullptr, true);
             quant_product(w.down, nullptr, mlp_, E, rows, st);
         } else {

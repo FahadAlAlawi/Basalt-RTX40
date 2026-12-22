@@ -1,14 +1,25 @@
-"""Preserve Muse Glimmer 1.5 IQ3_S GGUF blocks and optional DFlash 2 Q4_K blocks."""
+"""Preserve Muse Glimmer 1.5 GGUF blocks (IQ3_S or GSQ-RCO mixed types) and optional DFlash 2 Q4_K blocks."""
 import json
 from pathlib import Path
 import tempfile
 
 import numpy as np
 
+import ggufq
 from gguf_reader import GGUFFile, GGML_TYPES
 from model_file import ModelFile, Stream, TENSOR_ALIGN, verify_all
 import model_sections as S
 import tokenizer
+
+# Dense GGML types the native path keeps as stored: K/IQ quants, IQ4_NL, Q8_0 and Q2_0.
+DENSE_TYPES = frozenset({8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42})
+
+
+def trim_shape(shape):
+    dims = list(shape)
+    while len(dims) > 1 and dims[-1] == 1:
+        dims.pop()
+    return dims
 
 
 def split_half_rows(part, rows):
@@ -30,34 +41,40 @@ def feature_blocks(part, h):
 
 
 def check_tensors(src, draft=False):
-    """Reject incomplete or differently quantized packs before opening the output."""
+    """Reject incomplete or unsupported packs before opening the output. The projections may be any dense GGML
+    type the native kernels read (uniform IQ3_S or GSQ-RCO's per-tensor mix); a drafter's selector and convolution
+    projections are BF16 or a quantized type the converter dequantizes to BF16."""
     h, f, vocab = 6656, 19968, 202048
-    typ, kv = (12, 1024) if draft else (21, 256)
+    kv = 1024 if draft else 256
     layers = {
-        "attn_q.weight": (typ, h, 4096), "attn_k.weight": (typ, h, kv), "attn_v.weight": (12, h, kv),
-        "attn_output.weight": (typ, 4096, h), "ffn_gate.weight": (typ, h, f), "ffn_up.weight": (typ, h, f),
-        "ffn_down.weight": (typ, f, h), "attn_norm.weight": (0, h), "ffn_norm.weight": (0, h),
-        "attn_q_norm.weight": (0, 128), "attn_k_norm.weight": (0, 128),
+        "attn_q.weight": (DENSE_TYPES, (h, 4096)), "attn_k.weight": (DENSE_TYPES, (h, kv)),
+        "attn_v.weight": (DENSE_TYPES, (h, kv)), "attn_output.weight": (DENSE_TYPES, (4096, h)),
+        "ffn_gate.weight": (DENSE_TYPES, (h, f)), "ffn_up.weight": (DENSE_TYPES, (h, f)),
+        "ffn_down.weight": (DENSE_TYPES, (f, h)), "attn_norm.weight": ((0,), (h,)),
+        "ffn_norm.weight": ((0,), (h,)), "attn_q_norm.weight": ((0,), (128,)),
+        "attn_k_norm.weight": ((0,), (128,)),
     }
-    expected = {"output_norm.weight": (0, h)}
     if draft:
-        expected.update({"fc.weight": (12, 5 * h, h), "enc.output_norm.weight": (0, h),
-                         "selector_hidden.weight": (30, h, 256), "selector_predecessor.weight": (30, 256, vocab),
-                         "selector_successor.weight": (30, 256, vocab)})
+        expected = {"fc.weight": ((12,), (5 * h, h)), "enc.output_norm.weight": ((0,), (h,)),
+                    "output_norm.weight": ((0,), (h,)),
+                    "selector_hidden.weight": (DENSE_TYPES | {30}, (h, 256)),
+                    "selector_predecessor.weight": (DENSE_TYPES | {30}, (256, vocab)),
+                    "selector_successor.weight": (DENSE_TYPES | {30}, (256, vocab))}
         for group in ("attn", "ffn"):
-            layers[group + "_conv_base"] = (0, h, 2, 2)
-            layers[group + "_conv_proj.weight"] = (30, h, h // 4)
+            layers[group + "_conv_base"] = ((0,), (h, 2, 2))
+            layers[group + "_conv_proj.weight"] = (DENSE_TYPES | {30}, (h, h // 4))
     else:
-        expected.update({"token_embd.weight": (21, h, vocab), "output.weight": (14, h, vocab)})
-        layers.update({"attn_gate.weight": (21, h, 4096), "post_attention_norm.weight": (0, h),
-                       "post_ffw_norm.weight": (0, h)})
+        expected = {"output_norm.weight": ((0,), (h,)),
+                    "token_embd.weight": ((21, 30), (h, vocab)),
+                    "output.weight": (DENSE_TYPES, (h, vocab))}
+        layers.update({"attn_gate.weight": (DENSE_TYPES, (h, 4096)), "post_attention_norm.weight": ((0,), (h,)),
+                       "post_ffw_norm.weight": ((0,), (h,))})
     for i in range(5 if draft else 52):
         expected.update({f"blk.{i}.{key}": value for key, value in layers.items()})
     for t in src.tensors:
-        dims = list(t.shape)
-        while dims and dims[-1] == 1:
-            dims.pop()
-        if expected.pop(t.name, None) != (t.type_id, *dims):
+        dims = trim_shape(t.shape)
+        rule = expected.pop(t.name, None)
+        if rule is None or t.type_id not in rule[0] or tuple(dims) != rule[1]:
             raise ValueError(f"unexpected or duplicate tensor {t.name} (type {t.type_id}, shape {dims})")
     if expected:
         raise ValueError(f"missing tensor {next(iter(expected))}")
@@ -65,6 +82,20 @@ def check_tensors(src, draft=False):
 
 def rotary_chunks(part, rows):
     yield split_half_rows(part, rows)
+
+
+def dequant_to_bf16(part, t):
+    """A quantized drafter tensor (selector or convolution projection) as BF16, the form the drafter kernels read."""
+    path, offset, size = part
+
+    def chunks():
+        raw = np.memmap(path, mode="r", offset=offset, dtype="u1", shape=size)
+        vals = ggufq.dequantize(raw, ggufq.GGMLQuantizationType[t.type_name])
+        out = np.ascontiguousarray(ggufq.quantize(vals.astype(np.float32, copy=False),
+                                                  ggufq.GGMLQuantizationType.BF16))
+        yield out.tobytes()
+
+    return Stream(t.elements * 2, chunks())
 
 
 def feature_chunk(part, h, j):
@@ -195,7 +226,7 @@ def build(a):
             continue
         if t.name.endswith(("attn_q.weight", "attn_k.weight")):
             part = Stream(part[2], rotary_chunks(part, t.shape[1]))
-        add(t.name, t.type_id, t.shape[:1 if t.type_id == 0 else 2], part)
+        add(t.name, t.type_id, trim_shape(t.shape), part)
     if not q_scale or not np.isfinite(q_scale) or q_scale < 0:
         raise ValueError("no query scale")
     kv["museglimmer.attention.q_scale"] = q_scale
@@ -230,7 +261,12 @@ def build(a):
                 continue
             key = aliases.get(t.name, t.name).replace("ffn_norm.", "post_attention_norm.")
             key = key.replace("_conv_proj.weight", "_conv.weight").replace("_conv_base", "_conv.base")
-            add("dflash." + key, t.type_id, t.shape, part)
+            typ = t.type_id
+            if (t.name in ("selector_hidden.weight", "selector_predecessor.weight", "selector_successor.weight")
+                    or t.name.endswith("_conv_proj.weight")) and typ != 30:
+                part = dequant_to_bf16(part, t)
+                typ = 30
+            add("dflash." + key, typ, trim_shape(t.shape), part)
     vkv, vtensors, vparts = vision_sections(a)
     kv.update(vkv)
     for key, t in vtensors.items():
