@@ -47,6 +47,7 @@ M_START, M_MESSAGE, M_EOM, M_EOT = (MARK[tag] for tag in FRAMING)
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 _INVOKE = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
 _PARAM = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:parameter>', re.S)
+_ATEM_TAG = re.compile(r"</?atem:[A-Za-z_][^>]*>")
 _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
 _RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
 _IDENT = r"[A-Za-z0-9_\-]+"
@@ -114,6 +115,14 @@ def _unattr(s: str) -> str:
             .replace("&amp;", "&"))
 
 
+def _trail_space_end(text: str, end: int) -> int:
+    """`end`, extended over trailing whitespace when only whitespace follows."""
+    k = end
+    while k < len(text) and text[k].isspace():
+        k += 1
+    return len(text) if k == len(text) else end
+
+
 def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
     """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke."""
     calls = []
@@ -129,6 +138,28 @@ def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
             args[key] = frontend._decode_param(p.group(2), props.get(key))
         calls.append((name, args))
     return calls or None
+
+
+def recover_call(body: str, tools: dict) -> list[tuple[str, dict]] | None:
+    """A tool call from an orphaned call tail (parameters without the opening tags), when one declared tool
+    unambiguously owns every parameter written there; None otherwise."""
+    params = list(_PARAM.finditer(body))
+    if not params:
+        return None
+    keys = {_unattr(p.group(1)) for p in params}
+    matches = []
+    for name, tool in tools.items():
+        props = frontend._tool_properties(tool)
+        if not keys <= set(props):
+            continue
+        schema = tool.get("parameters") if isinstance(tool, dict) else None
+        required = schema.get("required") if isinstance(schema, dict) else None
+        if isinstance(required, list) and not set(required) <= keys:
+            continue
+        args = {_unattr(p.group(1)): frontend._decode_param(p.group(2), props.get(_unattr(p.group(1))))
+                for p in params}
+        matches.append((name, args))
+    return matches if len(matches) == 1 else None
 
 
 class GlimmerParser:
@@ -203,18 +234,111 @@ class GlimmerParser:
             self.buf = self.buf[len(self.buf) - keep:]
         return False
 
-    def _emit_calls(self, out: list, body: str) -> None:
-        calls = parse_calls(body, self.tools)
-        if calls is None:                   # a message to a tool with no call in it: text
-            if body:
-                out.append(Event("content", body))
-            return
+    def _emit_call_list(self, out: list, calls) -> None:
         for name, args in calls:
             call = ToolCall(name=name, arguments=args)
             if self.stream_tools:
                 out.append(Event("tool_start", call=call))
                 out.append(Event("tool_args", json.dumps(args, ensure_ascii=False, separators=(",", ":")), call=call))
             out.append(Event("tool_call", call=call))
+
+    def _emit_calls(self, out: list, body: str) -> None:
+        calls = parse_calls(body, self.tools)
+        if calls is None:                   # a message to a tool with no call in it: text
+            if body:
+                out.append(Event("content", body))
+            return
+        self._emit_call_list(out, calls)
+
+    def _content_chunk(self, out: list, text: str) -> None:
+        """Emit answer text, taking Muse tool markup out of it: a whole call block becomes its call, an orphaned
+        tail is recovered when one tool owns its parameters, and unmatched markup never reaches content."""
+        if not text:
+            return
+        if not self.tools:
+            out.append(Event("content", text.replace(M_MESSAGE, MESSAGE)))
+            return
+        pos = 0
+        while pos < len(text):
+            m = _ATEM_TAG.search(text, pos)
+            if not m:
+                chunk = text[pos:]
+                k = min((i for tag in ("<atem:", "</atem:") if (i := chunk.find(tag)) >= 0), default=-1)
+                if k >= 0:
+                    chunk = chunk[:k]           # a cut-off tag: markup, not answer text
+                if chunk:
+                    out.append(Event("content", chunk.replace(M_MESSAGE, MESSAGE)))
+                return
+            if m.start() > pos:
+                out.append(Event("content", text[pos:m.start()].replace(M_MESSAGE, MESSAGE)))
+            start = m.start()
+            if text.startswith(CALLS, start):
+                end = text.find(CALLS_END, start + len(CALLS))
+                if end >= 0:
+                    block = text[start:end + len(CALLS_END)]
+                    calls = parse_calls(block, self.tools)
+                    if calls is None:
+                        calls = recover_call(block, self.tools)
+                    if calls:
+                        self._emit_call_list(out, calls)
+                    pos = _trail_space_end(text, end + len(CALLS_END))
+                    continue
+            if text.startswith("<atem:invoke", start):
+                end = text.find(INVOKE_END, start)
+                if end >= 0:
+                    end += len(INVOKE_END)
+                    calls = parse_calls(text[start:end], self.tools)
+                    if calls:
+                        self._emit_call_list(out, calls)
+                        tail = text[end:].lstrip()
+                        if tail.startswith(CALLS_END):
+                            end = len(text) - len(tail) + len(CALLS_END)
+                    pos = _trail_space_end(text, end)
+                    continue
+            last = max((text.rfind(tag, start) for tag in (PARAM_END, INVOKE_END, CALLS_END)), default=-1)
+            if last >= 0:
+                end = max(text.rfind(tag, start) + len(tag) for tag in (PARAM_END, INVOKE_END, CALLS_END)
+                          if text.rfind(tag, start) >= 0)
+                body = text[start:end]
+                calls = recover_call(body, self.tools)
+                if calls:
+                    self._emit_call_list(out, calls)
+                pos = _trail_space_end(text, end)
+                continue
+            pos = m.end()                   # a lone tag with no call body: drop the markup
+        return
+
+    def _text_content(self, out: list) -> bool:
+        i, n = self._end()
+        if i >= 0:
+            if i:
+                self._content_chunk(out, self.buf[:i])
+            self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
+            self.header_prefix = START + ROLE
+            return True
+        b = self.buf
+        p = -1
+        for tag in ("<atem:", "</atem:"):
+            if (k := b.find(tag)) >= 0 and (p < 0 or k < p):
+                p = k
+        if p >= 0:
+            if p:
+                out.append(Event("content", b[:p].replace(M_MESSAGE, MESSAGE)))
+                self._prev_word = _is_word(b[p - 1])
+            self.buf = b[p:]               # hold the markup until the message ends and it can be resolved whole
+            return False
+        keep = _bare_tail(b, self._prev_word)
+        for tag in ("<atem:", "</atem:"):
+            for k in range(min(len(tag) - 1, len(b)), 0, -1):
+                if b.endswith(tag[:k]):
+                    keep = max(keep, k)
+                    break
+        if len(b) > keep:
+            chunk = b[:len(b) - keep]
+            out.append(Event("content", chunk.replace(M_MESSAGE, MESSAGE)))
+            self._prev_word = _is_word(chunk[-1])
+            self.buf = b[len(b) - keep:]
+        return False
 
     def _call(self, out: list) -> bool:
         i, n = self._end()
@@ -232,6 +356,8 @@ class GlimmerParser:
                 more = self._header(out)
             elif self.state == "call":
                 more = self._call(out)
+            elif self.state == "content" and self.tools:
+                more = self._text_content(out)
             else:
                 more = self._text(out)
             if not more:
@@ -245,6 +371,8 @@ class GlimmerParser:
             body = self.buf.replace(M_MESSAGE, MESSAGE)
             if parse_calls(body, self.tools):
                 self._emit_calls(out, body)
+        elif self.state == "content" and self.tools:
+            self._content_chunk(out, self.buf)
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))
