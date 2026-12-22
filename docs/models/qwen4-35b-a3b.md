@@ -104,6 +104,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 
 ## Memory and cards
 
+Which model should I run on my card? This model runs on a 16 GB NVIDIA Ada (`sm_89`) card with part of its experts in system RAM. The card holds the dense weights, KV cache, and as many expert slots as fit; the remaining experts stay in RAM.
+
 ### Direct n-gram row cache
 
 With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.

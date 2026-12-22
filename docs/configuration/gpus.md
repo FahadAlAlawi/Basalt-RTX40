@@ -179,6 +179,8 @@ main card that holds every expert a peer holds copies only.
 
 ## Peer mode
 
+Use `--gpu-mode peer` (or `gpu-mode: "peer"` in a config) to let another GPU help the main card with experts and prompt rows. With `--gpu-mode peer`, the second card is the peer; `gpu-mode peer` is the peer mode setting.
+
 - **Experts (Flash-Next, DeepSeek, Hy4-flash, Inkling, ERNIE-5.5, GLM-5.3-Flash).** Each peer holds experts the main card does not and computes their rows in
   every decode window, following the conversation like the main card's cache. The rows are the main card's kernels' rows, so where an
   expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
