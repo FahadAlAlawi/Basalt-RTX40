@@ -2,7 +2,6 @@
 // json-schema-to-grammar (schema_convert.cpp, json_schema.cpp); this file adds the tool-call and request grammars.
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
-
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -10,13 +9,9 @@
 #include <stdexcept>
 
 #include "schema_internal.hpp"
-
 namespace basalt::program::grammar {
-
 namespace {
-
 using Type = JsonValue::Type;
-
 std::string literal(const std::string& s) { return gbnf_format_literal(s); }
 
 std::string join(const std::vector<std::string>& v, const std::string& sep) {

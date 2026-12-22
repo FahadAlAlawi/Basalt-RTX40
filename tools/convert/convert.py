@@ -207,7 +207,6 @@ from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_recor
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
 
-
 def json_safe(v):
     """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
     if isinstance(v, float) and not math.isfinite(v):
@@ -216,11 +215,9 @@ def json_safe(v):
         return [json_safe(x) for x in v]
     return v
 
-
 def load_vision_helper():
     import pack_vision
     return pack_vision.vision_sections
-
 
 def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
     """The tokenizer files (tools/tokenizer.py) of the model's first shard, written under `out_dir`/tokenizer."""
@@ -228,12 +225,10 @@ def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
     tokenizer.extract(first_gguf, out_dir)
     return sorted(p for p in (out_dir / "tokenizer").iterdir() if p.is_file())
 
-
 def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
     return GGUFFile(first_gguf).metadata.get("general.architecture")
-
 
 def source_tensors(model: S.SourceModel, own_sections=()):
     """(kv, [(name, shard path, absolute offset, size, TensorInfo)]) over every shard, expert tensors and the tensors
@@ -252,7 +247,6 @@ def source_tensors(model: S.SourceModel, own_sections=()):
     tensors.sort(key=lambda x: (order.get(x[1], len(order)), str(x[1]), x[2]))
     return kv, tensors
 
-
 def source_paths(given) -> list[Path]:
     paths = [Path(p) for p in given]
     for p in paths:
@@ -260,14 +254,12 @@ def source_paths(given) -> list[Path]:
             die(f"missing input: {p}")
     return S.expand_shards(paths[0]) if len(paths) == 1 else paths
 
-
 def same_tokens(a, b) -> bool:
     """Two token lists of one vocabulary: equal, except that an unused id may be `[PADn]` in one (llama.cpp's name) and
     `<|reserved_token_n|>` in the other (tiktoken_tokenizer.py's, as in a pack built from the Qwen4 checkpoint)."""
     if a is None or b is None or len(a) != len(b):
         return a == b
     return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
-
 
 def convert(a) -> None:
     out = Path(a.out)
@@ -574,12 +566,10 @@ def convert(a) -> None:
     total = out.stat().st_size
     print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
-
 def convert_bf16(a) -> None:
     """--nvfp4: the hy4flash release pack from the BF16 GGUF."""
     import hy4flash_bf16
     hy4flash_bf16.build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_tokenizer)
-
 
 def warn_unofficial():
     msg = ("WARNING: packs converted yourself are significantly slower than the official .basalt files. "
@@ -588,7 +578,6 @@ def warn_unofficial():
         msg = f"\033[1;31m{msg}\033[0m"
     print(msg, file=sys.stderr, flush=True)
 
-
 def checkpoint_model_type(d: Path) -> str | None:
     """The `model_type` of a checkpoint directory's config.json (None when it has none)."""
     cfg = d / "config.json"
@@ -596,14 +585,12 @@ def checkpoint_model_type(d: Path) -> str | None:
         return None
     return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
 
-
 def convert_muse_gguf(a, ap):
     import museglimmer_gguf
     try:
         museglimmer_gguf.build(a)
     except (KeyError, ValueError, OSError, S.ConvertError) as exc:
         ap.error(str(exc))
-
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -981,9 +968,7 @@ def main():
         a.name = a.name or arch.default_name(a.gguf[0], GGUFFile(Path(a.gguf[0])).metadata)
     convert(a)
 
-
 _PART_CUT: tuple[str, int] | None = None
-
 
 def cut_into_parts() -> list[str]:
     """After a conversion: a pack over --max-part-gb is cut where it lies into NAME-01.basalt, NAME-02.basalt, ..."""
@@ -998,7 +983,6 @@ def cut_into_parts() -> list[str]:
     for f in files:
         print(f"part {f}  {Path(f).stat().st_size} bytes")
     return files
-
 
 if __name__ == "__main__":
     main()
