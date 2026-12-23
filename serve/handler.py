@@ -34,7 +34,6 @@ from serve.handler_pages import CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 
-
 # Routes that answer only a POST. A GET on one is a client that probed the address (a connectivity check from an
 # editor or an HTTP tool) rather than a path that does not exist, so it is told the method, not "not found" (#1220).
 POST_ONLY_PATHS = frozenset({
