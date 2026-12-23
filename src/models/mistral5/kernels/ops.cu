@@ -460,8 +460,8 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 
 template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* __restrict__ state,
-                                                                   float* __restrict__ state_out, int rows, int heads,
+                                                                   int64_t ld_ab, const float* state,
+                                                                   float* state_out, int rows, int heads,
                                                                    float* __restrict__ out) {
     bk::pdl_wait();
     scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
@@ -581,8 +581,8 @@ constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;   // value rows of a
 template <int N>
 __global__ void __launch_bounds__(kScanBlkWarps * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
                                                                                const float* __restrict__ ab,
-                                                                               int64_t ld_ab, const float* __restrict__ state,
-                                                                               float* __restrict__ state_out, int rows, int heads,
+                                                                               int64_t ld_ab, const float* state,
+                                                                               float* state_out, int rows, int heads,
                                                                                float* __restrict__ out) {
     bk::pdl_wait();
     const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, part = lane & 7, rl = lane >> 3;

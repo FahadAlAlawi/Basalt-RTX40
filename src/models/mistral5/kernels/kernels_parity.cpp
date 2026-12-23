@@ -214,6 +214,15 @@ void test_gdp() {
     const auto out = host(d_out, oref.size());
     expect(rel_err(out, oref, 1e-2) < 1e-3, "gdp_scan output");
     expect(rel_err(host(d_S, S.size()), S, 1e-2) < 1e-3, "gdp_scan state");
+    {   // separate state and output buffers match the in-place call (state_out aliasing state) bitwise
+        float* s_in = dev(S0);
+        float* s_sep = zeros<float>(S.size());
+        float* o_sep = zeros<float>(oref.size());
+        gdp_scan(d_conv, d_ab, ABW, s_in, s_sep, R, s, o_sep, nullptr);
+        expect(host(s_sep, S.size()) == host(d_S, S.size()), "gdp_scan separate state matches the in-place state");
+        expect(host(o_sep, oref.size()) == out, "gdp_scan separate output matches the in-place call's output");
+        cudaFree(s_in), cudaFree(s_sep), cudaFree(o_sep);
+    }
 
     {   // Rebuild the same state from partial windows at different offsets.
         float* committed = dev(S0);
@@ -244,6 +253,15 @@ void test_gdp() {
         float* d_S2 = dev(S0);
         float* d_o2 = zeros<float>(oref.size());
         gdp_scan_prompt(d_conv, C, d_abw, LW, d_S2, d_S2, R, s, d_o2, nullptr);
+        {   // separate buffers match the in-place prompt call bitwise
+            float* s_in = dev(S0);
+            float* s_sep = zeros<float>(S.size());
+            float* o_sep = zeros<float>(oref.size());
+            gdp_scan_prompt(d_conv, C, d_abw, LW, s_in, s_sep, R, s, o_sep, nullptr);
+            expect(host(s_sep, S.size()) == host(d_S2, S.size()), "gdp_scan_prompt separate state matches the in-place state");
+            expect(host(o_sep, oref.size()) == host(d_o2, oref.size()), "gdp_scan_prompt separate output matches the in-place call's output");
+            cudaFree(s_in), cudaFree(s_sep), cudaFree(o_sep);
+        }
         report_error("prompt scan output", host(d_o2, oref.size()), oref);
         report_error("prompt scan state", host(d_S2, S.size()), S);
         expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");
