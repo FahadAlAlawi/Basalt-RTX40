@@ -101,6 +101,11 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (d.stq_dq_bytes == 0 && pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
+/// Startup floor for a card's prompt workspaces: the least chunk's workspaces and the margin. The prompt path plans
+/// a chunk from the free memory at prompt time (plan_chunk, down to kMinChunk), so a startup keep sized for
+/// kGridChunk refuses tight cards whose free memory carries a smaller chunk.
+inline uint64_t start_keep_bytes(const Dims& d) { return chunk_bytes(d, kMinChunk, kMinChunk) + kMargin; }
+
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;

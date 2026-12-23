@@ -46,6 +46,9 @@ int main() {
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
+    // the start's prompt floor is the least chunk's workspace plus the margin, not the grid chunk's
+    CHECK(start_keep_bytes(d) == chunk_bytes(d, kMinChunk, kMinChunk) + kMargin);
+    CHECK(start_keep_bytes(d) < workspace_bytes(d, kGridChunk) + kMargin);
     // plenty of memory: the full chunk
     Fit f = plan_chunk(d, 24 * GiB, kMargin, kLong);
     CHECK(f.chunk == kMaxChunk && f.error.empty());
