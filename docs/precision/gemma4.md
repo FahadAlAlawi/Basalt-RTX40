@@ -56,11 +56,6 @@ Prompt chunks round differently from decoded rows; a read of up to 16 tokens run
 
 ## Against the reference
 
-`basalt-bench --quality` against each model's vLLM BF16 reference ([quality suite](quality-suite.md)): the full set, assistant
-rows, conversation-bootstrap error bars, one RTX 5090 at 400 W, drafting off, the prompt before a conversation's first scored
-row read as prompt chunks and the rest in verify windows of 16. Conversations longer than 5,120 tokens (7 of 417) are skipped
-at the default `--quality-max-context`.
-
 | Pack | Conversations, rows | KLD mean | Top-1 | PPL ratio |
 | --- | --- | ---: | ---: | ---: |
 | 12B, FP8 | 410, 208,899 | 0.0126 ± 0.0006 | 97.34 ± 0.08% | 1.0138 |
@@ -69,6 +64,3 @@ at the default `--quality-max-context`.
 
 For scale, Unsloth's UD-Q4_K_M GGUF of the 26B A4B (llama.cpp) scores 0.0146 ± 0.0008 and 97.40 ± 0.08% over all 417
 conversations (220,423 rows): it includes the 7 long ones, so it is not the same row set.
-
-The smoke slice (21 conversations, 11,864 rows) of the 26B A4B: 0.0236 ± 0.0045 and 96.92% on an RTX 5090 that holds every
-expert; 0.0235 ± 0.0044 and 96.90% on an RTX 5060 Ti alone with 24 of each layer's 128 experts in RAM on the CPU.

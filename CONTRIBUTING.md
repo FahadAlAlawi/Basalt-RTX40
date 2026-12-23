@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to Basalt-RTX40!
 
-Basalt-RTX40 is an independent adaptation of [Basalt](https://github.com/jesdga95/basalt), dedicated to NVIDIA Ada Lovelace architecture (`sm_89`) and the complete NVIDIA RTX 40-Series GPU lineup.
+Basalt-RTX40 is an independent adaptation of [Basalt](https://github.com/jesdga95/basalt), dedicated to NVIDIA Ada Lovelace architecture (`sm_89`) on the NVIDIA RTX 40-Series GPU lineup.
 
 The goal is to make high-performance local LLM inference accessible to RTX 40-Series users through continued development, testing, optimization, and community collaboration.
 
@@ -14,7 +14,7 @@ There are several ways to help improve Basalt-RTX40:
 
 ### 1. Bug Reports
 
-Found a problem? Please report it through [GitHub Issues](https://github.com/FahadAlAlawi/basalt-RTX40/issues).
+Found a problem? Please report it through [GitHub Issues](../../issues).
 
 Include the following information whenever possible:
 
@@ -32,11 +32,7 @@ Testing on different RTX 40-Series GPUs is extremely valuable.
 
 If you own an RTX 4090, 4080, 4070, or 4060, your feedback can help verify compatibility, identify hardware-specific issues, and improve performance across the entire lineup.
 
-The fastest contribution that needs no code: a benchmark row from your card.
-
-1. Run `basalt-bench --community --model PACK --submitter YourName`. It writes the row to its own file under `docs/community/runs/`.
-2. Review the file. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community`.
-3. Commit the new or changed file and open a pull request; the `community` workflow runs the same check.
+Benchmark results on Ada `sm_89` cards are welcome in issue reports or pull requests, with the exact model, pack, command, and hardware details included.
 
 Useful contributions include:
 
@@ -89,7 +85,7 @@ Before submitting a pull request:
 4. Clearly describe what was changed and why.
 5. Include relevant test results and benchmarks where applicable.
 
-Submit your contribution through [GitHub Pull Requests](https://github.com/FahadAlAlawi/basalt-RTX40/pulls).
+Submit your contribution through [GitHub Pull Requests](../../pulls).
 
 All contributions are subject to review before merging.
 
@@ -97,8 +93,8 @@ All contributions are subject to review before merging.
 
 Basalt-RTX40 is specifically maintained for NVIDIA Ada Lovelace architecture (`sm_89`).
 
-- Supported target: NVIDIA RTX 40-Series.
-- Unsupported target: NVIDIA RTX 50-Series (Blackwell).
+- Supported target: NVIDIA Ada Lovelace (`sm_89`), NVIDIA RTX 40-Series.
+- Architecture scope: `sm_89` only.
 - Upstream reference: [jesdga95/basalt](https://github.com/jesdga95/basalt).
 
 Please keep proposed changes aligned with the project's Ada-only direction.

@@ -28,30 +28,6 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
 
 ## Memory
 
-- **Context:** `--max-context`, default 8,192, up to the model's 262,144; past it with `--rope-scaling yarn --rope-scale F`
-  (up to 262,144 x F; [configuration](../configuration/index.md#context-and-kv-cache)), which also changes short prompts'
-  output, so leave it off below 262,144 ([precision](../precision/qwen38-27b.md#context-past-262144)).
-  `--kv fp16` (default) takes 64 KiB per position over the 16 attention layers, `--kv int8` 33 KiB (int8 codes with an fp16
-  scale per 64 values), `--kv nvfp4` 18 KiB (E2M1 codes with an E4M3 scale per 16 values, keys turned by a Hadamard
-  transform) and the experimental `--kv k8v5` 29 KiB (Q8_0 K and Q5_1 V, both turned by the Hadamard transform;
-  [precision](../precision/qwen38-27b.md)). On a 32 GB card one slot holds about 190K positions in fp16 and the
-  full 262,144 in int8. `--kv nvfp4` adds one int8 copy of a layer's positions that prompt chunks read (2 KiB per position
-  of `--max-context`); it and `--kv k8v5` run on one card (a second card in either `gpu-mode` is refused with the reason) and
-  not with `--kv-resident`.
-- On one card or with a peer, the default **elastic KV pool** maps pages as conversations grow. A split allocates each
-  slot's KV at startup. The engine sizes the pool after allocating the prompt workspace, keeping `--vram-reserve-mib`
-  and a separate 1,024 MiB (1,536 MiB with vision enabled) outside the pool for later allocations. If the pool budget
-  cannot hold one conversation at the requested context, startup reports the required and available amounts.
-  The “free with everything loaded” line reads the device again and may include capacity the pool will back later.
-- **K/V streaming:** `--kv-resident N` (default 0, off) keeps each attention layer's first N positions on the card and the
-  rest in page-locked RAM, so a context or slots whose cache does not fit the card still starts. Attention reads every
-  position for every token, so each decoded token reads all positions past N over the bus: decode slows with every position
-  in RAM. A prompt chunk copies each layer's positions in RAM to the card once (one layer's worth of VRAM, kept for the run)
-  while the layers before it run, so prompt reads stay close. The output is bitwise the same as with every position on the
-  card. With `--kv-resident` below the context the second card does not read prompts ([below](#peer-long-prompts-on-a-second-card)).
-  One RTX 5090 at 400 W on a PCIe 5.0 x8 link (28.8 GB/s measured host to card), `--kv int8`, a 250,038-token prompt
-  (repeating text, which drafts well), 64 to 256 tokens decoded:
-
   | Positions in RAM | Prompt read | Decode, `--spec 0` | Decode, drafted |
   | --- | --- | --- | --- |
   | none (`--kv-resident 0`) | 4,345 tok/s | 45.4 tok/s | 79.0 tok/s |
@@ -59,18 +35,6 @@ width from the pack; the GDN and attention kernels are shared with Flash-Next.
   | 64K | 4,212 tok/s | 8.6 tok/s | 15.7 tok/s |
   | 128K | 4,183 tok/s | 4.7 tok/s | 8.4 tok/s |
   | 200K | 4,171 tok/s | 3.1 tok/s | |
-
-  Each position in RAM costs a token 33 KiB of bus reads (`--kv fp16`: 64 KiB; 60K positions at a 120K prompt decode at
-  6.3 tok/s against 59.9). Decode reads them at about 24 GB/s of the link's 28.8, so the link sets the speed.
-  With every position on the card, decode attention fetches each chunk of the cache while the one before it is computed. Decode
-  (default drafting, a book's summary, an RTX 5090 at 400 W, interleaved runs): 108 to 122 tok/s at
-  131K and 70 to 86 at 250K with `--kv int8`, 107 to 116 at 131K with `--kv fp16`; `--spec 0` at 250K, 44 to 51. The tokens are
-  identical.
-- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64; served on one card or with a peer, a slot's
-  cells and recurrent state come from the KV pool while it holds a conversation, beside one conversation of the whole context,
-  and the window scratch is sized for N slots ([running](../running.md#concurrent-requests)). With `split` each slot holds the whole context's cells on every card: `--max-running N` sets the slots.
-- **Cards:** one card by default; a second Blackwell card is `gpu-mode peer` (it reads long prompts) or `split` (it holds the
-  later layers). `split` also runs on three to eight cards ([cards](#cards)).
 
 ## Drafting
 
@@ -91,9 +55,6 @@ A tree consisting of one chain uses the ordinary causal verifier; branches use a
 state updates. Sampled requests use causal chains; narrow lists without a seed use rejection sampling.
 The draft backbone batches across slots; pending trees verify individually. Tree arithmetic can change rounding and
 greedy output ([precision](../precision/qwen38-27b.md#ubtree-verification)).
-
-One RTX 5090 at 475 W, int8 KV, default windows, ABBA followed by BAAB (four cold engine runs per pack,
-standard fixture order), mean tok/s and sample standard deviation:
 
 | Fixture | DFlash 2 | UBTree |
 | --- | ---: | ---: |
@@ -123,26 +84,6 @@ Both give the same tokens as one card (greedy, checked at 65,536 context on conv
 
 ## Peer: long prompts on a second card
 
-With `gpu-mode peer` the second card holds the last layers (the cut comes from the shares, by default the cards' memory bandwidth) and the KV cache of their attention layers. A prompt part longer than two chunks (8,192 tokens) is read as a
-pipeline: the main card
-reads the first layers of a chunk and hands its rows over through page-locked RAM, the second card reads the remaining layers of
-that chunk while the main card reads the next one, and each chunk's KV cells come back as it finishes. The main card reads the
-last one or two chunks whole once the second card's recurrent state is back, so decoding, the conversation cache and later
-requests find the session a read on the main card alone leaves: the output is the same to the bit (the second card runs the
-main card's kernels on the same rows). Log lines start with `prompt split:`. Decoding never uses the second card.
-A 64K prefill reads 17% faster than on one card (7,410 against 6,336 tok/s, an RTX 5090 at 400 W with an RTX 5060 Ti at 180 W,
-ABBA); decode is unchanged.
-A prompt read is compute-bound, so a card with less compute than its memory bandwidth suggests reads fewer layers than the bandwidth
-default gives it: on an RTX 5090 with an RTX 5060 Ti, `"gpu-share": "3,1"` (the 5060 Ti reads layers 48 to 63) reads 16K and 64K
-prompts a few percent faster than the default shares (layers 51 to 63).
-
-The start line names it (`gpus: peer; RTX 5090 (nvidia-smi 0) main, share ...; RTX 5060 Ti (nvidia-smi 1) peer, share ...`), then
-`prompt split: CUDA1 reads layers 51-63 of prompts over 8192 tokens; N GiB of page-locked hand-off buffers`. The second card holds
-its layers, their attention layers' cells and a chunk's scratch: 6 to 9 GiB, 8.7 GiB at 262,144 positions in `int8`. A peer that
-would read nothing is refused with the reason, instead of idling: a context of 8,192 or less holds no prompt that a second card
-would read (raise `--max-context`), `--kv-resident` below the context keeps part of the cache in RAM, or the card has no room for its
-layers.
-
 The line works with everything a read on the main card does: the KV pool's slots (a slot's read runs while the others wait: the line
 reads a whole prompt across the cards, not the canonical grid's chunks beside windows), pictures and video (a picture's rows go through the main card; the text before and after reads across the cards), the conversation cache and
 its checkpoints, the thinking budget. A cancelled request is met within two chunks on either card (0.9 s into a 16K read and 1.4 s into a 40K one, against 0.5 and 0.8 s on one card)
@@ -170,16 +111,6 @@ Three or more cards (up to eight) each hold one band; the residual is handed fro
   first layers. With the MTP drafter (no block drafter in the pack) a prompt runs chunk by chunk.
 - **`--kv-resident`** applies on both cards: each keeps the first N positions of its attention layers in VRAM.
 
-What a split costs per window on an RTX 5090 (400 W) with an RTX 5060 Ti (180 W), PCIe x8 without GPU-to-GPU access, conversation,
-cold, three runs each: about 0.37 ms per layer the 5060 Ti runs. ms per window, `--spec 0` / drafted (`--spec 16`):
-
-| Layers on the 5060 Ti | `--spec 0` | `--spec 16` |
-| --- | ---: | ---: |
-| none (one card) | 11.2 | 14.4 |
-| 8 (cut 56) | 13.9 | 17.4 |
-| 16 (cut 48) | 17.2 | 20.6 |
-| 20 (cut 44) | 18.8 | 22.4 |
-
 ## Images and video
 
 `--vision dynamic`: the encoder's weights wait in page-locked RAM and go to the card for each request's pictures. Video works as
@@ -193,15 +124,3 @@ for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
 - A second card either reads long prompts (`peer`) or runs the later layers (`split`), never both; no second-card drafting.
 
 ## Speed
-
-`basalt-bench` on an RTX 5090 at 400 W, `--kv fp16` unless stated, the pack with the block drafter, cold first runs (one card except the last three rows):
-
-| | Result |
-| --- | --- |
-| Prompt read, 4k / 16k / 32k / 64k tokens | 12,735 / 10,850 / 8,751 / 6,201 tok/s |
-| Decode, plain (`--spec 0`, conversation) | 90 tok/s |
-| Decode, drafted (conversation, struct, prose) | 262, 776, 194 tok/s |
-| Decode, 2 / 4 slots, every slot on the same chat, all slots together | 408 / 566 tok/s |
-| Prompt read, 8k / 16k / 32k / 64k, one card, then with an RTX 5060 Ti (180 W) as the prompt split's stage | 12,072 / 10,716 / 8,654 / 6,137, then 13,606 / 12,699 / 10,518 / 7,570 tok/s (+13% / +19% / +22% / +23%) |
-| The same with `--kv int8` | 12,822 / 12,070 / 10,644 / 8,637, then 14,610 / 14,828 / 13,214 / 10,991 tok/s (+14% / +23% / +24% / +27%) |
-| Prompt read, 4k / 16k / 32k / 64k, `--kv int8`, split across the RTX 5090 and an RTX 5060 Ti at layer 56, then 48 ([split](#split-later-layers-when-they-do-not-fit-one-card)) | 12,272 / 13,245 / 11,883 / 9,682, then 9,824 / 13,238 / 12,557 / 10,558 tok/s (a 4k prompt is one chunk: nothing overlaps) |

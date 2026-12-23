@@ -116,7 +116,7 @@ if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
-                 src/program/tokenizer/unicode_flags.cpp)
+                 src/program/tokenizer/pretok_cased.cpp src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
@@ -197,6 +197,8 @@ add_dependencies(basalt-bench basalt basalt-device)
 add_dependencies(basalt_bench_objects git_stamp)
 add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(basalt git_stamp)          # `basalt --version` names the commit
+target_include_directories(basalt PRIVATE ${CMAKE_BINARY_DIR}/stamp)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-bench)

@@ -187,7 +187,8 @@ void launch_half(const void* w, const void* x, float* y, int n_in, int n_out, in
 
 }  // namespace
 
-bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
+bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out, int ncols) {
+    if (ncols < 1 || ncols > kMaxCols) return false;
     // qproj_half_kernel's body is built for compute capability 9.0 only (below it the kernel is a __trap()), and nothing
     // else here looks at the card: dense_tc_pair_mask() is 0 below 9.0 (dense_tc.cu's tc_bulk_ok). Without this a
     // 2560-wide model on an 8.9 card of 128 SMs or more (RTX 4090) would launch the trap.
@@ -203,7 +204,7 @@ bool qsa_qproj_half_supported(int type, const void* w, int n_in, int n_out) {
 
 void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, int half,
                     int blocks, void* stream) {
-    if (!qsa_qproj_half_supported(type, w, n_in, n_out) || ncols < 1 || ncols > kMaxCols || (half != 0 && half != 1) ||
+    if (!qsa_qproj_half_supported(type, w, n_in, n_out, ncols) || (half != 0 && half != 1) ||
         ((uintptr_t) x & 3) != 0) {
         basalt::log::error("basalt", "qsa_qproj_half: type %d n_in %d n_out %d ncols %d not supported", type, n_in, n_out,
                            ncols);

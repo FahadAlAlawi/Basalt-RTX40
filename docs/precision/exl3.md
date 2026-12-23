@@ -5,8 +5,6 @@ Conversion: [Flash-Next EXL3 pack](../model-file/qwen38-flash-next.md#flash-next
 [Qwen4-35B-A3B EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack). The measurements below are Flash-Next's.
 Method: [wikitext KLD](quality.md#wikitext-kld); the [quality suite](quality-suite.md) has no Flash-Next reference yet.
 
-Test setup: RTX 5080 16 GB (PCIe 4.0 x16) at 396 W, Ryzen 9 5900X, 62 GB of system RAM, one card, default flags. Each number names its pack.
-
 EXL3 layers run the device-planned decode tail on the main card, as the other native formats do. A single-stream window
 has no PCIe share, so the experts the card does not hold run on the CPU; batch windows and the route flags
 (`--route-tail-skip`, `--route-prior`) apply. EXL3 packs have no CPU warm-up.
@@ -62,11 +60,6 @@ Q8_0 n-gram table, not the checkpoint's.
 
 ### N-gram table rows
 
-The 3.68 bpw pack with the base pack's Q8_0 table (Qwen3.8-FN-EXL3-3.68) against the same pack with the checkpoint's
-EXL3R_8 table (Qwen3.8-FN-EXL3-3.68-ng8). Quality is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, `--t 3`,
-both at the same expert placement (`pcie_frac` 0.55). Speed is `basalt-bench -t conv,struct,prose -p 16384 --seed 1` at a 396 W power
-limit on an RTX 5080, one build and session, two alternating rounds (first / second).
-
 | Table | Table size (B) | Mean KLD | Top-1 agreement | PPL | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Base's Q8_0 | 54,400,261,120 | 0.06300 | 91.99% | 3.3182 | 2,971 / 2,977 | 69 / 70 | 106 / 108 | 75 / 74 |
@@ -93,10 +86,6 @@ and to `tools/convert/exl3.py`'s checksums): passes.
 tiers as it would for a user. The EXL3 rows use `--kv int8`, and their 16K prompt and decode numbers come from separate
 commands. Each run is a fresh engine; two alternating rounds (first / second).
 
-The EXL3 rows below predate the prompt dequantizer's four-expert launch, which on an RTX 5090 at 475 W raised the 16K
-prompt from 4,830 to 5,108 tok/s at the default chunk and from 4,058 to 4,403 with `--prefill 8192`, leaving decode as
-it was. Their prompt column is therefore low by about 5%.
-
 | Pack | 16K prompt (tok/s) | conv (tok/s) | struct (tok/s) | prose (tok/s) | Experts on the SSD |
 |---|---:|---:|---:|---:|---:|
 | EXL3 3.18 bpw | 3,017 / 3,131 | 104 / 104 | 171 / 172 | 107 / 109 | none |
@@ -113,11 +102,6 @@ The route flags run on EXL3 packs, and both are lossy. On 3.18 bpw, conv / struc
 not measured).
 
 ### Where decode time goes
-
-`--decode-timing` on the serve engine the bench drives (conv and prose, `--seed 1`, RTX 5090 at 475 W), ms per token,
-from the per-window line divided by its tokens: `pool` is the host's expert-pool call for a layer (the non-resident
-experts' CPU decode), `wait` is the host waiting for the GPU to reach the next layer, `draft` is the MTP window. Every
-ms of a window is one of these: the host alternates between the pool and waiting for the GPU.
 
 | Pack | fixture | ms/token | pool | wait | draft | tokens/window |
 |---|---|---:|---:|---:|---:|---:|

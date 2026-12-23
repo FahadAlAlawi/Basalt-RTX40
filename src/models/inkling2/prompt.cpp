@@ -32,7 +32,7 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap) {
     b.h = x.take<float>(P * (size_t) g.n_ff_exp);
     b.moe = b.h;
     // the NVFP4 experts' FP4 planes take xq's place (an NVFP4 layer has no q8_1 rows)
-    const size_t a4h = fp4::a4_bytes((int64_t) P, 2 * g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
+    const size_t a4h = fp4::a4_bytes((int64_t) P, g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, E);
     if (a4h + 256 + a4x > mmq::q8_bytes((int64_t) P, (int64_t) E)) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
     b.a4h = b.xq;
     b.a4x = b.xq ? (uint8_t*) b.xq + ((a4h + 255) & ~(size_t) 255) : nullptr;

@@ -12,22 +12,6 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
-- Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
-  GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
-- **On this fork** the only capability is Ada (sm_89): the port builds every kernel for 8.9, so an Ada card is a
-  main card, a peer and a split card alike ([an Ada card](#an-ada-sm_89-card)). Blackwell (sm_120/121) is served by
-  upstream, and this tree refuses those cards at configure and at start; the build flag `-DPEER_ADA` does nothing here.
-- A number past the visible cards or a card listed twice stops the start with an error, as does a card the build holds no code for.
-- **Idle cards:** with `gpu` unset and more cards visible, every model warns once at start (`GPU 1 (RTX 5060 Ti) unused; to use
-  more cards set gpu (0,1 or all) and gpu-mode`), in the CLI, the server and the bench. It is a warning, not an error. Naming a
-  card (`gpu 0`) is a choice and prints nothing.
-- **Refused values:** `gpu: auto`, a `gpu` list without a `gpu-mode`, and per-card tuning flags are errors, with the
-  valid forms in the message ([upgrading](../changelog/0.5.7.md#upgrading)).
-
-```
-gpus: peer; RTX 5090 (nvidia-smi 0) main, share 0.80; RTX 5060 Ti (nvidia-smi 1) peer, share 0.20 (bandwidth)
-```
-
 The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
 prints the choice and shares as one JSON object, and exits. The `basalt serve` subcommand starts the Python server.
 
@@ -195,6 +179,8 @@ main card that holds every expert a peer holds copies only.
 
 ## Peer mode
 
+Use `--gpu-mode peer` (or `gpu-mode: "peer"` in a config) to let another GPU help the main card with experts and prompt rows. With `--gpu-mode peer`, the second card is the peer; `gpu-mode peer` is the peer mode setting.
+
 - **Experts (Flash-Next, DeepSeek, Hy4-flash, Inkling, ERNIE-5.5, GLM-5.3-Flash).** Each peer holds experts the main card does not and computes their rows in
   every decode window, following the conversation like the main card's cache. The rows are the main card's kernels' rows, so where an
   expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
@@ -265,67 +251,13 @@ Each card runs a block of layers, one after another, with the window handed to t
 shares, before any weight is placed; every card holds only the dense weights of its own layers, and its leftover VRAM goes to that
 model's experts or caches.
 
-- **Flash-Next:** the experts no card holds are read from one pinned RAM copy that all stages share, and each card's adaptive swaps stay
-  within its own layers.
-- **Flash-Next and Qwen4-35B-A3B:** with a layer split on two cards and two or more chats decoding, the engine runs two chains of windows. One
-  chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
-  starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
-  `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
-  With `--vision cpu`, text batches can use the pipeline. It pauses while any slot holds pictures.
-  With the in-engine image encoder or in reproducible mode the second chain is not built.
-  The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
-  through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
-  Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
-- **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,
-  including with several slots. On two equal-sized, equal-speed smaller cards (such as two 16 GB Blackwell cards), splitting raises
-  per-layer expert VRAM residency and can beat `peer` on decode; on strongly asymmetric pairs (such as a 32 GB main card with a 16 GB
-  second card) or where one card already holds most experts, `peer` (or one card) stays faster because the slower card paces the
-  split ([Hy4-flash](../models/hy4-flash.md#cards)).
-- **Qwen3.8-27B:** the output is the main card's alone to the bit ([27B](../models/qwen38-27b.md#cards)).
-- **Inkling 2 Mini:** a split holds every expert of its layers on its card; it is slower than one card at the contexts where
-  one card holds or copies back its experts ([Inkling](../models/inkling2.md#two-cards)).
-- A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on
-  two symmetric 16 GB cards), and a peer where one card is much larger or faster.
-
 ## Tensor mode
 
 Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
 expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
 16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
 
-- **Needs:** two sm_120 cards, `basalt serve` or `basalt-bench` (a one-shot `basalt` run is refused), and a pack with
-  `dense_i8` and `hc_fp8` rows (the published NVFP4 pack).
-- **Two different cards:** both hold the same halves, so the card with less free VRAM bounds what fits, and every step
-  waits for the slower card at each sum. The start line names both cards and, for two different ones, the card with less
-  memory bandwidth: `gpu-mode tensor: GPU 0 (RTX 5090) and GPU 1 (RTX 5060 Ti) link over host memory, paced by GPU 1
-  (RTX 5060 Ti)`. Either card may be listed first; the first card plans the window products' splits for both.
-- **Link:** with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`) each card writes its sums straight into
-  the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
-  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one.
-- **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
-  the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
-- **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
-  same with drafting on or off. `--drafter dmtp` is refused.
-- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
-  the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
-  overlap the next work: three bytes an element each way. The copy engines move both on either link, so the link
-  does not hold the cards' SMs.
-- **A failed sum:** a sum that waits more than 1 s for the other card fails its window or prompt read (its requests
-  get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
-  within 5 s of the failure or reports a CUDA error.
-- **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
-  BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
-  product's sum in a different order ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
-
 ## Two 16 GB cards
-
-`gpu "0,1"` with `gpu-mode "peer"` on two cards of 16 GB (two RTX 5080s, say) has each card hold experts in what its VRAM has left. The
-engine sizes the second card to leave room for its prompt buffers (about 200 MiB, computed) and `peer-reserve-mib` more (default
-600 MiB, at least 128). If the start prints `prefill peer: the peer's buffers do not fit`, raise `peer-reserve-mib` (a display or
-another program may be using the card) and its experts shrink by the same amount. `peer GPU 1: N experts` says how many it holds, and on
-Flash-Next and Qwen4-35B-A3B how many of them are copies of the main card's experts.
-For Hy4-flash on two equal 16 GB Blackwell cards, `gpu-mode "split"` is an alternative that splits both the layers' dense/KV footprint
-and the expert tiers across both cards.
 
 ## An Ada (sm_89) card
 
@@ -335,44 +267,7 @@ compute capability. On 8.9 the kernels that would need thread-block clusters, bu
 take their Ada forms instead: plain kernels and the byte-permute E2M1 decode
 ([Ada port notes](../../ADA_PORT_NOTES.md)). On a pair of Ada cards:
 
-- Flash-Next: both cards read NVFP4 prompts through MMQ (its FP4 prompt kernels run only when every card is 12.x), so
-  the buffers, chunk plan and row rounding are the same on both. Its decode does not use FP4 tensor cores.
-- DeepSeek takes an Ada second card; its peer-tier kernels are built for 8.9 as well.
-- Hy4-flash takes an Ada main or second card: its kernels build for 8.9 as they are. No Hy4-flash pack has been run here.
-- Inkling 2 Mini runs on an Ada card alone (both packs run here). Its layer split may put an Ada card on either side:
-  each card picks its own prompt kernels (FP4 experts only on 12.x, the Q8_0 projections and MXFP8 experts in their 8.9
-  forms). Not run with two cards here.
-- Flash-Next's layer split, overlapped windows and tensor parallel need matched cards; an unlike pair uses the expert
-  tier.
-- Not run here: no Blackwell card was available, so a mixed pair has been checked only with an Ada card alone running the
-  `"120;89"` binary.
-
 ## An older peer card
 
-*Upstream's arrangement, kept here for reference: this fork has no sm_120 main card - its second card is an Ada one, and it is
-covered by the section above.*
-
-One older architecture can be built for the peer's kernels: sm_89 (Ada), beside an sm_120 main card, with the `-DPEER_ADA=ON` build
-flag (off by default to keep build times down). Without it, or for any other pre-Blackwell card, the card is refused at the start.
-What such a peer does:
-
-- It holds experts and computes their rows with the standard-CUDA kernels (Q8_1/Q2_0, NVFP4 and the GGUF i-quant rows, dp4a
-  arithmetic), in a decode window and in a prompt's expert blocks alike. Its rows reach the main card over the host: no
-  consumer card can read another card's memory, and the tier scatters them into the pinned block the main card already
-  reads. A model that stages its prompts lets the peer read its experts' share of a prompt chunk too, under the
-  slower-card rule (chunks up to 2,559 rows); a model that states no prompt chunk gives its peer no staging buffers.
-- It does not run the main card's work: the dense weights, the KV cache, the drafter, TMA and the FP4 tensor-core expert kernels stay
-  on the Blackwell card. Flash-Next's and Hy4-flash's NVFP4 experts run on the peer through the integer NVFP4 rows (the per-16-scale
-  dot of `mmq_nvfp4`); another model's NVFP4 experts are main-card only. From 1,024 rows Flash-Next's main card reads its NVFP4
-  experts on the FP4 tensor cores, so beside it the peer's share binds a chunk sooner: Flash-Next's peer takes NVFP4 chunks up to
-  767 rows (RTX 5090 with an RTX 4080 peer: x1.36 at 512 rows; with 2,559 rows the share was x0.85 at 1,000 rows and x0.69 at 2,048).
-- Flash-Next's two-stage verify head gives the peer its share of the vocabulary (`q80p_vhead`), as on an sm_120 peer.
-- Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash take an sm_89 peer (DeepSeek and Hy4-flash stage their prompt-share
-  activation there too); the 27B and Inkling refuse the card (`gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Qwen3.8-27B runs peer on sm_120 cards`).
-  Split and tensor need sm_120 cards
-  (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`). On this fork, where no card is sm_120,
-  every message that names a capability names sm_89, and a Blackwell card is refused outright
-  (`gpu 1: GPU 1 (RTX 5090) is sm_120; this fork builds for sm_89 (Ada); Blackwell cards are served by upstream`).
-
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
-are welcome ([community](../community.md)).
+are welcome.

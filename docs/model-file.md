@@ -72,11 +72,6 @@ The checkpoint converters round routed experts to NVFP4 with `tools/convert/chec
 `fp4q_cuda.rows_bf16()` for every expert matrix when `tools/convert/fp4q_cuda.dll` exists. Build it once per machine from
 [tools/convert/fp4q_cuda.cu](../tools/convert/fp4q_cuda.cu) with your card's architecture:
 
-```sh
-nvcc -O3 -fmad=false -arch=sm_89 --shared -o fp4q_cuda.dll fp4q_cuda.cu   # Ada (RTX 40-series)
-nvcc -O3 -fmad=false -arch=sm_120 --shared -o fp4q_cuda.dll fp4q_cuda.cu  # Blackwell
-```
-
 `-fmad=false` is required: it keeps the GPU arithmetic in the numpy reference's order, so the codes and scales come out
 bit-identical on the GPU and the CPU. Without the DLL - or when the GPU cannot answer - the converter falls back to its
 CPU path per matrix, again bit-identical; the DLL only buys speed on the rounding step of checkpoint conversions. The

@@ -96,18 +96,6 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 machine with several. The model runs `peer` on up to four cards (the main card and three peers) and `split` on two; `tensor` is
 refused with the modes it runs.
 
-- **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
-  `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is
-  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
-  asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards.
-- **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..41`
-  with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool and
-  its own KV pool, and the slots work across both cards. The automatic cut weights each routed layer by its share of both cards' leftover
-  expert VRAM so both cards balance expert hit rates; a cut past layer 25 is refused while drafting (the drafter reads target layers
-  25..41 on the second card). Best for two symmetric smaller Blackwell cards (such as two 16 GB cards), where splitting dense weights,
-  caches, and expert slots raises per-layer VRAM residency over `peer`; on a single 32 GB card or strongly asymmetric dual-GPU setups,
-  single-GPU or `peer` remains faster.
-
 ## Long prompts
 
 - Chunks are up to 16,384 tokens, halved to fit memory. Inside a chunk the attention runs in steps of 2,048 rows; the window
@@ -186,8 +174,6 @@ different tier size can change the text ([precision](../precision/hy4-flash.md#e
   1,015,207 tokens with `--kv fp8`, against 114 to 122 after 253,410. Decode then computes more experts on the CPU.
 
 ## Speed
-
-Serve `bench.sh` (the second pass of a server), RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, the published pack:
 
 | | Result |
 | --- | --- |

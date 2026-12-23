@@ -1,16 +1,5 @@
 # Qwen4-35B-A3B
 
-Qwen's first Qwen4 release, on the Qwen4-Exp architecture (`qwen4exp`, the one [Flash-Next](qwen38-flash-next.md) runs) at its own
-widths. Runs on one Blackwell GPU with the same command as any model: `basalt serve PACK`. What it supports next to the others:
-[models](index.md). Rounding and quality: [precision](../precision/qwen4-35b-a3b.md).
-
-- **Ada (sm_89, this fork):** runs on one RTX 40-Series card. Serve with `--resident-experts --ple-io ram` (the
-  n-gram table stays staged in system RAM), the DFlash 2 drafter on, and the expert profile in
-  `data/profiles/qwen4exp-40x256.prof`. Measured on a 16 GB RTX 4080: ~220 tok/s decode and ~500 tok/s prompt
-  processing at 32K, and the pack needs about 42 GiB of system RAM beside the card. The width's 2048-wide fused
-  hyper-connection read and mid chain are Blackwell-only by construction, so Ada runs the unfused kernels for
-  those two paths.
-
 ## Pack
 
 One `.basalt` file, built from the official BF16 checkpoint ([Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B))
@@ -115,34 +104,7 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
 
 ## Memory and cards
 
-- **24 GB cards:** keep `--expert-cache` auto, or use `--vram-reserve-mib 4096` with an explicit cache.
-- **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they
-  are needed (`--ple-io ram` locks the table in RAM instead, which reads its rows faster and takes the RAM).
-- **16 GB cards:** the experts that do not fit stay in RAM in the shared expert tier, with the adaptive swaps placing the
-  ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`) drafting, images, video, tools and parallel slots all
-  run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
-- **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
-  `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
-- **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
-  from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
-  and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
-- **Several cards:** the engine is Flash-Next's, so `gpu-mode peer` (experts and prompt layers over up to 4 cards) and `split`
-  (up to 8) take the same flags as there. A peer also takes the experts the elastic KV pushes off the
-  main card: its room past the experts the main card lacks holds copies of the main card's coldest experts, so a long context's KV does not
-  move those experts to the CPU ([GPUs](../configuration/gpus.md#peer-mode)). The DFlash 2 drafter runs beside a peer and
-  with a layer split as on one card (on a split it sits on the main card and reads the tapped layers over mapped host memory). The server's
-  `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
-  per card ([GPUs](../configuration/gpus.md#request-pooling)).
-- **Tensor mode:** `gpu-mode tensor` splits every layer and every expert between two cards
-  ([GPUs](../configuration/gpus.md#tensor-mode)).
-
-On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
-13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,
-the worker assigned it layers 20–39 and read the same prompt at 24,067 tok/s. Median time to first content fell
-from 39.27 to 21.75 s across three paired runs at the same 524,288-token capacity. GPU order, expert placement,
-n-gram residency and drafting settings changed together. In a separate native decode comparison, conversation and
-structured output gained 4.0% and 15.2%, while prose lost 2.6%.
-[Both configurations, per-run measurements and reproduction steps](https://github.com/jemo19/basalt/tree/5ecca56057ccebaf23d373755b5a5ff0f76513e1)
+Which model should I run on my card? This model runs on a 16 GB NVIDIA Ada (`sm_89`) card with part of its experts in system RAM. The card holds the dense weights, KV cache, and as many expert slots as fit; the remaining experts stay in RAM.
 
 ### Direct n-gram row cache
 
@@ -215,9 +177,6 @@ suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads 
 FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
 wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
 
-RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
-Decode, tok/s:
-
 | Test | Drafter off (`--spec 0`) | MTP (`--drafter mtp`) | DFlash 2 (the default on one card and beside a peer) |
 | --- | ---: | ---: | ---: |
 | Conversation | 313 | 392 | 445 |
@@ -238,8 +197,6 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 | Qwen4-35B-A3B | 1,059 | 2,398 | 3,386 | 5,581 |
 
 ### KV cache formats
-
-`--kv nvfp4` (E2M1 codes, an E4M3 scale per 16 values, Hadamard-rotated) runs on the tensor-core attention for verify and batch windows, so it takes batch windows and all 64 slots (`tools/batch_identity.py` holds at 2, 16 and 64 slots). It is opt-in: about +0.004 to +0.008 KLD against int8 on quality suite v2 ([precision](../precision/qwen4-35b-a3b.md#kv-cache)). RTX 5090, Qwen4-35B-A3B NVFP4 pack, tok/s as int8 then NVFP4:
 
 | Test | int8 | nvfp4 |
 | --- | ---: | ---: |
@@ -267,5 +224,3 @@ Official `Qwen4-35B-A3B-NVFP4.basalt` pack, RTX 4080 16 GB, CUDA 13.4.92 build o
 | nvfp4 | 576 | 1.85 GiB | 7833 -> 7836 | 11756 -> 11777 | 11838 -> 11861 | 192/517/152 -> 192/512/155 | 6704 -> 6564 |
 | k8v4 | 816 | 2.44 GiB | 5819 -> 7858 | 8209 -> 11954 | 8356 -> 12058 | 183/482/153 -> 185/480/151 | 6699 -> 6558 |
 | k8v5 | 928 | 2.71 GiB | 6584 -> 7742 | 9303 -> 11621 | 9299 -> 11701 | 179/478/155 -> 181/478/146 | 6696 -> 6556 |
-
-q4_0, k8v4 and k8v5 prefill now join int8 and nvfp4 in the same class; k8v4 resident also uses batch windows. Decode is within run noise across formats. Peak VRAM is 15054-15060 MiB for every format in both builds. The int8 row is a repeated run: its first-run decode outlier (204/179 conv) did not reproduce.

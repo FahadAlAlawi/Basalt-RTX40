@@ -1,7 +1,7 @@
 # AGENTS.md
 
-Basalt-RTX40 is a fork of Basalt that runs on NVIDIA Ada GPUs (compute capability 8.9) on Linux and Windows. This
-fork builds and serves one Ada card; Blackwell (sm_120) stays upstream's line. The C++/CUDA engine is in `src/` and
+Basalt-RTX40 is a fork of Basalt that runs on NVIDIA Ada GPUs (compute capability 8.9, `sm_89`) on Linux and
+Windows. This project targets NVIDIA Ada Lovelace (`sm_89`) GPUs only. The C++/CUDA engine is in `src/` and
 `include/`, each model's own code under `src/models/<model>`, and the Python server with an OpenAI- and
 Anthropic-compatible API is in `serve/`.
 
@@ -15,7 +15,7 @@ Anthropic-compatible API is in `serve/`.
 - **Prevent duplicate PRs and require evidence.** Before proposing or opening a PR, check open issues and PRs for the same work. Don't claim ABBA or KLD validation is complete unless the underlying run evidence is available, verifiable, and tied to the candidate and baseline revisions.
 - **No amends, no force-pushes.** Always make new commits.
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
-- **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
+- **Keep changes public-ready.** Do not publish or push changes without maintainer approval.
 - **Don't write tools nobody asked for.**
 
 ## Where things live
@@ -26,7 +26,6 @@ Anthropic-compatible API is in `serve/`.
 | `docs\` | model, configuration and platform pages |
 | `notes\` | `ADA_PORT_NOTES.md` (the sm_89 port's decisions); a working checkout also keeps its own status notes here |
 
-Read `notes/ADA_PORT_NOTES.md` before touching a model's kernels: it records what each sm_89 fallback does and why.
 `CONTRIBUTING.md` remains the engineering rulebook. Model packs and serve profiles are machine-local and are not
 tracked: pass the pack path to `basalt serve`.
 
@@ -34,7 +33,7 @@ tracked: pass the pack path to `basalt serve`.
 
 ### Issue tracker
 
-GitHub Issues on brookyct95/basalt-RTX40 (origin), driven through the `gh` CLI. See `docs/agents/issue-tracker.md`.
+GitHub Issues on this repository, driven through the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

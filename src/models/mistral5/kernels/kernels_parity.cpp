@@ -10,7 +10,6 @@
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
-#include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
@@ -808,7 +807,6 @@ int main(int argc, char** argv) {
         test_head_screen();
         if (do_bench) {
             decode_bench_detail::run_decode_grouped_bench();
-            mma_peak_detail::run_mma_peak_bench();
             prefill_bench_detail::run_prompt_prefill_bench();
         }
     } catch (const std::exception& e) {

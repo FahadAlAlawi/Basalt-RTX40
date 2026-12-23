@@ -4,12 +4,6 @@ Linux x64, Windows x64 and Arm64, each with an NVIDIA Ada (sm_89) card: this for
 Linux x64 is where the engine is tested and
 benchmarked. CI builds all but Windows on Arm and runs the CPU tests on each. The GPU tests and the quality suite need a card.
 
-This fork is an Ada-only build line: every path runs on sm_89 (RTX 40-series, L4/L40/L40S, RTX 6000 Ada) as the
-only card, the main card or a second card, and every other architecture is refused at start and at configure
-([GPUs](configuration/gpus.md), [Ada port notes](../notes/ADA_PORT_NOTES.md)). Blackwell cards (sm_120, sm_121)
-are served by upstream, which covers them better; the Arm64 CPU stays (NEON kernels, a discrete Ada card), only
-its integrated Blackwell GPU is out.
-
 | | Linux | Windows | Linux Arm64 |
 | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, a discrete sm_89 GPU |
@@ -206,7 +200,7 @@ Run configure and build with the same console code page and compiler language. I
 `/showIncludes` lines and `ninja -C build -t deps` shows zero dependencies for C++ objects, reconfigure and run
 `cmake --build build --clean-first` once to replace those objects and their missing header records.
 
-On Linux Arm64 the fork builds for sm_89 (Ada) only and CUDA 13 or newer is needed ([arm64](arm64.md)); Windows on Arm is not supported by this fork.
+On Linux Arm64 the fork builds for sm_89 (Ada) only and CUDA 13 or newer is needed; Windows on Arm is not supported by this fork.
 
 The executables land in `bin/` whatever the generator is (a Visual Studio generator would otherwise put them in `bin/Release`, away from `data/`).
 
@@ -238,10 +232,3 @@ after each header change.
 
 The CPU expert kernels are compiled by MSVC on Windows and GCC on Linux, AVX2 and AVX-512 on x86-64 and NEON on Arm64. On one
 commit, `expert_parity` and `pool_test` give 0 failures on both, and the pool output matches the serial run bit for bit.
-
-Greedy tokens can differ across the builds. One build matches itself run to run, so the difference is the host compiler's CPU expert code. With tiers pinned and adaptive swaps off, `struct` matches over 300 tokens, `conv` diverges at
-token 23 and `prose` at 44 (this fork's runs). The Windows build's quality ([quality](precision/quality-suite.md)): `basalt-bench --quality 100 -- --kv int8` against a base built
-under MSVC (same llama.cpp commit and BF16 GGUF; PPL 3.2771, 3.2759 on the scored rows, against the reference's 3.2749 and
-3.2733), `Qwen3.8-FN-NVFP4` (122.6 GiB), RTX 4090 at 450 W: PPL 3.3119, KLD 0.0619, same top-1 91.79%. The card's
-NVFP4-DQ6_K (122.0 GiB), RTX 5090 at 400 W + RTX 5060 Ti at 180 W: 3.304, 0.0624, 91.65%. GPU, base and pack file differ
-as well as the compiler, so this does not isolate the compiler.

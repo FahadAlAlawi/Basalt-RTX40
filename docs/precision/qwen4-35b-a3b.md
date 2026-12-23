@@ -59,27 +59,9 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   elements of the first sum land one BF16 ulp apart, and later layers carry that difference as any reordering would.
   Every replicated step is bitwise the same on both cards.
 
-Forced KL over the decode fixtures and the 3,800-token prompt fixture `k38`, against an RTX 5090 alone (every expert in
-VRAM), `--kv int8`, RTX 5090 + RTX 5060 Ti over host memory, each card listed first in turn:
-
-| Fixture | Tensor, 5090 first | Tensor, 5060 Ti first | 5060 Ti alone | 5090, one BF16 ulp nudged in layer 0 |
-| --- | ---: | ---: | ---: | ---: |
-| `k38` (prompt path) | 0.026 | 0.023 | 0.041 | 0.233 |
-| `conv` (decode) | 0.030 | 0.024 | 0.044 | |
-| `prose` (decode) | 0.017 | 0.018 | 0.026 | |
-| `struct` (decode) | 0.031 | 0.028 | 0.027 | |
-
-The 5060 Ti alone holds about two thirds of the experts; its decode computes the rest on the CPU with 8-bit activations,
-so a 16 GB card alone is a reference on another path than tensor mode's, which holds every expert on the GPUs.
-
 ## Quality against BF16
 
 ### Expert rounding
-
-The reference is the BF16 model in vLLM, teacher-forced over the [quality suite](quality-suite.md)'s conversations (here the chat and
-multilingual sets and 20 code conversations, 139,711 assistant rows): its top-K log-probabilities at every assistant row. The packs
-score through the decode path on the RTX 5090, `--ple-io ram`. They differ only in how the routed experts are rounded and in the
-n-gram table's format; their dense projections are Q6_K or Q8_0, where the published pack holds int8 rows.
 
 | Experts | n-gram table | KLD mean | Top-1 | chat KLD | multi KLD | code KLD |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -110,22 +92,12 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 
 ### 8-bit packs on one ruler
 
-Unsloth quotes KLD 0.0171 for its UD-Q8_K_XL GGUF of this model, as the mean over its own evaluation sets against a reference
-of its own. The same file scored by llama.cpp over the quality suite (each conversation's prompt and assistant turns read in
-ubatches of 2,048, `--kv f16`, experts and n-gram table in host memory, RTX 5060 Ti) lands where the 8-bit Basalt packs do, so
-the difference to the quoted figure is the method, not the weights. Basalt packs as in the table above (`--kv int8`,
-`--ple-io ram`, RTX 5090):
-
 | Pack | Routed experts | Dense projections | Hyper-connections | Output head | KLD mean | Top-1 |
 | --- | --- | --- | --- | --- | ---: | ---: |
 | Unsloth UD-Q8_K_XL (llama.cpp) | Q8_0 | BF16 | BF16 up, Q8_0 down | Q8_0 | 0.0330 ± 0.0019 | 95.78 ± 0.17% |
 | Basalt Q8_0 dense | Q8_0 | Q8_0 | int8, an fp16 scale per 32 values | int8 rows | 0.0345 ± 0.0018 | 95.69 ± 0.17% |
 | Basalt int8-row dense | Q8_0 | int8 rows | E4M3 rows | int8 rows | 0.0401 ± 0.0021 | 95.27% |
 | Basalt MXFP8 experts, Q8_0 dense | MXFP8 | Q8_0 | int8, an fp16 scale per 32 values | int8 rows | 0.0390 ± 0.0020 | 95.37 ± 0.19% |
-
-The last row is the 8-bit pack `convert.py --experts-mxfp8 0-39 --dense-q8-0 --ple-q q8_0 --head-i8` builds (docs/model-file/qwen4-35b-a3b.md);
-paired on the same rows against the Q8_0-expert pack above it, the MXFP8 experts cost KLD +0.0046 ± 0.0004 (chat +0.0065,
-multilingual +0.0069, tools +0.0087 ± 0.0036, code +0.0009), in exchange for a prompt read about 16% faster than the Q8_0-expert pack's (21.3K against 18.4K tokens/s at 32,768 tokens, RTX 5090).
 
 Paired on the same rows, int8 rows against Q8_0 blocks for the dense projections alone cost KLD +0.0035 ± 0.0004; the output head
 as int8 rows against Q8_0 +0.0001 ± 0.0002; E4M3 hyper-connections against int8 blocks about +0.002. The suite weighs chat and
@@ -149,12 +121,6 @@ activations, at about twice the prompt-read speed.
 +0.0016 ± 0.0012 on chat and +0.0006 ± 0.0015 on multilingual, top-1 +0.05 ± 0.11 and +0.08 ± 0.11 points. The multilingual gap to
 BF16 comes from the NVFP4 weights, not the cache.
 
-`--kv nvfp4` against `--kv int8` on one pack converted from RadixArk's NVFP4 checkpoint before the published pack's format
-(Q6_K and Q8_0 dense projections), over the quality suite's `qwen4-35b-a3b/` reference in
-[jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) (410 conversations of up to 5,120 tokens,
-201,448 assistant rows), through the decode path with each conversation's prompt read by the prompt path, RTX PRO 4500 Blackwell
-at 200 W, all experts in VRAM:
-
 | `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | int8 | 0.0773 ± 0.0039 | 0.00045 | 1.265 | 93.24 ± 0.26% | 1.0531 ± 0.0029 |
@@ -164,12 +130,6 @@ Paired on the same rows, nvfp4 costs KLD +0.0063 ± 0.0005 and top-1 -0.23 ± 0.
 half-size cache. nvfp4 is opt-in for that reason. On quality suite v2 with the published pack the price against int8 is about +0.004 to +0.008 KLD (int8 is nearly free there); its speed is in the [guide](../models/qwen4-35b-a3b.md#kv-cache-formats).
 
 ### Published pack: INT8, NVFP4 and K8V5
-
-The published `Qwen4-35B-A3B-NVFP4.basalt` pack, scored against the `Qwen/Qwen4-35B-A3B` BF16 assistant reference
-`ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`):
-410 conversations, 201,448 assistant rows, and a 5,120-token context on an RTX 5090 at 475 W. Seven conversations longer
-than the context limit were skipped. All experts fit in VRAM. This is the release build at `403d679576`; scoring used the
-decode path with prompt-path reads, assistant rows only, 2,000 conversation-bootstrap resamples, and `--spec 0`.
 
 | `--kv` | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -194,10 +154,6 @@ The pack SHA-256 is `82d6bdee6ec49ecf56ba38c55265d698d0954070ca8089c368820c14bfd
 
 ### Written conversations in transformers
 
-Teacher-forced over 28 written conversations (chat, code and reasoning turns, thinking off, rendered with Qwen's encoder), the
-reference being the BF16 model in transformers, `--kv fp16`, RTX 5090 alone. These packs hold Model Optimizer's rule experts
-and Q8_0 n-gram tables.
-
 | Pack | Conversations, rows | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | From Qwen's BF16 checkpoint | 28, 12,383 | 0.0230 ± 0.0028 | 0.0033 | 0.260 | 95.19 ± 0.29% | 1.0015 |
@@ -213,11 +169,6 @@ sets above, whose chat and multilingual turns weigh heavily; compare rows within
 model's page.
 
 ## EXL3 packs
-
-The [EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack) at 6.08 bpw on an RTX 5080 16 GB (power limit 396 W),
-by n-gram table. KLD is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, against Unsloth's Q8_0 GGUF, whose own
-n-gram table is the Q8_0 one; the EXL3 rounding is the same in all three, so the difference is the n-gram table. The ± is the
-95% interval over the chunks.
 
 | n-gram table | From | Pack | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
 |---|---|---|---|---|
@@ -262,3 +213,22 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 | Fused int8 v2 prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05258 ± 0.00403 | 94.47 ± 0.24% | — |
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
+
+### Native GGUF `UD-IQ3_XXS` (AVX-512 IQ gate/up rows without VBMI)
+
+Scored over the [quality suite](quality-suite.md) (`410` of `417` conversations, the ones that fit `--max-context 5120`, `201,448` assistant rows, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing `main` (`d45ef318c`) against this change (`3e3c3912e`) on the same `UD-IQ3_XXS` pack, on a CPU with AVX-512 F/BW/VL/DQ/VNNI and no VBMI. Gate/up rows are `IQ3_XXS` in layers 0-23 and `IQ3_S` in layers 32-39 (`IQ4_XS` in layers 24-31, unchanged). The expert cache is capped at `3,000` MiB, so non-resident experts run on the CPU tier: on `main` through the AVX2 rows, with this change through the AVX-512 rows.
+
+| Path | Scope | KLD mean | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| `main`, AVX2 IQ rows | 410 convs (201,448 rows) | 0.09897 ± 0.00500 | 91.96 ± 0.31% | 1.09643 ± 0.00488 |
+| AVX-512 IQ rows without VBMI | 410 convs (201,448 rows) | 0.09923 ± 0.00501 | 91.93 ± 0.31% | 1.09727 ± 0.00508 |
+
+Paired on the same rows, the AVX-512 rows against `main` are `dKLD +0.00026 ± 0.00024` and `dtop-1 -0.036 ± 0.035` points, both within the 95% CI of zero. `IQ2_XXS` and `IQ2_S` are covered by the row-parity tests only.
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_assistant.safetensors \
+  --quality-role assistant --quality-max-context 5120 --quality-boot 2000 -o json -- \
+  --kv int8 --spec 0 --max-context 5120 --expert-cache 3000 --adapt-swaps 0
+python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
+  --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
+```

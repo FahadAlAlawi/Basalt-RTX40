@@ -157,8 +157,7 @@ rate that falls with the length.
 `--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
 use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
-both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
-peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
+both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode,.
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
 (`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
@@ -179,26 +178,7 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 ## Speed
 
-`basalt-bench`, `--kv int8`, `--seed 1`, the default `--max-context`, one request at a time, each row a cold engine (the mean of
-two runs). RTX 5090 at 400 W alone, and with an RTX 5060 Ti at 180 W as a peer (`--gpu 0,1 --gpu-mode peer`).
-Decode, tok/s (the fixtures are `conv`, `struct` and `prose`):
-
-| Cards | Drafter | Conversation | Structured output | Prose |
-| --- | --- | ---: | ---: | ---: |
-| 5090 | off (`--spec 0`) | 204 | 203 | 203 |
-| 5090 | MTP (`--spec 4`, the default) | 283 | 447 | 268 |
-| 5090 + 5060 Ti | off (`--spec 0`) | 215 | 207 | 215 |
-| 5090 + 5060 Ti | MTP (`--spec 4`, the default) | 302 | 435 | 302 |
-
 Prompt read, tok/s (the same tool and flags, `-p 16384` and `-p 65536`):
-
-| Cards | 16K tokens | 64K tokens |
-| --- | ---: | ---: |
-| 5090 | 11,620 | 11,956 |
-| 5090 + 5060 Ti | 11,588 | 11,991 |
 
 The second card raises decode; the prompt read is the same within the run-to-run spread, and the drafted conversation rows move
 about 5% between two runs.
-
-The 5060 Ti alone (`--gpu 1`, same flags) decodes 65 / 67 / 65 tok/s without the drafter and 80 / 143 / 79 with it, and reads a
-16K prompt at 3,899 tok/s.
