@@ -770,6 +770,25 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
     if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
     if (!resolve_context(req.max_context, err)) return {model::Status::Error, err};
+    // the drafter is on by default beside a pack that carries one: when it does not fit on a single card beside the
+    // KV pool's least prompt floor, leave drafting off and start, unless --spec was given outright
+    if (tiers_.draft && !req.spec_given && !pack_.dspark.empty() && cards() == 1) {
+        uint64_t dbytes = 0;
+        std::string derr;
+        if (dspark_weight_bytes(pack_, tiers_.draft_experts, tiers_.profile_dir, dbytes, derr)) {
+            core::OnDevice here(card_device(0));
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) + prefillp::start_keep_bytes(prompt_dims()) +
+                                  (256ull << 20);
+            if (core::device_memory(-1, free_b, total_b, why) && free_b < dbytes + keep) {
+                tiers_.draft = false;
+                basalt::log::warn("basalt deepseek41",
+                                  "the drafter (%.2f GiB) does not fit beside the prompt workspaces on this card: "
+                                  "drafting off (pass --spec N to require it)", (double) dbytes / (1ull << 30));
+            }
+        }
+    }
     // the first session (the drafter takes its memory with it), then the KV pool and the expert tier, sized from what it
     // leaves, opened by the first session; what those share queues its reads in the start's plan. The slots beside it are
     // made once the tier is placed: the start's placement is the one-slot placement, and their own buffers come out of
@@ -781,9 +800,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
-    // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
-    // way to the caches as they grow
+    // the KV pool: what the weights and the session leave each card above the reserve and the smallest prompt
+    // chunk's workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives
+    // its copies way to the caches as they grow
     const auto card_free = [&](int c, uint64_t& free_b) {
         core::OnDevice here(card_device(c));
         uint64_t total_b = 0;
@@ -795,8 +814,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) + prefillp::start_keep_bytes(prompt_dims());
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
