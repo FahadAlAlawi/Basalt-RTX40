@@ -996,7 +996,5 @@ html[dir="rtl"] #chat .bb :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th)
 html[dir="rtl"] .mon-tx :is(.txt, .mon-turn div, pre, p, li, blockquote) { unicode-bidi: plaintext; text-align: right; }
 html[dir="rtl"] .big { direction: ltr; unicode-bidi: isolate; text-align: right; }
 html[dir="rtl"] #chat .st { unicode-bidi: plaintext; text-align: right; }
-/* the stop row's confirm button (fork): the popover's confirm is right-aligned under RTL, so its margin flips with it */
-html[dir="rtl"] .pp .ckb { margin-right: 0; margin-left: -2px; } html[dir="rtl"] .mon-read .tabs button[data-t] { padding-left: 0; padding-right: 0; }
-html[dir="rtl"] .scard .secs { gap: 0 18px; } html[dir="rtl"] .scard.full .secs { gap: 0 24px; }
-html[dir="rtl"] .scard.half .secs, html[dir="rtl"] .scard.quarter .secs { gap: 0 14px; }
+/* the stop row's confirm button (fork): the popover's confirm is right-aligned under RTL, so its margin flips with it */ html[dir="rtl"] .pp .ckb { margin-right: 0; margin-left: -2px; } html[dir="rtl"] .mon-read .tabs button[data-t] { padding-left: 0; padding-right: 0; }
+html[dir="rtl"] .scard .secs { gap: 0 18px; } html[dir="rtl"] .scard.full .secs { gap: 0 24px; } html[dir="rtl"] .scard.half .secs, html[dir="rtl"] .scard.quarter .secs { gap: 0 14px; }

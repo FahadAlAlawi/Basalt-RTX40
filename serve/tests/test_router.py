@@ -951,7 +951,6 @@ class Preload(Base):
         self.assertIsNone(self.svcs["A"].boot_error)
         self.assertEqual(self.chat("B")[0], 200)
 
-
 class Page(Base):
     def status(self, name):
         """The status value /metrics gives `name`, the one the page reads."""
