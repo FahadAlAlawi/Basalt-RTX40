@@ -212,7 +212,7 @@ private:
                 (void) cudaGetLastError();
                 return false;
             }
-            k = major >= 12 ? 2 : 1;
+            k = (major == 8 || major >= 12) ? 2 : 1;   // the Ada sm_89 FP16-MMA paths fill the interval below 12.0
             known[dev].store(k, std::memory_order_release);
         }
         return k == 2;

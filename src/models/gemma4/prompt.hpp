@@ -83,12 +83,6 @@ private:
     int32_t* mx_blk_ = nullptr;
     float* h_ = nullptr;                                                      // the experts' H [C k][n_ff_exp]
     float* ex_ = nullptr;                                                     // the experts' outputs [C k][E]
-    // the NVFP4 prompt experts below compute capability 12.0: the chunk's q8_1 activations, one block of pairs' plan
-    // (group blobs, their entry starts, the count) and the grouped kernels' scratch
-    void* xq_ = nullptr;                    // [C][n_embd/32] q8_1 blocks
-    unsigned long long* ex_ptr_ = nullptr;  // [cap pairs] each group's blob
-    int32_t *ex_start_ = nullptr, *ex_ng_ = nullptr, *ex_dst_ = nullptr, *ex_tok_ = nullptr;
-    void* ex_scr_ = nullptr;                // native_expert_scratch_bytes(cap pairs, n_ff_exp)
     void *k16_ = nullptr, *v16_ = nullptr;   // a full layer's keys (and an E4M3 cache's values) as fp16, [context][n_kv][hd]
     unsigned long long* tabs_ = nullptr;    // [layer][n_expert] each expert's blob for the products: its card slot or its staging
     // the staging of the experts off the card (begin .. end): two buffers of the most a layer has, a copy stream, and per
