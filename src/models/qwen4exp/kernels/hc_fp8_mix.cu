@@ -146,7 +146,9 @@ void launch_stream_down(const Read& r, Mode mode, Scratch s, cudaStream_t stream
         const auto columns = [&]<bool Inject>() {
             switch (m) {
             case 1: return submit.template operator()<1, Inject>();
-            default: return submit.template operator()<2, Inject>();
+            case 2: return submit.template operator()<2, Inject>();
+            case 3: return submit.template operator()<3, Inject>();
+            default: return submit.template operator()<4, Inject>();
             }
         };
         if (r.inject != nullptr)
@@ -296,16 +298,41 @@ bool hc_fp8_mix_has(const void* w) {
     return g_copies.count(w) != 0;
 }
 
+// The widest stream-route tile this device's shared memory holds: combine_stream_down stages the down weights plus
+// the tile's codes (Columns * kTotal) as its dynamic shared memory, and the opt-in maximum bounds that part.
+int stream_tile_max() {
+    static int tile = 0;
+    if (tile != 0) return tile;
+    int optin = 0, dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (stream_down_shared_bytes<4>() <= optin)      tile = 4;
+    else if (stream_down_shared_bytes<3>() <= optin) tile = 3;
+    else if (stream_down_shared_bytes<2>() <= optin) tile = 2;
+    else                                              tile = 1;
+    return tile;
+}
+
 bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     const cudaStream_t stream = (cudaStream_t) stream_;
     Read r{};
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+#if BASALT_CUDA_CC >= 90
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+#else
+    // sm_89: the stream route's down kernel takes up to 4 columns in one tile.  A window that fits one tile keeps
+    // the stream route (one tile, no weight re-read, the same bits as the tiled stream path); a wider window
+    // (5..8 tokens) takes the encoded route, which reads the weights once instead of once per tile.
+    if (a.T <= stream_tile_max())
+        launch_stream(r, mode, s, stream);
+    else
+        launch_encoded(r, mode, s, stream, true);
+#endif
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
