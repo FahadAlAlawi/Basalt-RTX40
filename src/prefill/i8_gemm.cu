@@ -124,7 +124,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
-__device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+[[maybe_unused]] __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
 // ---- below compute capability 9.0 (no TMA, no mbarrier transaction counts) --------------------------------------
 // gemm_kernel's tiles, ldmatrix fragments and int32 K-order dots stay the same; only the producer warp's TMA issues
@@ -368,7 +368,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
 // the same bits as one CTA over the whole K. Two rows a thread.
-__global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ part, int64_t pld, int splits, int ntok, int rows,
+[[maybe_unused]] __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ part, int64_t pld, int splits, int ntok, int rows,
                                                      const float* __restrict__ a_scale, const float* __restrict__ w_scale,
                                                      void* __restrict__ dst, int64_t ld, int epi) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x, half = rows / 2;
@@ -485,7 +485,7 @@ EncodeFn encode_fn() {
     }();
     return f;
 }
-void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows) {
+[[maybe_unused]] void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_rows) {
     const EncodeFn f = encode_fn();
     CUtensorMap m{};
     const cuuint64_t dim[2] = {(cuuint64_t) cols, (cuuint64_t) rows}, str[1] = {(cuuint64_t) cols};
@@ -499,7 +499,7 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     std::memcpy(out, &m, sizeof m);
 }
 
-int sm_count() {
+[[maybe_unused]] int sm_count() {
     static std::atomic<int> n{0};
     int v = n.load(std::memory_order_relaxed);
     if (v == 0) {
@@ -514,7 +514,7 @@ int sm_count() {
 
 // True when the device has TMA and mbarrier transaction counts. Below compute capability 9.0 gemm_kernel stages its
 // tiles with cp.async instead and the tensor maps go unused; their first word carries the global base instead.
-bool tma_device() {
+[[maybe_unused]] bool tma_device() {
     static std::atomic<int> v{0};
     int c = v.load(std::memory_order_relaxed);
     if (c == 0) {
@@ -548,7 +548,7 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
 
 // The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
 // the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 4 token tiles above.
-int raster_group(int tok_tiles) {
+[[maybe_unused]] int raster_group(int tok_tiles) {
     static std::atomic<int> cached[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -575,7 +575,7 @@ int tiles_of(const Segment* seg, int nseg) {
     return tiles;
 }
 // the tile epilogue stores 16-byte runs: a Store or StoreBF16 output whose rows start 16-byte aligned
-bool wide_stores(const Segment& s, Epilogue epi) {
+[[maybe_unused]] bool wide_stores(const Segment& s, Epilogue epi) {
     const int64_t esz = epi == Epilogue::StoreBF16 ? 2 : 4;
     return epi != Epilogue::Add && ((uintptr_t) s.dst & 15) == 0 && (s.ld_dst * esz) % 16 == 0;
 }
