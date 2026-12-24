@@ -679,6 +679,7 @@ void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void
     quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
 }
 
+#if BASALT_CUDA_CC >= 90
 namespace {
 // gemm_segmented's schedule for a product of more than kGemvMaxT tokens: the tile (bt x br), its K splits, stream-K,
 // persistent CTAs. `ws_bytes` 0: no workspace.
@@ -782,6 +783,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
     launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
 }
+
+#else
+#include "i8_gemm_ada.cuh"
+#endif
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
                     const float* act_scales) {
