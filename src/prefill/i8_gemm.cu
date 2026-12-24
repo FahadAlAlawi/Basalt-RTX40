@@ -785,7 +785,9 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 }
 
 #else
+}  // namespace basalt::prefill::i8
 #include "i8_gemm_ada.cuh"
+namespace basalt::prefill::i8 {
 #endif
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
