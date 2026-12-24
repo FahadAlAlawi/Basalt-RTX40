@@ -156,6 +156,9 @@ struct Batch {
 };
 /// Whether run_batch takes the TMA kernels for these widths.
 bool tma_fits(int n_embd, int ff);
+/// Whether run_batch is the path the prompt layout picks: the Ada sm_89 kernel runs its experts through run_group
+/// (Groups of up to kMaxExperts), so on Ada the flat batch layout stays off and NVFP4 chunks take the grouped path.
+bool batch_supported();
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
 /// TP=2: one layer's batches with the down product's FP4 rows scaled by the full row's amax (both ranks' ff halves),

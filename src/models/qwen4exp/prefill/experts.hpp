@@ -103,10 +103,11 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
-    // Ada fork: no card of this build has the FP4 block-scaled tensor cores (12.0+), so the FP4 prompt
-    // read never qualifies; the MMQ and grouped paths below serve every NVFP4 pack.
-    const bool fp4_l = false;
+    // NVFP4 experts: the FP4 path, read in place from the blobs (12.0+ block-scaled tensor cores upstream; the
+    // sm_89 FP16-MMA kernel of prefill/moe_fp4.cu here, through run_group).  The tensor-parallel batches have no
+    // Ada kernel yet, so TP keeps MMQ.
+    const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
+                       lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS && m.tp_sync == nullptr;
     const bool fused_nat = use_mmq && stream_all && lay.native &&
                            fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
                                                    lay.fmt[(size_t) l].n_ff);

@@ -8,6 +8,7 @@
 // process-wide, because the fp4 and MXFP8 paths read their layer's row at construction.  Exit 77 without a CUDA
 // device.  The struct's name is the friend declaration prefill.hpp makes for it (the WeightTableFixture pattern).
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -118,12 +119,12 @@ struct PrefillFusedRefusalTest {
                     const char* name;
                     bool (*call)(Prefill::Run::Chunk::Experts&);
                 };
-                // the flat NVFP4 path exists only where the cards have FP4 tensor cores (12.0+); below it the prompt
-                // experts run on MMQ, so there is no path to drive here
+                // the flat NVFP4 path exists where run_batch is the prompt layout's path (not on sm_89, where the
+                // grouped FP4 path serves NVFP4 chunks); below it there is no flat path to drive here while fp4_l is off
                 Path paths[3];
                 int n_paths = 0;
                 paths[n_paths++] = {"fused int8", [](Prefill::Run::Chunk::Experts& x) { return x.fused(); }};
-                if (basalt::prefill::fp4_tensor_cores())
+                if (basalt::prefill::fp4::batch_supported())
                     paths[n_paths++] = {"flat NVFP4", [](Prefill::Run::Chunk::Experts& x) { return x.fp4_fused(); }};
                 paths[n_paths++] = {"MXFP8", [](Prefill::Run::Chunk::Experts& x) { return x.mx8_flat(); }};
                 for (int pi = 0; pi < n_paths; ++pi) {
