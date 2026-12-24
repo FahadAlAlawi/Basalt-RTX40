@@ -90,7 +90,9 @@ HostSlice make_slice(int k2, int n_in, int n_out, std::mt19937& rng, cudaStream_
     for (int i = 0; i < n_in + n_out; ++i) vec[i] = __half_as_ushort(__float2half(sd(rng)));
 
     cudaMalloc(&hs.d_blob, tb);
+    // The dequant runs on the test's non-blocking stream: the blob copy must be complete before it reads it.
     cudaMemcpy(hs.d_blob, hb.data(), tb, cudaMemcpyHostToDevice);
+    (void) cudaDeviceSynchronize();
     hs.d_trellis = hs.d_blob;
     hs.d_suh = hs.d_blob + mb;
     hs.d_svh = hs.d_blob + mb + (size_t) n_in * 2;
