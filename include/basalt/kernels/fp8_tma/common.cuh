@@ -118,6 +118,10 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
+[[maybe_unused]] __device__ __forceinline__ unsigned fp8_e4m3x2_to_h2_bits(unsigned v) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (v & 0xffffu), __NV_E4M3);
+    return (unsigned) h.x | ((unsigned) h.y << 16);
+}
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -131,14 +135,20 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+#else
+    // The block's product as two m16n8k16 f16 products into FP32: exact f16 widen and f32 accumulation.
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-#else
-    (void) c0; (void) c1; (void) c2; (void) c3;
-    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+                 : "r"(fp8_e4m3x2_to_h2_bits(a0)), "r"(fp8_e4m3x2_to_h2_bits(a1)),
+                   "r"(fp8_e4m3x2_to_h2_bits(a0 >> 16)), "r"(fp8_e4m3x2_to_h2_bits(a1 >> 16)),
+                   "r"(fp8_e4m3x2_to_h2_bits(b0)), "r"(fp8_e4m3x2_to_h2_bits(b0 >> 16)));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                 : "r"(fp8_e4m3x2_to_h2_bits(a2)), "r"(fp8_e4m3x2_to_h2_bits(a3)),
+                   "r"(fp8_e4m3x2_to_h2_bits(a2 >> 16)), "r"(fp8_e4m3x2_to_h2_bits(a3 >> 16)),
+                   "r"(fp8_e4m3x2_to_h2_bits(b1)), "r"(fp8_e4m3x2_to_h2_bits(b1 >> 16)));
 #endif
 }
 
