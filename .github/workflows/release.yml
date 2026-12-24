@@ -1,11 +1,9 @@
 name: release
 
-# A published release gets one archive per platform, built from the release's tag and attached to it.
-# workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. Basalt-RTX40-v0.1.0).
-# Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`).
+# workflow_dispatch builds one archive per platform from the existing release's tag and attaches them to it
+# (`tag` is its tag, e.g. Basalt-RTX40-v0.1.0). Publishing a release does not start this workflow: the draft's
+# archives are built here before publishing, so publishing must not start a second build.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       tag:
@@ -17,12 +15,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 env:
   CUDA_VERSION: "13.0.2"
-  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  TAG: ${{ inputs.tag }}
 
 jobs:
   # A release whose changelog entry is not complete (tools/check_changelog.py) stops here, before anything is built: the
