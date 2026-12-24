@@ -484,7 +484,18 @@ window.BASALT_LOCALES.hu = {
   "ui.minutes": "{n} perc",
   "ui.rateAgo": "{rate} tok/s · {ago} másodperce",
   "ui.rateNow": "{rate} tok/s · most",
-  "ui.seconds": "{n} mp"
+  "ui.seconds": "{n} mp",
+  "experts.ofTotal": "/ {total}",
+  "topbar.unloadAsk": "Kiüríted?",
+  "topbar.unloadConfirm": "Kiürítés megerősítése",
+  "topbar.stopServer": "Szerver leállítása",
+  "topbar.stopAsk": "Leállítod a szervert?",
+  "topbar.stopConfirm": "Leállítás megerősítése",
+  "ui.stopping": "Leállítás…",
+  "ui.stopFailed": "A leállítás sikertelen",
+  "ui.stoppedTitle": "A szerver leállt",
+  "ui.stoppedNote": "A serve folyamat kilépett és felszabadította a GPU-t. Indítsd újra a saját indítóprogramoddal, majd töltsd újra az oldalt.",
+  "ui.version": "Verzió"
 },
   states: {
   "idle": "Tétlen",
