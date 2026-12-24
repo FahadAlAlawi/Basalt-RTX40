@@ -36,6 +36,7 @@ constexpr int kAdaBR = 128;          // 128 weight rows per CTA (64 gate + 64 up
 constexpr int kAdaBK = 64;           // 64 K per stage (1 NVFP4 block = 36 B = 4 x k16 MMA steps)
 constexpr int kAdaThreads = 256;
 constexpr int kAdaNS = 2;
+constexpr int kAdaMaxBlob = 128;      // batch launches carry up to kMaxBatch blob pointers in the kernel params
 constexpr int kAdaAStride = kAdaBK * 2;                   // 128 B
 constexpr int kAdaAStage = kAdaBT * kAdaAStride;          // 16384 B
 constexpr int kAdaBBlockBytes = 36;                       // 4 E4M3 scales + 32 B E2M1 codes per 64 K
@@ -179,7 +180,7 @@ __global__ void fill_ones_kernel(float* __restrict__ gs, int64_t n) {
 }
 
 struct AdaGemmArgs {
-    const uint8_t* blob[kMaxExperts];
+    const uint8_t* blob[kAdaMaxBlob];
     const uint8_t* base;
     const unsigned long long* blobs;
     size_t stride, w_off, tail_off;
@@ -283,7 +284,8 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
 
     int j, tp;
     if (a.blk_off) {
-        const int y = blockIdx.y;
+        // blk_off[0..n] is a slice of a layer's plan (a batch's starts at its own first block): y counts from it
+        const int y = (int) blockIdx.y + a.blk_off[0];
         if (y >= a.blk_off[a.n]) return;
         int lo = 0, hi = a.n;
         while (hi - lo > 1) {
@@ -519,6 +521,29 @@ void gather_tails(const Product& p, size_t tail_off, float* dst, void* stream) {
     ada_tails_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(a, tail_off, p.n, dst);
     ck(cudaGetLastError(), "tails");
 }
+static void ada_ensure_opt() {
+    static std::atomic<bool> raised[64];
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "device");
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        auto opt = [](auto fn) {
+            ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kAdaSmem), "smem");
+        };
+        opt(ada_gemm_kernel<true, true>);
+        opt(ada_gemm_kernel<false, true>);
+        opt(ada_gemm_kernel<true, false>);
+        opt(ada_gemm_kernel<false, false>);
+        raised[dev].store(true, std::memory_order_release);
+    }
+}
+static void ada_launch(const AdaGemmArgs& a, bool gather, bool swiglu, dim3 grid, cudaStream_t s) {
+    ada_ensure_opt();
+    if (gather && swiglu)       ada_gemm_kernel<true, true><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
+    else if (!gather && swiglu) ada_gemm_kernel<false, true><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
+    else if (gather && !swiglu) ada_gemm_kernel<true, false><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
+    else                        ada_gemm_kernel<false, false><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
+    ck(cudaGetLastError(), "ada gemm");
+}
 void run(const Product& p, void* stream) {
     const bool flat = p.base != nullptr || p.blobs != nullptr;
     if (flat) {
@@ -535,19 +560,6 @@ void run(const Product& p, void* stream) {
                                (long long) p.w_rows, (long long) p.w_cols, p.n);
             std::exit(1);
         }
-    }
-    static std::atomic<bool> raised[64];
-    int dev = 0;
-    ck(cudaGetDevice(&dev), "device");
-    if (!raised[dev].load(std::memory_order_acquire)) {
-        auto opt = [](auto fn) {
-            ck(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kAdaSmem), "smem");
-        };
-        opt(ada_gemm_kernel<true, true>);
-        opt(ada_gemm_kernel<false, true>);
-        opt(ada_gemm_kernel<true, false>);
-        opt(ada_gemm_kernel<false, false>);
-        raised[dev].store(true, std::memory_order_release);
     }
     AdaGemmArgs a{};
     if (!flat) {
@@ -578,11 +590,7 @@ void run(const Product& p, void* stream) {
                            : dim3((unsigned) (p.w_rows / kAdaBR), (unsigned) ((p.max_rows + kAdaBT - 1) / kAdaBT),
                                   (unsigned) p.n);
     cudaStream_t s = (cudaStream_t) stream;
-    if (p.ids && p.swiglu)       ada_gemm_kernel<true, true><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
-    else if (!p.ids && p.swiglu) ada_gemm_kernel<false, true><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
-    else if (p.ids && !p.swiglu) ada_gemm_kernel<true, false><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
-    else                         ada_gemm_kernel<false, false><<<grid, kAdaThreads, kAdaSmem, s>>>(a);
-    ck(cudaGetLastError(), "ada gemm");
+    ada_launch(a, p.ids != nullptr, p.swiglu, grid, s);
 }
 int run_length(const Group& g, int i0, int64_t row_cap) {
     int n = 1;
@@ -642,9 +650,51 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
            "ada quantize_tokens_f16 2d");
     }
 }
-void run_batch(const Batch&, void*) {
-    basalt::log::error("basalt", "prefill fp4: batched prompt experts are not available on Ada sm_89; use the grouped path");
-    std::exit(1);
+void run_batch(const Batch& b, void* stream) {
+    if (b.n <= 0 || b.total_rows <= 0) return;
+    if (b.n > kMaxBatch) {
+        basalt::log::error("basalt", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);
+        std::exit(1);
+    }
+    const int kN = b.n_embd, kFF = b.ff;
+    if (kN <= 0 || kFF <= 0 || kN % kAdaBR != 0 || (2 * kFF) % kAdaBR != 0 || kN % kAdaBK != 0 || kFF % kAdaBK != 0) {
+        basalt::log::error("basalt", "prefill fp4: bad Ada batch shape [%d x %d] n=%d", kN, kFF, b.n);
+        std::exit(1);
+    }
+    if (!b.blk_off || !b.bounds) {
+        basalt::log::error("basalt", "prefill fp4: the batch names no plan");
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int64_t blocks = max_blocks(b.total_rows, b.n);   // an upper bound: blocks past blk_off[n] return at once
+    // gate/up (token planes -> GELU/SwiGLU with the blob's tail) straight to FP16 H in a4h, absolute rows
+    AdaGemmArgs gu{};
+    for (int j = 0; j < b.n; ++j) gu.blob[j] = b.blob[j];
+    gu.w_off = 0;
+    gu.tail_off = b.tail_off;
+    gu.a16 = static_cast<const uint16_t*>(b.a4x);
+    gu.gs = b.gsx;
+    gu.bounds = b.bounds;
+    gu.blk_off = b.blk_off;
+    gu.ids = b.ids;
+    gu.dst_f16 = static_cast<uint16_t*>(b.a4h);
+    gu.ld_dst = kFF;
+    gu.n = b.n;
+    gu.w_cols = kN;
+    gu.half = kFF;
+    ada_launch(gu, true, true, dim3((unsigned) (2 * kFF / kAdaBR), (unsigned) blocks), s);
+    // down (FP16 H -> FP32 dm rows, absolute): H carries its token scale, so gs is null
+    AdaGemmArgs dn = gu;
+    dn.w_off = b.down_off;
+    dn.w_cols = kFF;
+    dn.half = kN / 2;
+    dn.a16 = static_cast<const uint16_t*>(b.a4h);
+    dn.gs = nullptr;
+    dn.ids = nullptr;
+    dn.dst_f16 = nullptr;
+    dn.dst = b.dm;
+    dn.ld_dst = kN;
+    ada_launch(dn, false, false, dim3((unsigned) (kN / kAdaBR), (unsigned) blocks), s);
 }
 void run_batches_tp(const Batch*, int, const TpAmax&, void*) {
     basalt::log::error("basalt", "prefill fp4: tensor-parallel prompt experts are not available on Ada sm_89");
