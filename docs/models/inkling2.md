@@ -116,8 +116,8 @@ copies a request routes to back to RAM ends that ([where invariance ends](../arc
   (`<invoke name="..."><parameter name="...">...</parameter></invoke>`, bare or inside `<tool_call><function_calls>`, with
   or without `string="true"`, or the same parameters under `<functions.name>`) or as a JSON object holding the name and
   the arguments (`{"name": "...", "arguments" | "args": {...}}`, bare or inside `<tool_call>`) when it names one of the
-  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
-  are closed into valid JSON.
+  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), and the arguments it streamed
+  stay open.
 
 ## Limits
 
