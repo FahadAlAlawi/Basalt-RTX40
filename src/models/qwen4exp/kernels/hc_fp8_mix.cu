@@ -146,9 +146,7 @@ void launch_stream_down(const Read& r, Mode mode, Scratch s, cudaStream_t stream
         const auto columns = [&]<bool Inject>() {
             switch (m) {
             case 1: return submit.template operator()<1, Inject>();
-            case 2: return submit.template operator()<2, Inject>();
-            case 3: return submit.template operator()<3, Inject>();
-            default: return submit.template operator()<4, Inject>();
+            default: return submit.template operator()<2, Inject>();
             }
         };
         if (r.inject != nullptr)
@@ -192,15 +190,20 @@ template <class Sg, int T, int Stages, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
     using D = SmallDownSchedule<Sg, T, Stages>;
-    const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
-                                 fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
     constexpr auto kernel = down_small<Sg, T, Stages>;
     const int bytes = prepare_shared<D::kSharedBytes, kernel, true>();
     const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
+#if BASALT_CUDA_CC >= 90
+    const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
+                                 fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
     if (dependent)
         FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(D::kThreads), std::size_t(bytes), stream}, kernel, maps, s.partials, m));
     else
         kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials, m);
+#else
+    (void) dependent;
+    kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes, s.partials, m);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
@@ -293,79 +296,8 @@ bool hc_fp8_mix_has(const void* w) {
     return g_copies.count(w) != 0;
 }
 
-// The current device has TMA and the block-scaled mma (compute capability 9.0 and up), per device. The encoded route's
-// down product is TMA-only; below 9.0 hc_fp8_mix_read carries the whole window on the stream route instead, in tiles
-// (the stream route has no TMA and always runs).
-bool tma_device() {
-    static std::atomic<signed char> known[64];   // per device: 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return true; }
-    signed char k = known[dev].load(std::memory_order_acquire);
-    if (k == 0) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return true;
-        }
-        k = major >= 9 ? 2 : 1;
-        known[dev].store(k, std::memory_order_release);
-    }
-    return k == 2;
-}
-
-// The widest stream-route tile this device's shared memory holds.  combine_stream_down stages the down weights
-// (kDownWeightBytes) plus the tile's codes (Columns * kTotal) as its dynamic shared memory and keeps per-token
-// arrays in static shared memory; the opt-in maximum bounds the dynamic part, so a tile fits when its dynamic
-// bytes are within it.  Capped at the widths launch_stream_down builds (4).
-int stream_tile_max() {
-    static int tile = 0;
-    if (tile != 0) return tile;
-    int optin = 0, dev = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    if (stream_down_shared_bytes<4>() <= optin)      tile = 4;
-    else if (stream_down_shared_bytes<3>() <= optin) tile = 3;
-    else if (stream_down_shared_bytes<2>() <= optin) tile = 2;
-    else                                              tile = 1;
-    return tile;
-}
-
 bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     const cudaStream_t stream = (cudaStream_t) stream_;
-    if (!tma_device()) {
-        // Ada fork: the encoded route's down product is TMA-based (sm_90+), so below that the stream route carries
-        // the whole window instead - in tiles combine_stream_down is built for (up to 4 tokens, bounded by the
-        // device's shared memory).  PDL is a no-op on 8.9, so the tiles order the stream and the scratch is reused
-        // between them safely; a token's bits do not depend on its tile (the route's invariant).  Each tile's
-        // prepare_read validates the window and the pack's two FP8 copies, so a missing copy still refuses here.
-        const Scratch s = scratch();
-        const int tile = stream_tile_max();
-        for (int t0 = 0; t0 < a.T; t0 += tile) {
-            const int m = std::min(tile, a.T - t0);
-            HcFusedArgs b = a;
-            b.T = m;
-            auto at = [&](auto*& p, size_t per) { if (p != nullptr) p += (size_t) t0 * per; };
-            at(b.R, G::kTotal);
-            at(b.R_out, G::kTotal);
-            at(b.bo_prev, G::kWidth);
-            at(b.inj_prev, G::kStreams);
-            at(b.c_parts, (size_t) a.c_k * G::kWidth);
-            at(b.c_w, (size_t) a.c_k);
-            at(b.c_shared, G::kWidth);
-            at(b.lo, G::kRank);
-            at(b.rs, G::kStreams);
-            at(b.inject_out, G::kStreams);
-            at(b.mixed, G::kWidth);
-            at(b.xn, G::kTotal);
-            Read rt{};
-            Mode mt{};
-            if (!prepare_read(b, rt, mt)) return false;
-            launch_stream(rt, mt, s, stream);
-        }
-        if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
-        FP8_TMA_CUDA_CHECK(cudaGetLastError());
-        return true;
-    }
     Read r{};
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
