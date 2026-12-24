@@ -18,7 +18,7 @@ namespace {
 // down_small's MMA chains (16 k32 steps a K segment; the window's other rows are zero), finish_small_down's reduction
 // and SiLU follow in the same CTA, and grouped_up_kernel quantizes the rank vector and runs the up product.
 
-// wider windows than kStreamColumns take the encoded route on a TMA device, or the tiled stream route below it
+// wider windows than kStreamColumns take the encoded route
 using hi::kStreamColumns;
 using hi::kDownParts;
 constexpr int kDownSegmentK = G::kTotal / kDownParts, kDownSteps = kDownSegmentK / 32;
