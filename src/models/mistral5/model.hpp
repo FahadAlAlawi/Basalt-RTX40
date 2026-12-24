@@ -29,7 +29,7 @@ static_assert(kSoloRows <= 32);
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most.
-constexpr int kMaxDrafts = 6;
+constexpr int kMaxDrafts = 3;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
