@@ -60,7 +60,14 @@ public:
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
-    size_t kernel_stack_limit_bytes() const override { return kKernelStackLimitBytes; }
+    // The limit is the largest frame this build's kernels use, and the driver reserves the limit as local memory for
+    // every thread a card can hold (the v0.11.0 rule: set it low, the driver raises it at the launch of a kernel that
+    // needs more).  The Ada mid-chain kernel's frame is ~3.1 KiB (mid_chain_ada.cu), and raising the limit to it up
+    // front reserves 235 MiB (140 expert slots on a 16 GB card, measured on the RTX 4080): keep the default 1 KiB,
+    // which the driver raises at the launch of k_mid_ada as it does for every larger frame.
+    size_t kernel_stack_limit_bytes() const override {
+        return kKernelStackLimitBytes < 1024 ? kKernelStackLimitBytes : 1024;
+    }
 #endif
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
