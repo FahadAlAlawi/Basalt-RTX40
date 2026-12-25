@@ -109,6 +109,10 @@ __global__ void __launch_bounds__((BlkWarps + 1) * 32, 1)
 gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                            const float* state, float* state_out, int rows, int heads,
                            float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    __trap();   // TMA/mbarrier path requires sm_90+; Ada TP=2 is disabled
+#else
+
     constexpr int RowsWarp = 32 / LanesRow;
     constexpr int BlkRows = BlkWarps * RowsWarp;
     constexpr int Chunks = (kGdpK / 4) / LanesRow;
@@ -285,6 +289,8 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
     for (int c = 0; c < Chunks; ++c)
         *reinterpret_cast<float4*>(orow + (c * LanesRow + part) * 4) =
             make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
+
+#endif
 }
 
 // ---- stream_step_fp8_halves -----------------------------------------------------------------------------------------

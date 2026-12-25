@@ -141,6 +141,10 @@ struct StageASmem {
 __global__ void __launch_bounds__(256)
 gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                            int rows, int heads, int n_chunks, PackedPre* __restrict__ pre) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    __trap();   // TMA/mbarrier path requires sm_90+; Ada TP=2 is disabled
+#else
+
     __shared__ StageASmem sm;
     bk::pdl_wait();
     const int tid = threadIdx.x;
@@ -387,6 +391,8 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         if (tid < kTcM) dst.beta[tid] = sm.beta[tid];
         if (tid == 0) dst.g_end = sm.g_end;
     }
+
+#endif
 }
 
 // ---- Stage B: Recurrent across chunks (ZERO KK^T, QK^T, inv, cvt inside loop!) -------------------------------------
@@ -413,6 +419,10 @@ __global__ void __launch_bounds__((kTcCWarps + 1) * 32, 1)
 gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv,
                            const float* state, float* state_out, int rows, int heads,
                            int n_chunks, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    __trap();   // TMA/mbarrier path requires sm_90+; Ada TP=2 is disabled
+#else
+
     extern __shared__ __align__(16) uint8_t smem_raw[];
     StageBSmem& sm = *reinterpret_cast<StageBSmem*>(smem_raw);
     bk::pdl_wait();
@@ -631,6 +641,8 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
         *reinterpret_cast<float2*>(optr0 + 8) = make_float2(s1[0], s1[1]);
         *reinterpret_cast<float2*>(optr1 + 8) = make_float2(s1[2], s1[3]);
     }
+
+#endif
 }
 
 }  // namespace
