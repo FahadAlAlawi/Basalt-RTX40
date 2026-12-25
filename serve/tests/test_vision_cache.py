@@ -220,9 +220,9 @@ class VisionCache(BothPaths):
                 out.write_bytes(SVE)
                 return "OK 3 3 2 12 0.3,1.5,2.4"
             v._encv = mock.Mock(side_effect=encode)
-            v.cache_limit = len(SVE)
+            v.cache_limit_bytes = len(SVE)
             for budget, calls in ((len(SVE), 1), (0, 1), (0, 2)):
-                v.cache_limit = budget
+                v.cache_limit_bytes = budget
                 path, _ = v.encode_media([("video", b"clip", {})])
                 self.assertEqual(carried(path), [SVE])
                 self.assertEqual(v._encv.call_count, calls)

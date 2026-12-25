@@ -54,7 +54,7 @@ COPY . /opt/basalt/
 # The build makes .venv with uv (cmake/python_env.cmake) on the image's /usr/bin/python3, which the final stage has at the
 # same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
 # COPY preserves checkout modes. Keep the shipped sources readable by the runtime user even with umask 077.
-RUN chmod -R a+rX,go-w serve tools data pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
+RUN chmod -R a+rX,go-w serve tools data docs pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
     && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)" \

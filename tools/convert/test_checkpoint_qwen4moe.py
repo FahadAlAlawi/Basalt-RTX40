@@ -596,8 +596,7 @@ class StandalonePackTest(unittest.TestCase):
             before = set(t.iterdir())
             run = convert("neither.basalt")
             self.assertEqual(run.returncode, 1, run.stderr + run.stdout)
-            self.assertEqual(run.stderr, f"convert: {d}: the vision tower needs image_mean and image_std in "
-                                         "preprocessor_config.json or processor_config.json; --no-vision leaves the tower out\n")
+            self.assertEqual(run.stderr, f"convert: {d} has a vision tower and no preprocessor_config.json or processor_config.json (its image mean and std); --no-vision leaves the tower out\n")
             self.assertEqual(set(t.iterdir()), before)
             run = convert("text.basalt", "--no-vision")
             self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
