@@ -55,7 +55,6 @@ def q8_values(blob: bytes, rows: int, cols: int):
     return (q * d[:, None]).reshape(rows, cols), np.repeat(d, 32).reshape(rows, cols)
 class Fixture:
     """Writes the checkpoint and keeps the values it holds."""
-
     def __init__(self, d: Path, extra: dict | None = None, ct: bool = False, preprocessor: bool = True):
         self.ct = ct                            # compressed-tensors: every projection NVFP4, the head BF16
         self.rng = np.random.default_rng(7)
@@ -156,7 +155,6 @@ class Fixture:
         (d / "tokenizer_config.json").write_text(json.dumps(
             {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>", "add_bos_token": False,
              "chat_template": "{{ messages }}"}))
-
     def bf(self, name, shape):
         x = (self.rng.integers(-64, 64, size=shape) / 64).astype(np.float32)
         self.v[name] = x
