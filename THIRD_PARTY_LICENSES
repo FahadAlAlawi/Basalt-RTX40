@@ -55,7 +55,8 @@ SOFTWARE.
 
 ================================================================================
 Adamant (https://github.com/nixcat-dev/adamant)
-================================================================================
+=========================================================================
+
 
 src/models/qwen4exp/kernels/hc_fused_ada.cu and tests/models/qwen4exp/kernels/hc_fused_ada_parity.cpp derive from its
 hc_fused.cu and hc_fused_parity.cpp.
@@ -63,6 +64,15 @@ hc_fused.cu and hc_fused_parity.cpp.
 MIT License
 
 Copyright (c) 2026 Jesús Gulfo
+
+=======
+basalt-qwen4-lora (https://github.com/ReGo2552/basalt-qwen4-lora), by ReGo2552
+A fork of Basalt under its MIT license, without a notice of its own. Adapted from it: the checks and expert layout
+of the PEFT reader (src/adapter/read_peft.cpp), the reduction and expert walk of the adapter kernels
+(src/kernels/cuda/adapter.cuh)
+================================================================================
+
+MIT License
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -642,7 +652,17 @@ By the Qwen team.
 ================================================================================
 
 The chat encoder in serve/models/qwen4_encoding.py is vendored from the model repository's encoding_qwen4.py (the
-tokenizer-dependent parts pruned). Licensed under the Apache License, Version 2.0, reproduced above.
+tokenizer-dependent parts pruned). This repository adds the optional Qwen Sharp terse block to it (see Qwen Sharp Chat
+Templates below). Licensed under the Apache License, Version 2.0, reproduced above.
+
+================================================================================
+Qwen Sharp Chat Templates (https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates), Apache License 2.0
+================================================================================
+
+The optional terse block text in serve/models/qwen4_encoding.py (TERSE_LEAD, TERSE_LEAD_OFF and TERSE_INSTRUCTIONS) is
+verbatim from the Qwen Sharp v22.5.0 qwen4/chat_template.jinja. Qwen Sharp Chat Templates builds on
+froggeric/Qwen-Fixed-Chat-Templates (https://huggingface.co/froggeric/Qwen-Fixed-Chat-Templates), Apache License 2.0.
+Licensed under the Apache License, Version 2.0, reproduced above.
 
 ================================================================================
 FFmpeg (https://ffmpeg.org), declarations in include/basalt/vision/ffmpeg_abi.hpp

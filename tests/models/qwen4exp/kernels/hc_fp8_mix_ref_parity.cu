@@ -721,7 +721,7 @@ int main_(int argc, char** argv) {
     if (!tma)
         std::printf("in-place vs out-of-place skipped: the in-place read's shared-memory opt-in needs TMA (compute "
                     "capability 9.0)\n");
-    for (int T : {1, 4, 5, 8}) {
+    for (int T : {1, 3, 4, 5, 6, 7, 8}) {
         if (!tma) break;
         const Out a = run(d, T, Mode::Parts, true, 0), b = run(d, T, Mode::Parts, true, 0, true);
         if (!same(a.mixed.data(), b.mixed.data(), a.mixed.size()) || !same(a.Rout.data(), b.Rout.data(), a.Rout.size()) ||

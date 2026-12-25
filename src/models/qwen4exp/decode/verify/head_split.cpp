@@ -6,7 +6,6 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/models/qwen4exp/decode/head_split.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
@@ -52,7 +51,8 @@ static int hs_plan_two(int V, int dev0, int dev1) {
 }
 
 bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
-    return dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, std::min(max_t, 8)) &&
+    // the two-stage head's kernels take at most 8 columns; a wider verify window keeps the whole head
+    return max_t <= 8 && dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, max_t) &&
            hs_plan_two((int) n_vocab, dev0, dev1) > 0;
 }
 

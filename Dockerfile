@@ -13,7 +13,7 @@
 # with no device present, and nothing runs CUDA during the build.
 #
 # The tree inside the image is a release archive's, with the venv already
-# installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
+# installed: bin/, serve/, tools/, data/, docs/ and .venv/ under one top directory. A
 # binary finds its install root as the directory above itself, and reads the
 # expert profiles from <install root>/data/profiles, execs the python of
 # <install root>/.venv for `basalt serve` and looks for the basalt-vision
@@ -57,7 +57,8 @@ COPY . /opt/basalt/
 RUN chmod -R a+rX,go-w serve tools data pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
     && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
-       cmake --build build -j"$(nproc)"
+       cmake --build build -j"$(nproc)" \
+    && rm -rf docs/img docs/community docs/assets
 
 # ----------------------------------------------------------------- final stage
 FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
@@ -73,12 +74,13 @@ RUN apt-get update \
 WORKDIR /opt/basalt
 
 # The runtime tree: the binaries, the server and the tools it imports, the data/
-# the engine reads, the venv, and the licences.
+# the engine reads, the docs, the venv, and the licences.
 COPY --from=builder /opt/basalt/.venv            /opt/basalt/.venv
 COPY --from=builder /opt/basalt/bin              /opt/basalt/bin
 COPY --from=builder /opt/basalt/serve            /opt/basalt/serve
 COPY --from=builder /opt/basalt/tools            /opt/basalt/tools
 COPY --from=builder /opt/basalt/data             /opt/basalt/data
+COPY --from=builder /opt/basalt/docs             /opt/basalt/docs
 COPY --from=builder /opt/basalt/pyproject.toml \
                   /opt/basalt/uv.lock \
                   /opt/basalt/

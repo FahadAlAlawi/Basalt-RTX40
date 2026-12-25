@@ -3,6 +3,7 @@
 // do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
@@ -409,12 +410,12 @@ __device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict
 // A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order, the
 // next row's inputs loaded while this one runs.
 constexpr int kScanWarps = 8;
-template <int N>
+template <int N, int Warps = kScanWarps>
 __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                                           const float* state, float* state_out, int rows, int heads,
                                           float* __restrict__ out) {
     const int lane = threadIdx.x & 31;
-    const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
+    const int gw = blockIdx.x * Warps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
     const int h = gw / kGdpV, v = gw % kGdpV;
     const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
@@ -451,13 +452,12 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
 }
 
-template <int N>
-__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* state,
-                                                                   float* state_out, int rows, int heads,
-                                                                   float* __restrict__ out) {
+template <int N, int Warps = kScanWarps>
+__global__ void __launch_bounds__(Warps * 32)
+gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
+                float* state_out, int rows, int heads, float* __restrict__ out) {
     bk::pdl_wait();
-    scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
 
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
@@ -574,8 +574,9 @@ constexpr int kScanStages = 8, kScanFeedWarps = 1;
 constexpr int kScanStages = 4, kScanFeedWarps = 0;
 #endif
 constexpr int kScanRec = 16;    // a row's decay, betas and inner products
-constexpr int kScanBlkWarps = 4;
 constexpr int kScanRowsWarp = 4;
+
+constexpr int kScanBlkWarps = 4;
 constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;   // value rows of a block
 
 #include "gdp_scan_prompt.cuh"
@@ -833,10 +834,18 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
         bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
                        s.heads, out);
         break;
-    case 3:
-        bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+    case 3: {
+        // A multi-row scan keeps two sets of inputs live. Four warps per
+        // block give the scheduler smaller units for that longer recurrence.
+        constexpr int W = 4;
+        if (rows > 1)
+            bk::launch_pdl(gdp_scan_kernel<3, W>, dim3((warps + W - 1) / W), dim3(W * 32), 0, st, conv, ab, ld_ab,
+                           state, state_out, rows, s.heads, out);
+        else
+            bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                           s.heads, out);
         break;
+    }
     case 4:
         bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
                        s.heads, out);
@@ -895,21 +904,28 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
         check("gdp_scan_prompt");
         return;
     }
-    constexpr int Warps = kScanBlkWarps;
-    constexpr int values = Warps * kScanRowsWarp;
-    const dim3 grid((unsigned) (s.heads * (kGdpV / values)));
-    const size_t smem = (size_t) kScanStages * ((kGdpK * (1 + s.n) + kScanRec + s.n * values) * sizeof(float) + kScanFeedWarps * 16);
-    const auto go = [&](auto kernel) {
-        bk::launch_pdl(kernel, grid, dim3((Warps + kScanFeedWarps) * 32), smem, st, conv, ld, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+    // Share each staged query, key and record across twice as many values when two blocks per head fill the device.
+    int dev = 0, sms = 0;
+    const bool wide = core::current_device_integrated() && cudaGetDevice(&dev) == cudaSuccess &&
+                      cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0 && s.heads * 2 >= sms;
+    const auto go = [&]<int Warps>() {
+        constexpr int values = Warps * kScanRowsWarp;
+        const dim3 grid((unsigned) (s.heads * (kGdpV / values)));
+        const size_t smem = (size_t) kScanStages * ((kGdpK * (1 + s.n) + kScanRec + s.n * values) * sizeof(float) + kScanFeedWarps * 16);
+        const auto launch = [&](auto kernel) {
+            bk::launch_pdl(kernel, grid, dim3((Warps + kScanFeedWarps) * 32), smem, st, conv, ld, ab, ld_ab, state, state_out, rows,
+                           s.heads, out);
+        };
+        switch (s.n) {
+        case 1: launch(gdp_scan_prompt_kernel<1, Warps>); break;
+        case 2: launch(gdp_scan_prompt_kernel<2, Warps>); break;
+        case 3: launch(gdp_scan_prompt_kernel<3, Warps>); break;
+        case 4: launch(gdp_scan_prompt_kernel<4, Warps>); break;
+        default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+        }
     };
-    switch (s.n) {
-    case 1: go(gdp_scan_prompt_kernel<1, Warps>); break;
-    case 2: go(gdp_scan_prompt_kernel<2, Warps>); break;
-    case 3: go(gdp_scan_prompt_kernel<3, Warps>); break;
-    case 4: go(gdp_scan_prompt_kernel<4, Warps>); break;
-    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
-    }
+    if (wide) go.template operator()<8>();
+    else go.template operator()<4>();
     check("gdp_scan_prompt");
 }
 

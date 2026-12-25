@@ -1,9 +1,11 @@
 // src/models/qwen4exp/serve/serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/model/batch_check.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
@@ -39,7 +41,7 @@ private:
 }  // namespace
 
 int Engine::init_slots() {
-    rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1) * (g.adapters != nullptr ? 2 : 1));
     if (tp.active) tp_rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
@@ -55,6 +57,7 @@ int Engine::init_slots() {
     bt_dr_acc = 0;
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+    reset_solo_rule(-1);
     solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
     solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
     solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
@@ -327,7 +330,7 @@ basalt::model::Result Session::prepare() {
         if (std::string e; !e_.hold_pool_floor(e)) return {basalt::model::Status::Error, e};
         e_.init_repro_kv_budget();
         e_.state_kv_ceiling();
-        e_.state_tp_vision_room();
+        e_.size_tp_vision();
     }
     return {};
 }
@@ -383,7 +386,17 @@ int Engine::batch_check(basalt::model::Started& started) {
         return 1;
     }
     std::printf("%s", bc.summary().c_str());
-    return bc.failed() ? 1 : 0;
+    if (bc.failed()) return 1;
+    basalt::model::SessionCopyCheck copy;
+    r = basalt::model::check_session_copy(ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4), n_vocab,
+                                          {basalt::core::running_copy_out, basalt::core::running_copy_in}, copy);
+    std::printf("%s", copy.report.c_str());
+    if (!r.ok()) {
+        basalt::log::error("basalt batch", "%s", r.message.c_str());
+        return 1;
+    }
+    std::printf("%s", copy.summary().c_str());
+    return 0;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

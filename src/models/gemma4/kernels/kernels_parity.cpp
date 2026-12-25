@@ -214,7 +214,7 @@ void glue_checks(std::mt19937& rng) {
         }
     expect(err < 1e-5, "gelu_mul (with zero padding)", err);
     gelu_mul(dg, du, R, F, FP, FP, dg, nullptr);
-    const auto inplace = host(dg, (size_t) R * FP);
+    const auto inplace = host(dg, got.size());
     expect(std::memcmp(inplace.data(), got.data(), got.size() * sizeof(float)) == 0,
            "gelu_mul in place matches separate output including padding", 0.0);
     // ffn_end with experts

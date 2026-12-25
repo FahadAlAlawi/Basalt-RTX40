@@ -86,7 +86,7 @@ A decode row's arithmetic does not depend on how many rows share its window.
 
 ## Drafting
 
-`--spec` verifies up to 6 rows at once (the default). Each verify row equals plain decode's, including the indexer's pooled keys,
+`--spec` verifies up to 8 rows at once (the default; 6 with `--suffix-draft 0`). Each verify row equals plain decode's, including the indexer's pooled keys,
 which are built from the same raw rows whichever window completes a group. The drafter reads the target's caches without writing
 them and keeps its block's rows in scratch, so a rejected block leaves nothing behind. With the tiers pinned, drafted output is
 plain decoding's token for token. The drafter's own rounding (Q8_0 and Q4_0 projections, the head's 2-bit screen, FP8 block

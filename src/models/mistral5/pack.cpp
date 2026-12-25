@@ -31,6 +31,7 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
     blocks.clear();
     n_moe = 0;
     int logical_block = 0;
+    int mixers = 0;
     for (size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
         Block b;
@@ -38,6 +39,7 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
         if (c == 'M' || c == '*') {
             b.kind = c == 'M' ? Kind::Gdp : Kind::Sdsa;
             b.logical_block = logical_block++;
+            b.mixer = mixers++;
             if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
                 b.moe = n_moe++;
                 ++i;
@@ -46,6 +48,7 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
             b.kind = Kind::Mlp;
             if (logical_block == 0) { err = "layer pattern: MLP before its mixer"; return false; }
             b.logical_block = logical_block - 1;
+            b.mixer = std::max(mixers - 1, 0);
         } else {
             err = std::string("layer pattern: sublayer ") + std::to_string(i) + " is '" + c + "' (M, *, - or E after a mixer)";
             return false;

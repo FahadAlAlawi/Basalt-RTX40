@@ -35,6 +35,7 @@ JSON line with the cards, mode and shares; it takes the model, so the model's mo
 start before any load. `choose_gpus` checks the cards and `check_gpu_modes` the model's `gpu_modes()`; the shared deal and cut
 (`model/multi_gpu.cpp`) refuse what needs the shares. Texts, as printed (`gpu` is the setting as written, the model its registry name):
 
+
 ### The start line
 
 One line before the load and one after, the same for every model:
@@ -78,6 +79,13 @@ The flow is the same for every model: parse and narrow the cards; check `gpu_mod
 mode takes, is refused before the load and in `--gpu-plan`); the model states what it can divide, the shared layer deals or cuts
 it (a split cut that fits is kept; without `gpu-share`, one that does not fit moves layers onto a card with room, and a
 part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
+
+Host VMM mappings for a RAM expert tier and its direct-staging ring are scoped to the model's cards (`ExpertTierSpec::gpus`):
+the access descriptors, cumulative pin budget (`host_vmm_pin_budget`) and mapped-VRAM limit
+(`min_mapped_vram`) cover only those cards, and each allocation is tracked per card when only one model card reads it.
+An extra host-mappable card visible to the process for an offloaded encoder or drafter is not a reader, so mapping the
+arena into it would consume that card's residency for nothing. With no card list, the helpers fall back to the previous
+behavior over the active host-mappable cards.
 
 ### What a model declares
 
@@ -161,6 +169,7 @@ which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `Laye
 and Inkling's `InklingModel` derive both hooks.
 
 Model-specific peer behaviour worth knowing when extending:
+
 
 ## Conformance
 

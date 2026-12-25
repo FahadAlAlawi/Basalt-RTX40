@@ -14,7 +14,8 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kDmThreads = 256;
-static_assert(kVerifySegMaxT <= kDmMixMaxT, "a solo window (the mixer split's) fits the recurrence block's rows");
+static_assert(kVerifySegMaxT <= kRecBlockRows, "a solo window fits the recurrence block's rows");   // the recurrence kernel takes kRecBlockRows at a time
+static_assert(kDmMixMaxT <= kRecBlockRows, "the mixer split's shared rows fit the recurrence block's");
 static_assert(kVerifyDmMaxRows * 8 <= kDmCap, "a window of the tail's rows fits its entry tables (8 routed experts a row)");
 
 __device__ __forceinline__ unsigned long long dm_clock() {
@@ -234,7 +235,7 @@ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const
 __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
     for (int q = 0; q < a.n_x; ++q)
         doorbell_store_release(a.xseq_m[q], a.ring | (uint32_t) a.n_tok << 16 | (nx[q] > 0 ? 1u << 28 : 0u) |
-                                 (a.rows ? 1u << 29 : 0u));
+                                 (a.rows ? 1u << 29 : 0u) | (a.peer_f32 && nx[q] > 0 ? 1u << 27 : 0u));
 }
 
 // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
