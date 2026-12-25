@@ -506,6 +506,7 @@ void bench(mg::KvType kt, const char* label, int64_t keys, int64_t stage_cells =
 }  // namespace
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no GPU: skipped\n");
