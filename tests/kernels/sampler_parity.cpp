@@ -177,10 +177,17 @@ int top_prob_parity() {
         cudaFree(dl), cudaFree(of), cudaFree(ou), cudaFree(pf), cudaFree(pu), cudaFree(dm);
     }
     if (!any_fused) {
-        // the fused-vs-unfused comparison is the point of this section: a run where no geometry launched it
-        // proves nothing about the decomposition, whatever the unfused checks say
-        std::printf("  top_prob: WARNING no geometry ran the fused launch on this device\n");
-        ++bad;
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+        if (major < 9) std::printf("  top_prob: skipped on sm_%d0 (cluster fused launch needs sm_90+)
+", major);
+        else {
+            // the fused-vs-unfused comparison is the point of this section: a run where no geometry launched it
+            // proves nothing about the decomposition, whatever the unfused checks say
+            std::printf("  top_prob: WARNING no geometry ran the fused launch on this device
+");
+            ++bad;
+        }
     }
     cudaStreamDestroy(s);
     return bad;
