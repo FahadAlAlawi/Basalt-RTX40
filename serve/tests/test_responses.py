@@ -1,6 +1,5 @@
 """The Responses API (POST /v1/responses) against the mock engine (no GPU, no pack)."""
 from __future__ import annotations
-
 import base64
 import contextlib
 import http.client
@@ -10,7 +9,6 @@ import sys
 import unittest
 from unittest import mock
 from pathlib import Path
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.api.responses import (ENCRYPTED_PREFIX, ResponsesError, input_messages, request_tools,  # noqa: E402
@@ -19,23 +17,18 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
-
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
-
 CALL = ("Let me look.\n</think>\n\nChecking.\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\ncat a.txt\n"
         "</parameter>\n</function>\n</tool_call>")
 ANSWER = "Read it.\n</think>\n\nThe file says before."
 TOOLS = [{"type": "function", "name": "exec_command", "description": "Runs a command.", "strict": False,
           "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]
-
-
 # ------------------------------------------------------------------------------------------------ parsing
 class Parsing(unittest.TestCase):
     def test_a_string_input_is_one_user_message(self):
         self.assertEqual(input_messages({"model": "basalt", "input": "hi", "instructions": "Be brief."}),
                          [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}])
-
     def test_leading_developer_messages_join_the_system_message_later_ones_become_user(self):
         msgs = input_messages({"instructions": "I", "input": [
             {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "D1"},

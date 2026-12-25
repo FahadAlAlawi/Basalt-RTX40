@@ -1,5 +1,4 @@
 """Router: up to `max_loaded` models loaded at once (one by default), each with one or more Services.
-
 A swap ends the engine processes of the models that must make room and starts the next model's. A model makes room when
 the newcomer needs one of its cards (two models never share a card), or when the count is full: then the least recently
 used idle one goes. A request holds a turn from before its model is used until its reply ends. Turns follow one rule, so

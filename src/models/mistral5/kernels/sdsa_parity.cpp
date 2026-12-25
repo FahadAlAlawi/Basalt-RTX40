@@ -2,9 +2,7 @@
 // attention (chunked decode, whole-row prompt, fused Q8_1 merge, row_kv tables), decode indexer scores, and 3-pass radix top-k.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
-
 #include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -15,12 +13,9 @@
 #include <random>
 #include <string>
 #include <vector>
-
 namespace {
 using namespace basalt::models::mistral5;
-
 int g_fail = 0;
-
 void expect(bool ok, const char* what) { if (!ok) { std::printf("FAIL: %s\n", what); ++g_fail; } }
 // SM120 TC attention runs only built and run on cc 12.x; Ada takes the bf16-P MMA fallback (wider fp64 bounds).
 // test_attend_h8_parity proves MAX_H=8 bit-exact with H=16.
@@ -54,7 +49,6 @@ float host_e4m3(uint8_t c) {
     return (float) (s ? -v : v);
 }
 float host_bf16(uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f = 0.f; std::memcpy(&f, &u, 4); return f; }
-
 std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
     std::vector<std::pair<uint32_t, int32_t>> items((size_t) n);
     for (int64_t i = 0; i < n; ++i) items[(size_t) i] = {host_order_key(scores[i]), (int32_t) i};
@@ -67,7 +61,6 @@ std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
     std::sort(out.begin(), out.end());
     return out;
 }
-
 void test_idx_scores_parity(cudaStream_t st) {
     constexpr int kH = 4, kTop = 2048;
     const int64_t n_keys = 4096;
@@ -78,7 +71,6 @@ void test_idx_scores_parity(cudaStream_t st) {
     auto kb = rnd(kIdxDim, -0.2f, 0.2f, 104);
     std::vector<int32_t> kpos((size_t) n_keys);
     std::iota(kpos.begin(), kpos.end(), 0);
-
     SdsaCache cache{};
     cache.fmt = KvFmt::Fp8;
     cache.idx = zeros<uint8_t>((size_t) n_keys * kIdxRowBytes);
@@ -87,7 +79,6 @@ void test_idx_scores_parity(cudaStream_t st) {
     strided.fmt = KvFmt::Fp8;
     strided.cs = strided_cs;
     strided.idx = zeros<uint8_t>((size_t) n_keys * strided_cs);
-
     float* d_kw = dev(kw_raw);
     float* d_kn = dev(kn);
     float* d_kb = dev(kb);
