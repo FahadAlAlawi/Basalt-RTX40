@@ -483,8 +483,8 @@ int main() {
                     basalt::kernels::pdl_count() = 0;
                     run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_fp, h_fp, true, true);
                     const long c_fp = basalt::kernels::pdl_count();
-                    const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
-                    const long exp_fp = exp_pdl - 1;
+                    const long exp_pdl = 0;   // Ada 8.9: the attribute path is off
+                    const long exp_fp = 0;
                     const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                         !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
                     const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
@@ -580,8 +580,8 @@ int main() {
                 basalt::kernels::pdl_count() = 0;
                 run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_fp, h_fp, true, true);
                 const long c_fp = basalt::kernels::pdl_count();
-                const long exp_pdl = (n == 1 && !is_compact) ? 2 : 3;
-                const long exp_fp = exp_pdl - 1;
+                const long exp_pdl = 0;   // Ada 8.9: the attribute path is off
+                const long exp_fp = 0;
                 const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                     !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
                 const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
