@@ -116,8 +116,8 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 
 // a warp's accumulators into the segment's output (Store, Add or StoreBF16): the lane's tokens are tok0 + t_off + 16 mt
 // + (0, 8), its row pairs row0 + r_off + 8 mr, as the m16n8 mma lays them out
-template <int MT, int MR>
-__device__ __forceinline__ void store_tile(const Args& p, const Seg& seg, const float (&acc)[MT][MR][4], int tok0,
+template <class P, int MT, int MR>
+__device__ __forceinline__ void store_tile(const P& p, const Seg& seg, const float (&acc)[MT][MR][4], int tok0,
                                            int row0, int t_off, int r_off) {
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
@@ -541,8 +541,12 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
 
 __global__ __launch_bounds__(P_THREADS, 1)
 void gemm_persist_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    __trap();   // TMA and mbarrier transaction counts: gemm_ada_kernel runs below compute capability 9.0
+#else
     extern __shared__ __align__(1024) unsigned char raw[];
     persist_stage(p, (int) blockIdx.x, (int) gridDim.x, raw);
+#endif
 }
 
 template <bool Pad>

@@ -309,8 +309,8 @@ bool parse_json(const char* text, size_t n, Json& out, std::string& err, bool st
     return parse_impl(text, n, out, err, strict, {});
 }
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err,
-                const std::function<bool(const std::string&)>& keep) {
+bool parse_json_filter(const char* text, size_t n, Json& out, std::string& err,
+                       const std::function<bool(const std::string&)>& keep) {
     return parse_impl(text, n, out, err, false, keep);
 }
 

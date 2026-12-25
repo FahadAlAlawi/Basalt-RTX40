@@ -9,6 +9,7 @@
 #include "exl3_dequant.cuh"
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
+#include "exl3_rows_v8.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -21,6 +22,11 @@
 
 namespace basalt::kernels {
 namespace {
+using namespace oldv8;
+
+// this file's direct gather kernel keeps the row-major staging layout: rows kDqRow floats apart, half at kDqHalf
+constexpr int kDqRow = kHad + 1;
+constexpr int kDqHalf = kHad / 2;
 
 constexpr int kMaxDenseSlices = 4;
 constexpr int kMaxChunkCols = 8;
@@ -339,7 +345,7 @@ exl3_gather_rows_mx8_direct_kernel(const uint32_t* __restrict__ w, const __half*
 template<int K2>
 void launch_gather_direct(const void* trellis, const void* suh, const void* svh, int n_in, const int32_t* row_ids,
                           int64_t n_rows, uint8_t* dst_mx8, cudaStream_t s) {
-    constexpr size_t kSmemBytes = kDqSmem + kHad * sizeof(float);
+    constexpr size_t kSmemBytes = (size_t) kHad * kDqRow * sizeof(float) + kHad * sizeof(float);
     static std::atomic<uint64_t> done{0};
     int dev = 0;
     (void) cudaGetDevice(&dev);

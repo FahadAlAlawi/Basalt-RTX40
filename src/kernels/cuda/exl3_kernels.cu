@@ -23,6 +23,7 @@
 #include "exl3_common.cuh"
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
+#include "exl3_rows_v8.cuh"
 #include "exl3_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
@@ -345,28 +346,28 @@ void exl3_expert_grouped_gateless_v8_dev(int64_t n_in, int64_t n_out, const Exl3
         const bool small_sm_smem = sms > 0 && sms <= 64 && n_in == 768 && (n_out % 64) == 0 &&
                                    (n_out / 128) <= 64;  // UP geometry for sm_121 / compact GPUs
         if (small_sm_smem && gg <= 16) {
-            const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+            const oldv8::Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
                                   (int) n_in, (int) n_out, 0};
-            launch_pdl(exl3_up_warpblock_smem_kernel<4, 8>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 0, s, u);
+            launch_pdl(oldv8::exl3_up_warpblock_smem_kernel<4, 8>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 0, s, u);
         } else if (small_sm_smem) {
             static std::atomic<uint64_t> up_smem_mask{0};
             if (dev >= 0 && dev < 64 && !(up_smem_mask.load(std::memory_order_acquire) & (1ull << dev))) {
-                (void) cudaFuncSetAttribute((const void*) exl3_up_fullband_smem_kernel<4, 4>,
+                (void) cudaFuncSetAttribute((const void*) oldv8::exl3_up_fullband_smem_kernel<4, 4>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);
                 up_smem_mask.fetch_or(1ull << dev, std::memory_order_release);
             }
-            const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+            const oldv8::Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
                                   (int) n_in, (int) n_out, 0};
-            launch_pdl(exl3_up_fullband_smem_kernel<4, 4>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 24576, s, u);
+            launch_pdl(oldv8::exl3_up_fullband_smem_kernel<4, 4>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 24576, s, u);
         } else {
-            const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+            const oldv8::Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
                                   (int) n_in, (int) n_out, 0};
             const dim3 grid((unsigned) (n_out / 16), gg);
             const int nb = (int) (n_in / kHad);
-            if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, u);
-            else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, u);
-            else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, u);
-            else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, u);
+            if (nb % 4 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, u);
+            else if (nb % 6 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, u);
+            else if (nb % 5 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, u);
+            else launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, u);
         }
     }
     launch_pdl(exl3_mid_gateless_v8_dev_kernel, dim3((unsigned) (n_out / kHad), ce), dim3(kHad), 0, s,
@@ -380,21 +381,21 @@ void exl3_expert_grouped_gateless_v8_dev(int64_t n_in, int64_t n_out, const Exl3
         if (sms > 0 && sms <= 64 && nb == 32 && (n_in % 16) == 0) {
             static std::atomic<uint64_t> dn_smem_mask{0};
             if (dev >= 0 && dev < 64 && !(dn_smem_mask.load(std::memory_order_acquire) & (1ull << dev))) {
-                (void) cudaFuncSetAttribute((const void*) exl3_down_smem_kernel<8, 2>,
+                (void) cudaFuncSetAttribute((const void*) oldv8::exl3_down_smem_kernel<8, 2>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);
                 dn_smem_mask.fetch_or(1ull << dev, std::memory_order_release);
             }
-            const Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
+            const oldv8::Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
                                   (int) n_out, (int) n_in, 1};
-            launch_pdl(exl3_down_smem_kernel<8, 2>, dim3((unsigned) (n_in / 16), gg), dim3(32 * 8), 32768, s, d);
+            launch_pdl(oldv8::exl3_down_smem_kernel<8, 2>, dim3((unsigned) (n_in / 16), gg), dim3(32 * 8), 32768, s, d);
         } else {
-            const Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
+            const oldv8::Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
                                   (int) n_out, (int) n_in, 1};
             const dim3 grid((unsigned) (n_in / 16), gg);
-            if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
-            else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
-            else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
-            else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+            if (nb % 4 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
+            else if (nb % 6 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
+            else if (nb % 5 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
+            else launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
         }
     }
     launch_pdl(exl3_out_gateless_v8_dev_kernel, dim3((unsigned) (n_in / kHad), ce), dim3(kHad), 0, s,

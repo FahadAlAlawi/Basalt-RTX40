@@ -9,14 +9,6 @@
 
 namespace basalt::kernels::cpu {
 
-struct ExpertPool::Exl3PoolBuf {
-    Exl3Act g_act[MAXT];
-    Exl3Act u_act[MAXT];
-    Exl3Act d_act[MAXT];
-    std::atomic<uint8_t> g_state[MAXT];   // 0 = idle, 1 = prepping, 2 = ready
-    std::atomic<uint8_t> u_state[MAXT];
-};
-
 struct alignas(64) ExpertPool::FusedBlocks {
     std::atomic<int> blocks_left{0};
     std::atomic<int> rows_left[kNativeMaxFF / kExl3Had];   // gate and up rows

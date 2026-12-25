@@ -777,6 +777,8 @@ bool i8_dispatch_check(int active_sms) {
 }
 
 int main(int argc, char** argv) {
+    int dev = 0;
+    cudaGetDevice(&dev);
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
     bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false;

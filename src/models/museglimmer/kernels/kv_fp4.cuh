@@ -38,10 +38,24 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
 }
 
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
+__device__ __forceinline__ uint32_t kv4_e2m1x2_bits(uint32_t byte) {
+    return __byte_perm(0x3E3C3800u, 0x46444240u, ((byte & 7u) << 4) | ((byte & 0x70u) << 8)) |
+           ((byte & 8u) << 12) | ((byte & 0x80u) << 24);
+}
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+    const __half2 sc = *reinterpret_cast<const __half2*>(&sc2);
+    __half2 r[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t bits = kv4_e2m1x2_bits((codes >> (8 * i)) & 0xFFu);
+        r[i] = __hmul2(*reinterpret_cast<const __half2*>(&bits), sc);
+    }
+    out = *reinterpret_cast<uint4*>(r);
+#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -57,6 +71,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         "}\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
+#endif
     return out;
 }
 

@@ -309,6 +309,11 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const __half2 sc_h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (s0 | (s1 << 8)), __NV_E4M3));
             const unsigned sc2 = *reinterpret_cast<const unsigned*>(&sc_h2);
             unsigned out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
+            const uint32_t bits = kv4_e2m1x2_bits(c0 | (c1 << 4));
+            const __half2 hv = __hmul2(*reinterpret_cast<const __half2*>(&bits), *reinterpret_cast<const __half2*>(&sc2));
+            out = *reinterpret_cast<const unsigned*>(&hv);
+#else
             asm("{\n"
                 ".reg .b8 b;\n"
                 ".reg .b32 t;\n"
@@ -318,6 +323,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 "}\n"
                 : "=r"(out)
                 : "r"(c0 | (c1 << 4)), "r"(sc2));
+#endif
             return out;
         } else {
             const unsigned u0 = raw[r0 * C::kRowF + d0], u1 = raw[r1 * C::kRowF + d1];

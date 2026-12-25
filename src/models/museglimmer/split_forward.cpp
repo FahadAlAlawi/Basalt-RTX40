@@ -224,11 +224,6 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
             split_head_body(rows, head, logits);
             if (!fresh.back().tail.end(stream_, err)) return false;
         }
-        if (head > 0 || std::any_of(sp.tap.begin(), sp.tap.end(), [](const float* p) { return p != nullptr; })) {
-            if (!fresh.back().begin(stream_, err)) return false;
-            split_head_body(rows, head, logits);
-            if (!fresh.back().end(stream_, err)) return false;
-        }
         gs = view_ ? &sp.batch.insert(std::move(key), std::move(fresh)) : &(split_graphs_[shape] = std::move(fresh));
     }
     auto stream = [&](int c) { return c == 0 ? stream_ : sp.cards[(size_t) c].stream; };
