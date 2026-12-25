@@ -324,7 +324,7 @@ bool tma_device() {
     return k == 2;
 }
 
-__global__ __launch_bounds__(512, 1)
+[[maybe_unused]] __global__ __launch_bounds__(512, 1)
 void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
     __trap();   // TMA and mbarrier transaction counts: gemm_ada_kernel runs below compute capability 9.0
@@ -371,7 +371,7 @@ __device__ __forceinline__ float block_sum(int c) { return __int_as_float(c) - _
 
 // CTA `cta` of `ncta` over the tiles cta, cta + ncta, ...; P_THREADS threads, `raw` the CTA's P_SMEM bytes of shared
 // memory
-__device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, unsigned char* raw) {
+[[maybe_unused]] __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, unsigned char* raw) {
     const int tid = (int) threadIdx.x;
     constexpr int WTOK = PBT / PWT, WROW = PBR / PWR, MT = WTOK / 16, MR = WROW / 8;
     constexpr int NJ = WTOK / 32, NJJ = WROW / 16;   // a lane's float4s of token scales, of row scales, a block

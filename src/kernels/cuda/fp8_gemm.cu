@@ -106,7 +106,7 @@ __global__ __launch_bounds__(Threads, 2) void fp8_a8_quantize_kernel(const In* _
 struct LinearF32Output {
     float* data;
     std::int32_t rows;
-    __device__ __forceinline__ void store(int row, int token, float value) const {
+    [[maybe_unused]] __device__ __forceinline__ void store(int row, int token, float value) const {
         data[static_cast<std::int64_t>(token) * rows + row] = value;
     }
 };

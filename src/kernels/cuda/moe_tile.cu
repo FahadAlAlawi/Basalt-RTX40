@@ -36,7 +36,7 @@ namespace {
 namespace xt = basalt::kernels::xt;
 
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
-constexpr int kMaxTileDevs = 64;
+[[maybe_unused]] constexpr int kMaxTileDevs = 64;
 
 void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
