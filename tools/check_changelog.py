@@ -147,11 +147,13 @@ def release_problems(folder: pathlib.Path, version: str) -> list[str]:
     except ChangelogError as e:
         return [str(e)]
     out = structure_problems(version, entry)
-    row = index_rows((folder / "index.md").read_text(encoding="utf-8")).get(version)
-    if row is None:
-        out.append(f"index.md: no row for {version}")
-    elif row != text:
-        out.append(f"index.md: the Summary cell of {version} is not the entry's summary")
+    index = folder / "index.md"
+    if index.is_file():   # the Ada fork does not ship the changelog index
+        row = index_rows(index.read_text(encoding="utf-8")).get(version)
+        if row is None:
+            out.append(f"index.md: no row for {version}")
+        elif row != text:
+            out.append(f"index.md: the Summary cell of {version} is not the entry's summary")
     return out
 
 
