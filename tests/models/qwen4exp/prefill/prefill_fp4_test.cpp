@@ -716,7 +716,8 @@ int parity(cudaStream_t s) {
                 r_dn4[(size_t) p * N + o] = (float) a;
             }
             for (int k = 0; k < FF; ++k) h4[(size_t) k] = basalt::kernels::f32_from_bf16(hidden[(size_t) p * FF + k]);
-            a4_round(h4.data(), h4r.data(), FF);
+            if (ada) for (int k = 0; k < FF; ++k) h4r[(size_t) k] = f16(h4[(size_t) k]);
+            else a4_round(h4.data(), h4r.data(), FF);
             for (int o = 0; o < N; ++o) {
                 const float* w = wd.data() + (size_t) o * FF;
                 double a = 0;
