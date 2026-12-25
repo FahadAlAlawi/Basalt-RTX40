@@ -497,7 +497,7 @@ void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
                          int rows, const GdpShape& s, float* out, void* stream) {
     if (rows <= 0 || s.heads <= 0) return;
     // cp.async.cg requires 16-byte aligned global addresses; fall back to ops.cu baseline for unaligned odd shapes.
-    const bool aligned = ((ld_ab & 3) == 0) && (((s.heads * (1 + s.n)) & 3) == 0) &&
+    const bool aligned = BASALT_CUDA_CC >= 90 && ((ld_ab & 3) == 0) && (((s.heads * (1 + s.n)) & 3) == 0) &&
                          ((reinterpret_cast<uintptr_t>(conv) & 15) == 0) &&
                          ((reinterpret_cast<uintptr_t>(ab) & 15) == 0);
     if (!aligned) {
