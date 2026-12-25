@@ -82,6 +82,8 @@ public:
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);
+    static int vram_slots_for_device(int64_t n_expert, uint64_t blob_bytes);
+    static int vram_slots_for_capacity(int64_t n_expert, uint64_t blob_bytes, uint64_t total_b);
     /// The draft layer's geometry: the model's widths with the drafter's own expert count (the experts section's blobs; a pruned
     /// target keeps the canonical drafter).
     static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
@@ -453,10 +455,6 @@ private:
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
     int64_t mtp_n_expert_ = 0;   // the draft layer's own expert count
-    // When the draft layer's expert bundle is large against the card, the bundle lives in mapped host RAM with a
-    // small hot VRAM LRU cache sized from the card's capacity; when it fits comfortably, all of it stays in VRAM.
-    static int vram_slots_for_device(int64_t n_expert, uint64_t blob_bytes);
-    static int vram_slots_for_capacity(int64_t n_expert, uint64_t blob_bytes, uint64_t total_b);
     uint8_t* experts_host_ = nullptr;
     uint64_t experts_host_dev_ = 0;
     int mtp_vram_slots_ = 0;
