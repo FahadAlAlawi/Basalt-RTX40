@@ -444,7 +444,7 @@ int main() {
         CK(cudaGetDevice(&dev));
         CK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-        const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
+        [[maybe_unused]] const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;   // Ada expects zero PDL launches
         // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
         {
