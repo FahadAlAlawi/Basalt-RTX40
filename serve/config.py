@@ -58,7 +58,7 @@ def engine_build_of(engine_bin: str) -> dict | None:
                              errors="replace", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
-    said = re.fullmatch(r"v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
+    said = re.fullmatch(r"(?:Basalt-RTX40-)?v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
     return {"version": said[1], "commit": said[2]} if said else None
 
 

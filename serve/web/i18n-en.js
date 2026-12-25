@@ -134,6 +134,7 @@ window.BASALT_LOCALES.en = {
   "hardware.expertsInVram": "Experts in VRAM",
   "hardware.expertsHeldInVram": "Experts held in VRAM slots",
   "hardware.uptime": "Uptime",
+  "hardware.engine": "Engine",
   "hardware.driver": "Driver",
   "ui.loaded": "Loaded",
   "ui.load": "Load",

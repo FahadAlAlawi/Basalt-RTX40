@@ -134,6 +134,7 @@ window.BASALT_LOCALES.tr = {
   "hardware.expertsInVram": "VRAM'deki uzmanlar",
   "hardware.expertsHeldInVram": "VRAM slotlarında tutulan uzmanlar",
   "hardware.uptime": "Çalışma süresi",
+  "hardware.engine": "Motor",
   "hardware.driver": "Sürücü",
   "ui.loaded": "Yüklendi",
   "ui.load": "Yükle",

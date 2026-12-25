@@ -134,6 +134,7 @@ window.BASALT_LOCALES.es = {
   "hardware.expertsInVram": "Expertos en VRAM",
   "hardware.expertsHeldInVram": "Expertos en ranuras de VRAM",
   "hardware.uptime": "Tiempo activo",
+  "hardware.engine": "Motor",
   "hardware.driver": "Driver",
   "ui.loaded": "Cargado",
   "ui.load": "Cargar",

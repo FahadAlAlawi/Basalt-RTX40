@@ -134,6 +134,7 @@ window.BASALT_LOCALES.ru = {
   "hardware.expertsInVram": "Эксперты в VRAM",
   "hardware.expertsHeldInVram": "Эксперты в VRAM-слотах",
   "hardware.uptime": "Аптайм",
+  "hardware.engine": "Движок",
   "hardware.driver": "Драйвер",
   "ui.loaded": "Загружена",
   "ui.load": "Загрузить",

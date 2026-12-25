@@ -134,6 +134,7 @@ window.BASALT_LOCALES.zh = {
   "hardware.expertsInVram": "显存中的专家",
   "hardware.expertsHeldInVram": "显存槽位中的专家",
   "hardware.uptime": "运行时长",
+  "hardware.engine": "引擎",
   "hardware.driver": "驱动",
   "ui.loaded": "已加载",
   "ui.load": "加载",
