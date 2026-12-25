@@ -543,7 +543,10 @@ class Qwen35Test(unittest.TestCase):
                 r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(t / "x.basalt"),
                                     "--workers", "2"], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-                self.assertEqual(r.stderr, f"convert: {d} has a vision tower and no preprocessor_config.json or processor_config.json (its image mean and std); --no-vision leaves the tower out\n")
+                if settings is None:
+                    self.assertEqual(r.stderr, f"convert: {d} has a vision tower and no preprocessor_config.json or processor_config.json (its image mean and std); --no-vision leaves the tower out\n")
+                else:
+                    self.assertEqual(r.stderr, f"convert: {d}: the vision tower needs image_mean and image_std in preprocessor_config.json or processor_config.json\n")
                 self.assertNotIn("writing sections", r.stdout)
                 self.assertEqual([p.name for p in t.iterdir()], ["ck"])
 
