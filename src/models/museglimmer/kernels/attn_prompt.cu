@@ -67,7 +67,7 @@ __device__ __forceinline__ void cp_async16z(void* dst, const void* src, bool ok)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
 // 8.9 has no mbarriers: a named barrier among the block's active consumer warps (all of them reach it)
 __device__ __forceinline__ void bar_active(unsigned count) {
-    asm volatile("bar.sync 1, %0;\n" ::"r"(count) : "memory");
+    asm volatile("bar.sync 15, %0;\n" ::"r"(count) : "memory");
 }
 #endif
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
@@ -274,7 +274,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         return c >= cap ? c - cap : c;
     };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
-    if (wp == kConsumers && C::kDirect) {
+    if (wp == C::kCons && C::kDirect) {   // self-staged blocks have no producer warp (kSelfWarps consumers)
         return;   // 8.9: the consumer warps stage their own tiles (no TMA, no mbarriers)
 #else
     const auto stage_tile = [&](int i) {   // tile i into stage i % kStages once its last use is released
