@@ -921,7 +921,7 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
-    const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
+    const bool wide_dense = n_tok <= 32 && (a.n_embd == 5120 || a.n_embd == 2560 || a.n_embd == 2048);
     if (n_tok < 1 || (n_tok > kSegMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
@@ -929,14 +929,19 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_tok > kSegMaxT && a.n_embd == 5120) {
-        constexpr size_t smem = sizeof(RecSmem<20, 32, true>);
-        static bool attr_set = false;
-        if (!attr_set) {
-            check_gdn(cudaFuncSetAttribute(rec_tree32_split_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "dec_gdn_rec_split");
-            attr_set = true;
+    if (n_tok > kSegMaxT) {
+        constexpr size_t smem20 = sizeof(RecSmem<20, 32, true>), smem10 = sizeof(RecSmem<10, 32, true>), smem8 = sizeof(RecSmem<8, 32, true>);
+        static bool a20 = false, a10 = false, a8 = false;
+        if (a.n_embd == 5120) {
+            if (!a20) { check_gdn(cudaFuncSetAttribute(rec_tree32_split_kernel<20>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem20), "dec_gdn_rec_split"); a20 = true; }
+            launch_pdl(rec_tree32_split_kernel<20>, grid, block, smem20, s, a, n_tok);
+        } else if (a.n_embd == 2048) {
+            if (!a8) { check_gdn(cudaFuncSetAttribute(rec_tree32_split_kernel<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem8), "dec_gdn_rec_split"); a8 = true; }
+            launch_pdl(rec_tree32_split_kernel<8>, grid, block, smem8, s, a, n_tok);
+        } else {
+            if (!a10) { check_gdn(cudaFuncSetAttribute(rec_tree32_split_kernel<10>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem10), "dec_gdn_rec_split"); a10 = true; }
+            launch_pdl(rec_tree32_split_kernel<10>, grid, block, smem10, s, a, n_tok);
         }
-        launch_pdl(rec_tree32_split_kernel<20>, grid, block, smem, s, a, n_tok);
     } else {
         by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
