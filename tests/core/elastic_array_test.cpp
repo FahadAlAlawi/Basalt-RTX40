@@ -277,6 +277,7 @@ int main() {
         check(d.backed() == 0 && d.usable(), "what it mapped went back");
         check(d.ensure(gran, 0, err) && d.backed() == gran, "the array still grows");
     }
+#ifndef _WIN32   // WDDM refuses the full-card cuMemSetAccess probe
     if (int dev = 0; cudaGetDevice(&dev) == cudaSuccess && !basalt::core::device_is_integrated(dev)) {
         // the copy of a shared page the card lacks the memory for is out of memory too: the page stays shared, and the copy
         // works once there is room (the card is filled with real pages: a driver may refuse to map a part of a larger one)
@@ -295,6 +296,7 @@ int main() {
         fill.trim(0);
         check(dst.privatize_from(0, 0, err) && dst.shared_bytes() == 0, "the copy works once the card has the page");
     }
+#endif
     {   // a session's back that maps its first cache and fails on its second gives the first one's pages back, so nothing
         // stays pinned that a trim could not reach; pages_growth counts from nothing, growth from what is backed
         basalt::core::SharedKvPool shared;
