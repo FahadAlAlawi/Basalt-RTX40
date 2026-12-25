@@ -47,6 +47,18 @@ inline bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan
 }
 
 // Why this pack or this start takes no adapter; null: it does.
+inline bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
+    const size_t kd = (size_t) g.n_kv * g.hd;
+    const size_t min_b = host_vmm_alias_bytes(g, context, kv);
+    const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
+    const size_t stage_bytes =
+        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+    const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
+    const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
+    return stride + (size_t) context * cell_b <= stage_bytes;
+}
+
+// Why this pack or this start takes no adapter; null: it does.
 inline const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
     return pack.mx8 || pack.has_stq ? "--adapter: this pack's 8-bit or STQ projections take no adapter, the NVFP4 pack does"
            : req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1 ? "--adapter: this model's layer split takes no adapter"
