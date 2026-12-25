@@ -45,12 +45,24 @@ bool MtpDrafter::is_hc8_matrix(const Tensor& t) {
            t.name.find("input_mix_weight_") != std::string::npos && (uint64_t) t.rows * (uint64_t) t.cols * 2 == t.bytes;
 }
 
-int MtpDrafter::vram_slots_for_device(int64_t n_expert) {
-    if (n_expert != 512) return 0;
+// Capacity policy, independent of any one card: keep every draft expert in VRAM when the bundle is at most 3.5% of
+// the card's memory (20 GiB+ Ada cards), else put the bundle in mapped host RAM with a hot VRAM LRU whose size scales
+// with card size (about one slot per 256 MiB, clamped 32..128). Returns 0 for "all in VRAM".
+int MtpDrafter::vram_slots_for_capacity(int64_t n_expert, uint64_t blob_bytes, uint64_t total_b) {
+    if (n_expert <= 1 || blob_bytes == 0 || total_b == 0) return 0;
+    const uint64_t bytes = (uint64_t) n_expert * blob_bytes;
+    if (bytes <= total_b / 28) return 0;   // <= ~3.5% of the card: VRAM holds the whole draft bundle
+    int64_t slots = (int64_t) ((total_b + (128ull << 20)) / (256ull << 20));
+    if (slots < 32) slots = 32;
+    if (slots > 128) slots = 128;
+    if (slots >= n_expert) return 0;
+    return (int) slots;
+}
+
+int MtpDrafter::vram_slots_for_device(int64_t n_expert, uint64_t blob_bytes) {
     size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && total_b > 0 && total_b <= (16ull << 30))
-        return kMtpVramSlots;
-    return 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || total_b == 0) return 0;
+    return vram_slots_for_capacity(n_expert, blob_bytes, total_b);
 }
 
 bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err) {
@@ -71,7 +83,7 @@ bool MtpDrafter::plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint6
     }
     const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
     const int64_t ne = files.experts.size() >= blob ? (int64_t) (files.experts.size() / blob) : g.n_expert;
-    const int slots = vram_slots_for_device(ne);
+    const int slots = vram_slots_for_device(ne, blob);
     out = dense + (uint64_t) (slots > 0 ? slots : ne) * blob;
     return true;
 }

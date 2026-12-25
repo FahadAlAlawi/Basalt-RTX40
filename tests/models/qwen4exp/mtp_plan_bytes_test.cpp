@@ -34,6 +34,22 @@ int main() {
         }
     }
 
+    // Capacity policy: adapt to the card's VRAM instead of a fixed 16 GiB rule.
+    const uint64_t scratch_blob = 1350000;   // ~1.3 MiB per draft expert at Flash-Next widths
+    const uint64_t gib = 1ull << 30;
+    const int s8 = basalt::core::MtpDrafter::vram_slots_for_capacity(512, scratch_blob, 8 * gib);
+    const int s12 = basalt::core::MtpDrafter::vram_slots_for_capacity(512, scratch_blob, 12 * gib);
+    const int s16 = basalt::core::MtpDrafter::vram_slots_for_capacity(512, scratch_blob, 16 * gib);
+    const int s24 = basalt::core::MtpDrafter::vram_slots_for_capacity(512, scratch_blob, 24 * gib);
+    check(s8 == 32 && s12 == 48 && s16 == 64, "8/12/16 GiB Ada cards scale the draft LRU with card size");
+    check(s24 == 0, "24 GiB Ada cards keep every draft expert in VRAM");
+    check(basalt::core::MtpDrafter::vram_slots_for_capacity(256, scratch_blob, 16 * gib) == 0,
+          "a 256-expert draft bundle fits a 16 GiB card in VRAM");
+    check(basalt::core::MtpDrafter::vram_slots_for_capacity(256, scratch_blob, 8 * gib) > 0,
+          "the same bundle is mapped on an 8 GiB card");
+    check(basalt::core::MtpDrafter::vram_slots_for_capacity(512, scratch_blob, 0) == 0,
+          "unknown capacity falls back to all-VRAM");
+
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "basalt_mtp_plan_bytes_test";
     std::filesystem::create_directories(dir);
     const basalt::core::ModelGeometry g{};

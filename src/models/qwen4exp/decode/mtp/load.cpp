@@ -209,8 +209,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the draft layer's routed experts, one blob each. On a 16 GiB card the 512-expert bundle is backed by
-    // mapped host memory with a small hot VRAM cache; the saved ~590 MiB goes to the trunk's expert cache.
+    // ---- the draft layer's routed experts, one blob each. When the bundle is large against the card the draft
+    // experts are backed by mapped host memory with a capacity-scaled hot VRAM LRU cache; the freed VRAM goes to
+    // the trunk's expert cache. On larger Ada cards the whole draft bundle stays in VRAM.
     {
         const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
         mtp_n_expert_ = files.experts.size() >= blob ? (int64_t) (files.experts.size() / blob) : g.n_expert;
@@ -219,7 +220,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        const int want_slots = vram_slots_for_device(mtp_n_expert_);
+        const int want_slots = vram_slots_for_device(mtp_n_expert_, blob);
         bool ram_backed = false;
         if (want_slots > 0 && want_slots < mtp_n_expert_) {
             void* h_ptr = nullptr;

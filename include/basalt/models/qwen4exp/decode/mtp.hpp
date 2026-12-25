@@ -453,10 +453,10 @@ private:
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
     int64_t mtp_n_expert_ = 0;   // the draft layer's own expert count
-    // On 16 GiB cards the draft layer's 512-expert bundle lives in mapped host RAM with a small hot VRAM
-    // cache, leaving ~590 MiB of VRAM for the trunk's expert cache.
-    static constexpr int kMtpVramSlots = 64;
-    static int vram_slots_for_device(int64_t n_expert);
+    // When the draft layer's expert bundle is large against the card, the bundle lives in mapped host RAM with a
+    // small hot VRAM LRU cache sized from the card's capacity; when it fits comfortably, all of it stays in VRAM.
+    static int vram_slots_for_device(int64_t n_expert, uint64_t blob_bytes);
+    static int vram_slots_for_capacity(int64_t n_expert, uint64_t blob_bytes, uint64_t total_b);
     uint8_t* experts_host_ = nullptr;
     uint64_t experts_host_dev_ = 0;
     int mtp_vram_slots_ = 0;
