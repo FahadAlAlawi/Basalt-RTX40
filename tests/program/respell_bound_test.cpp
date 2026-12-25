@@ -77,6 +77,7 @@ struct TestRequest final : Request {
     int shift_calls = 0;
     int64_t shift_delta = 0;
     void shift_media(int64_t delta) override { ++shift_calls; shift_delta = delta; }
+    bool cvec_wanted() const override { return true; }   // matches the default slot cvec setting
     std::function<Flow()> on_admit;
     std::function<bool(const ConvCheckpoint&)> on_mount;
     int32_t restored_first = -1;
