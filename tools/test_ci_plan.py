@@ -414,6 +414,7 @@ def git(repo, *args):
                    capture_output=True)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="git on Windows refuses a newline in a worktree path")
 def test_changed_files_lists_old_and_new_path_of_a_rename_and_odd_names(tmp_path):
     git(tmp_path, "init", "-q", "-b", "main")
     (tmp_path / "old.cpp").write_text("int a;\n" * 50)
