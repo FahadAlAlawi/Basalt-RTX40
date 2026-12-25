@@ -20,6 +20,7 @@
 #include "basalt/core/model_format.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -80,6 +81,13 @@ struct Json {
 
 /// Parses `text`.  False with `err` (and the position) on a syntax error.
 bool parse_json(const char* text, size_t n, Json& out, std::string& err, bool strict = false);
+/// An optional filter keeps selected top-level object members. Every value is still validated.
+bool parse_json_filter(const char* text, size_t n, Json& out, std::string& err,
+                       const std::function<bool(const std::string&)>& keep);
+template <class Keep>
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, Keep&& keep) {
+    return parse_json_filter(text, n, out, err, std::function<bool(const std::string&)>(std::forward<Keep>(keep)));
+}
 
 class ModelFile {
 public:

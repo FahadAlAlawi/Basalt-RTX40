@@ -3,6 +3,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused_ada.hpp"
 #include "common.hpp"
+#include "basalt/models/qwen4exp/decode/mtp_scratch.hpp"
 
 #include <numeric>
 
@@ -74,8 +75,9 @@ uint64_t MtpDrafter::carve_buffers(uint8_t* base, const ModelGeometry& g, uint64
         mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
         lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
         xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), 8));
-        xq2_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        const auto xq_bytes = draft_q8_bytes((int) N, (int) (NH * HD), (int) HC, (int) T);
+        xq_ = b.take<uint8_t>(xq_bytes);
+        xq2_ = b.take<uint8_t>(xq_bytes);
         xqr_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, 1));
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
@@ -139,7 +141,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
     max_t_ = max_t;
     draft_vocab_ = files.draft_vocab;
-    if (max_t < 1 || max_t > kMtpChainMax) { err = "mtp: max_t out of range"; return false; }
+    // the working width: a draft carries a whole verify window's rows, so max_t is the window's own width, bounded by
+    // kVerifySegMaxT; the chain past the window stays within kMtpChainMax (draft.cpp's max_steps)
+    if (max_t < 1 || max_t > basalt::kernels::kVerifySegMaxT) { err = "mtp: max_t out of range"; return false; }
     // the two reads below are the whole "drafter files" cost; reported apart from the rest of the stage
     const auto t_files = std::chrono::steady_clock::now();
     // the draft layer's dense weights and experts, as one load phase
@@ -205,22 +209,87 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the routed experts, one Q2_0 blob each
+    // ---- the draft layer's routed experts, one blob each. When the bundle is large against the card the draft
+    // experts are backed by mapped host memory with a capacity-scaled hot VRAM LRU cache; the freed VRAM goes to
+    // the trunk's expert cache. On larger Ada cards the whole draft bundle stays in VRAM.
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        mtp_n_expert_ = files.experts.size() >= blob ? (int64_t) (files.experts.size() / blob) : g.n_expert;
+        const uint64_t bytes = (uint64_t) mtp_n_expert_ * blob;
         if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
-        LoadItem it;
-        it.file = plan.file(files.experts.path);
-        it.off = files.experts.offset;
-        it.bytes = bytes;
-        it.dev = experts_;
-        it.device = device_;
-        plan.add(it);
-        vram_ += bytes;
+        const int want_slots = vram_slots_for_device(mtp_n_expert_, blob);
+        bool ram_backed = false;
+        if (want_slots > 0 && want_slots < mtp_n_expert_) {
+            void* h_ptr = nullptr;
+            void* d_ptr = nullptr;
+            if (cudaHostAlloc(&h_ptr, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) == cudaSuccess &&
+                cudaHostGetDevicePointer(&d_ptr, h_ptr, 0) == cudaSuccess) {
+                const uint64_t vbytes = (uint64_t) want_slots * blob;
+                if (cudaMalloc((void**) &experts_, vbytes) == cudaSuccess &&
+                    cudaMalloc((void**) &expert_ptrs_, (size_t) mtp_n_expert_ * sizeof(unsigned long long)) == cudaSuccess &&
+                    mapped((size_t) mtp_n_expert_ * sizeof(uint32_t) + 64, (void**) &h_ehits_, (void**) &m_ehits_)) {
+                    experts_host_ = (uint8_t*) h_ptr;
+                    experts_host_dev_ = (uint64_t) (uintptr_t) d_ptr;
+                    mtp_vram_slots_ = want_slots;
+                    h_eptr_.resize((size_t) mtp_n_expert_);
+                    prev_ehits_.assign((size_t) mtp_n_expert_, 0);
+                    mtp_score_.assign((size_t) mtp_n_expert_, 0.0f);
+                    mtp_slot_of_.assign((size_t) mtp_n_expert_, -1);
+                    mtp_slot_exp_.resize((size_t) want_slots);
+                    for (int e = 0; e < mtp_n_expert_; ++e) {
+                        if (e < want_slots) {
+                            mtp_slot_of_[(size_t) e] = e;
+                            mtp_slot_exp_[(size_t) e] = e;
+                            h_eptr_[(size_t) e] = (unsigned long long) (experts_ + (size_t) e * blob);
+                        } else {
+                            h_eptr_[(size_t) e] = (unsigned long long) (experts_host_dev_ + (uint64_t) e * blob);
+                        }
+                    }
+                    LoadItem it;
+                    it.file = plan.file(files.experts.path);
+                    it.off = files.experts.offset;
+                    it.bytes = bytes;
+                    it.host = experts_host_;
+                    plan.add(it);
+                    plan.after_reads([this, blob, want_slots](std::string& perr) -> bool {
+                        const OnDevice on_device(device_);
+                        const size_t vbytes_ = (size_t) want_slots * (size_t) blob;
+                        if (cudaMemcpy(experts_, experts_host_, vbytes_, cudaMemcpyHostToDevice) != cudaSuccess ||
+                            cudaMemcpy(expert_ptrs_, h_eptr_.data(), h_eptr_.size() * sizeof(unsigned long long),
+                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                            perr = "mtp: failed to seed initial VRAM expert cache";
+                            return false;
+                        }
+                        return true;
+                    });
+                    vram_ += vbytes + (uint64_t) mtp_n_expert_ * sizeof(unsigned long long);
+                    ram_backed = true;
+                } else {
+                    if (experts_) { cudaFree(experts_); experts_ = nullptr; }
+                    if (expert_ptrs_) { cudaFree(expert_ptrs_); expert_ptrs_ = nullptr; }
+                    if (h_ehits_) { cudaFreeHost(h_ehits_); h_ehits_ = nullptr; m_ehits_ = nullptr; }
+                    cudaFreeHost(h_ptr);
+                    cudaGetLastError();
+                }
+            } else {
+                if (h_ptr) cudaFreeHost(h_ptr);
+                cudaGetLastError();
+            }
+        }
+        if (!ram_backed) {
+            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+            LoadItem it;
+            it.file = plan.file(files.experts.path);
+            it.off = files.experts.offset;
+            it.bytes = bytes;
+            it.dev = experts_;
+            it.device = device_;
+            plan.add(it);
+            vram_ += bytes;
+        }
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -464,11 +533,19 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (basalt::core::diagnostics().profile && cudaMalloc((void**) &gstamp_, 16) == cudaSuccess)
         cudaMemset(gstamp_, 0, 16);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
-    basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
-                 (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
-                                   1048576.0 / files_s : 0.0);
+    const uint64_t blob_final = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+    if (mtp_vram_slots_ > 0) {
+        basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f MiB [%d/%d VRAM LRU + %.0f MiB mapped RAM], dense %.0f), files read in %.2f s",
+                     (double) vram_ / 1048576.0, (double) mtp_vram_slots_ * blob_final / 1048576.0,
+                     mtp_vram_slots_, (int) mtp_n_expert_, (double) mtp_n_expert_ * blob_final / 1048576.0,
+                     (double) tensors_.back().off / 1048576.0, files_s);
+    } else {
+        basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
+                     (double) vram_ / 1048576.0, (double) mtp_n_expert_ * blob_final / 1048576.0,
+                     (double) tensors_.back().off / 1048576.0, files_s,
+                     files_s > 0 ? ((double) mtp_n_expert_ * blob_final + (double) tensors_.back().off) /
+                                       1048576.0 / files_s : 0.0);
+    }
     return true;
 }
 

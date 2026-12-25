@@ -752,7 +752,7 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk);
             }
             moe_group_resident(ids_, (int) (nc * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff),
-                               grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
+                               grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, cs, expert_ptrs_, m_ehits_);
             quantize_q8_0_scaled(pb_.mixedf + (size_t) c0 * N, hit_xq_, hit_xs_, (int64_t) nc * N, cs);
             moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) nc * K, (int64_t) nc * K, hit_xq_,
                            hit_xs_, hit_scratch_, parts_, cs);

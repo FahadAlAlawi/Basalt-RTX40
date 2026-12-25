@@ -137,3 +137,22 @@ The target's constant Q and K factors are checked during conversion. The remaini
 already centered in GGUF and are loaded directly. The native prompt path processes up to 512 rows
 at a time with MMQ. Verification uses MMVQ with Q8_1 activations. For up to seven draft tokens
 plus the anchor use `--spec 8`. Omit the drafter and use `--spec 0` for plain decoding.
+
+## 8-bit packs
+
+A pack built from a BF16 checkpoint holds the text model as MXFP8 (type 46: per 128 values four UE8M0 scale bytes, then
+128 E4M3 codes; shape `[K, rows]`) and `general.file_type` 46:
+
+- **Tensors:** `token_embd.weight` and `output.weight` (the vocabulary padded with zero rows to whole tiles of 128), and
+  per layer `attn_qgkv`, `attn_output`, `ffn_gate_up` (gate's rows, then up's) and `ffn_down`. The norms are the
+  checkpoint's BF16 bytes. There are no tensor scales, input scales or separate `ffn_gate` and `ffn_up`: a pack that
+  mixes the two formats is refused at open, by the tensor's name.
+- **Tower and drafter:** the `v.` tensors are those of the NVFP4 release given with `--vision-from` and the `dflash.`
+  tensors those of `--drafter`, byte for byte as in the NVFP4 pack. `meta.vision` records the release they came from
+  (its `config.json` hash and shard fingerprints).
+- **Metadata:** `meta.checkpoint` names the BF16 checkpoint and the rounding; the text tensors' provenance is
+  `mxfp8_own`.
+- **Verification:** `convert.py --verify PACK --checkpoint BF16_DIR --drafter DIR --vision-from NVFP4_DIR` repeats the
+  conversion and compares every text tensor with it, and compares the tower and the drafter with their releases byte for
+  byte. `tools/convert/test_checkpoint_museglimmer_mx8.py` converts and verifies a small synthetic checkpoint, checks
+  every code against the nearest E4M3 value and shows that a changed byte is refused.

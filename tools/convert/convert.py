@@ -1,5 +1,4 @@
 """Build the single .basalt model file from the source GGUF shards.
-
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPROJ.gguf --out MODEL.basalt \\
         [--mtp-source DIR] [--mtp-dense FILE] [--draft-vocab FILE] [--name NAME] [--compat-bf16] [--no-vision] [--force]
     python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --sections-from BASE.basalt --out MODEL.basalt [--name NAME] [--force]
@@ -8,7 +7,7 @@
         [--dense-q6k] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --verify PACK.basalt --gguf MODEL-00001-of-0000N.gguf
     python3 tools/convert/convert.py --dspark FILE --into PACK.basalt --undo-dir DIR
-    python3 tools/convert/convert.py --drafter DFLASH2_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
+    python3 tools/convert/convert.py --drafter DFLASH2_DIR [--drafter-hc-mean] --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --dmtp DMTP_DIR --into QWEN4EXP_PACK.basalt --undo-dir DIR
     python3 tools/convert/convert.py --sections-from BASE.basalt --checkpoint DIR --out MODEL.basalt [--dense-q8-0] [--mtp-dense FILE] \\
         [--name NAME] [--workers N] [--force]
@@ -20,7 +19,6 @@
     python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
-
 Inputs
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
   --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
@@ -43,7 +41,6 @@ Inputs
                      with a self-distilled MTP layer carry one. Its size is checked and its SHA-256 goes to meta.mtp.
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
   --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
-
 From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --checkpoint DIR   NVIDIA Model Optimizer's NVFP4 safetensors (config.json, the model-NNNNN-of-NNNNN shards, the FP8
                      n-gram table shards, tokenizer files, generation_config.json, README.md). The routed experts keep
@@ -61,7 +58,6 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
                      code x UE4M3 block scale x weight_scale_2 as Q8_0)
   --dense-q8-0       Q8_0 projections instead of Q6_K (the 8-bit dense variant)
   The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
-
 From DeepSeek's DeepSeek-V4.1 release (tools/convert/checkpoint_deepseek41.py)
   --checkpoint DIR   config.json, model.safetensors.index.json, the shards, tokenizer.json, tokenizer_config.json and
                      chat_template.jinja. The whole pack comes from DIR and holds the released values exactly: the
@@ -71,12 +67,10 @@ From DeepSeek's DeepSeek-V4.1 release (tools/convert/checkpoint_deepseek41.py)
                      tokenizer and Engram hash constants from the config and tokenizer files
   --stream-shards    the shards may arrive while the conversion runs, in file order (another process downloads them), and
                      each is deleted once its tensors are written: the disk holds the pack and a shard or two
-
 From a Qwen4-MoE checkpoint (no --sections-from; the Qwen4-Exp architecture at the widths of its config.json)
   --checkpoint DIR   the same NVFP4 safetensors layout as above (transformers' tensor names, per-expert NVFP4 matrices, BF16
                      dense tensors, the n-gram table as NVFP4, FP8, BF16 or F32 shards). The pack has no drafter or vision
                      sections; the architecture is qwen4exp, its widths come from the metadata.
-
 From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_qwen35.py)
   --checkpoint DIR   an NVFP4 checkpoint of a Qwen3.5-family dense model, NVIDIA Model Optimizer's
                      (nvidia/Qwen3.8-27B-NVFP4) or compressed-tensors' (QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4): NVFP4
@@ -89,7 +83,6 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
                      to NVFP4 (UE4M3 scale of least squared error per 16 values); a head already NVFP4 is kept
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
-
 From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkling2.py)
   --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
                      tower, mtp.safetensors beside the shards)
@@ -97,18 +90,15 @@ From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkli
                      tensors in place of dspark.*
   --trunk bf16       store the fused attention projections (q, k, v, output, gate, rel, sink) BF16 instead of Q8_0:
                      the trunk is then lossless in the pack (decode reads twice the trunk bytes)
-
 From an ERNIE-5.5-Flash checkpoint (no --sections-from; tools/convert/checkpoint_ernie55.py)
   --checkpoint DIR   Baidu's ERNIE-5.5-Flash-Preview checkpoint (baidu/ERNIE-5.5-Flash-Preview): MXFP4 routed experts
                      kept bit for bit, 128x128 FP8 dense projections rounded once to Q8_0, embeddings and head BF16,
                      norms / mHC / sinks / routers F32. Attach the bundled DSpark drafter (`model.mtp.*`) afterwards
                      with tools/convert/dspark_ernie55_attach.py --checkpoint DIR --into MODEL.basalt.
-
 From a Muse Glimmer 1.5 text GGUF (tools/convert/museglimmer_gguf.py)
   --gguf FILE        Muse Glimmer 1.5 text GGUF (IQ3_S layout or GSQ-RCO mixed types), preserving GGML blocks
   --drafter FILE     optional matching DFlash 2 Q4_K GGUF (quantized selector/conv stored as BF16). Supply both to --verify
   --vision-from PACK.basalt  optional Muse Glimmer pack with a vision tower (v.*); copied byte for byte
-
 From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/checkpoint_museglimmer.py)
   --checkpoint DIR   meta-models/Muse-Glimmer-1.5-30B-NVFP4: every NVFP4 matrix (projections, embedding, head) keeps its
                      codes and scales as NVFP4_PLANES, an attention layer's q, gate, k and v as one matrix; norms F32;
@@ -116,10 +106,13 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
   --drafter DIR      Meta's DFlash 2 drafter for it (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) as dflash.*
                      tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
-
+  A BF16 checkpoint of the model (meta-models/Muse-Glimmer-1.5-30B or a tune of it; config.json names no quantization)
+  becomes an 8-bit pack: every text matrix rounded to MXFP8 (type 46, scales computed as for Mistral 5), norms BF16.
+  --vision-from DIR  with a BF16 checkpoint: the vision tower taken from the NVFP4 release in DIR, every byte as
+                     released (a BF16 tower is not rounded); without it the pack has no tower. --verify takes the same
+                     --vision-from DIR
 From Mistral 5 Nano EXL3 (text and optional MTP):  --exl3 DIR --out MODEL.basalt keeps mul1 routed experts, per-expert
   rates, dense projections as MXFP8; --tokenizer-from BASE gives tokenizer and geometry from a Mistral 5 pack (alias --base)
-
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -139,14 +132,12 @@ From an EXL3 checkpoint (--sections-from with --exl3)
                      with --sections-from.
   --dense-q8-0       Q8_0 projections and shared experts whatever the source bitrate
   --ngram-from-base  BASE's n-gram table even when DIR holds ngram_embedding.safetensors
-
 Qwen4 routed experts as MXFP8 (a qwen4exp pack spliced)
     python3 tools/convert/convert.py --splice BASE.basalt --experts-mxfp8 LAYERS --checkpoint DIR --out MODEL.basalt [--workers N] [--force]
   BASE is a qwen4exp pack built from DIR, a BF16 checkpoint. The routed experts of LAYERS (0-39 for every layer of
   Qwen4-35B-A3B) are rounded once from DIR's BF16 weights to MXFP8 (type 46: per 32 values the UE8M0 scale that brings
   the largest magnitude within 448, E4M3 codes to nearest), gate, up and down alike; the other layers keep BASE's
   experts and every other section is copied byte for byte. A Q8_0 n-gram table is a separate --splice --ple-q q8_0 pass.
-
 The 8-bit Qwen4 pack (MXFP8 experts, Q8_0 projections), straight from the BF16 checkpoint
     python3 tools/convert/convert.py --checkpoint DIR --experts-mxfp8 0-39 --dense-q8-0 --ple-q q8_0 --head-i8 --drafter DFLASH2_DIR --out MODEL.basalt [--workers N] [--force]
   DIR is the BF16 checkpoint (its mtp.* tensors become the draft layer; its vision tower the vision sections). Every
@@ -155,13 +146,11 @@ The 8-bit Qwen4 pack (MXFP8 experts, Q8_0 projections), straight from the BF16 c
   section (int8 rows, rounded once from the BF16 lm_head), and DFLASH2_DIR (model.safetensors and config.json of a
   DFlash 2 block drafter) becomes the dflash2 section. The hc8 section is written as for every pack. --head-i8,
   --drafter, --dense-q8-0 and --ple-q also work without --experts-mxfp8 (NVFP4 experts).
-
 Dense requantization
     python3 tools/convert/convert.py --requant-dense-q6k PACK.basalt [--checkpoint DIR] --out MODEL.basalt [--workers N] [--force]
   Every Q8_0 dense projection whose rows are whole 256-value blocks (GDN qkv/z/out, attention q/k/v/o, the shared
   experts' gate and up) is written as Q6_K; everything else is copied byte for byte. --checkpoint DIR quantizes from the
   BF16 shards (each tensor is checked against the Q8_0 copy in PACK); without it the Q8_0 values are requantized.
-
 Adding the drafter to a deepseek41 pack that exists
   --dspark FILE --into PACK.basalt --undo-dir DIR
                      writes dspark/gguf and a new meta past the file's end and replaces the header in one write: no other
@@ -603,8 +592,10 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
-    ap.add_argument("--vision-from", metavar="PACK.basalt",
-                    help="with a Muse Glimmer IQ3_S GGUF: copy the v.* vision tower and its metadata from this Muse Glimmer pack")
+    ap.add_argument("--vision-from", metavar="PATH",
+                    help="with a Muse Glimmer IQ3_S GGUF: copy the v.* vision tower and its metadata from this Muse "
+                         "Glimmer pack; with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose vision tower "
+                         "the 8-bit pack carries, byte for byte")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
@@ -701,6 +692,7 @@ def main():
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
+    ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -717,6 +709,13 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
+    if a.vision_from and not a.gguf:               # a BF16 Muse Glimmer checkpoint: the NVFP4 release its tower comes from
+        if not Path(a.vision_from).is_dir():
+            ap.error(f"missing input: {a.vision_from}")
+        if not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
+            ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
+    if a.drafter_hc_mean and not (a.drafter and a.into):
+        ap.error("--drafter-hc-mean goes with --drafter DIR --into a qwen4exp pack")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
     global _PART_CUT
@@ -814,11 +813,12 @@ def main():
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
-            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer pack)")
+            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter and --vision-from for a Muse "
+                     "Glimmer pack)")
         try:
             if glimmer:
                 import verify_museglimmer
-                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter)
+                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter, a.vision_from)
             else:
                 import verify_mistral5
                 ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
@@ -911,7 +911,7 @@ def main():
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
-                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --name, --workers and --force")
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
             return

@@ -47,7 +47,6 @@ html[dir="rtl"] #chat.open { transform: none; }
 html[dir="rtl"] #chat .x, html[dir="rtl"] .bnp .xb { margin-right: 0; margin-left: -6px; }
 html[dir="rtl"] #chat .x.nw { margin-right: 0; margin-left: -8px; }
 html[dir="rtl"] #chat .pk .pp { left: auto; right: -12px; }
-html[dir="rtl"] #chat .buddy { right: auto; left: 12px; }
 html[dir="rtl"] #chat .bb ul, html[dir="rtl"] #chat .bb ol { padding-left: 0; padding-right: 20px; }
 html[dir="rtl"] #chat .bb th, html[dir="rtl"] #chat .bb td { text-align: right; }
 html[dir="rtl"] #chat .bb th[align=right], html[dir="rtl"] #chat .bb td[align=right] { text-align: left; }
@@ -61,3 +60,12 @@ html[dir="rtl"] #chat .bb :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th)
 html[dir="rtl"] .mon-tx :is(.txt, .mon-turn div, pre, p, li, blockquote) { unicode-bidi: plaintext; text-align: right; }
 html[dir="rtl"] .big { direction: ltr; unicode-bidi: isolate; text-align: right; }
 html[dir="rtl"] #chat .st { unicode-bidi: plaintext; text-align: right; }
+html[dir="rtl"] #chat .cfg code span { unicode-bidi: isolate; text-align: left; }   /* config lines read left to right */
+html[dir="rtl"] #chat .cfb { padding: 0 12px 0 8px; }
+html[dir="rtl"] #chat .cfs { padding: 0 0 0 4px; }
+/* the config file reads left to right, its bar and its problems right to left */
+html[dir="rtl"] #p-cfg .cec { direction: ltr; }
+html[dir="rtl"] #p-cfg .cl span { unicode-bidi: normal; text-align: left; }
+@media (max-width: 760px) { html[dir="rtl"] .pp, html[dir="rtl"] .pp.r { left: 12px; right: 12px; } }
+/* the stop row's confirm button (fork): the popover's confirm is right-aligned under RTL, so its margin flips with it */ html[dir="rtl"] .pp .ckb { margin-right: 0; margin-left: -2px; } html[dir="rtl"] .mon-read .tabs button[data-t] { padding-left: 0; padding-right: 0; }
+html[dir="rtl"] .scard .secs { gap: 0 18px; } html[dir="rtl"] .scard.full .secs { gap: 0 24px; } html[dir="rtl"] .scard.half .secs, html[dir="rtl"] .scard.quarter .secs { gap: 0 14px; }

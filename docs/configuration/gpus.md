@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Mistral 5 Nano, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
@@ -62,7 +62,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
 | `weights` | Dense weights and the copies the start makes of them: int8 and FP8 forms, the head, the drafter, the decode windows' copies. |
 | `kv.bytes`, `kv.per_token`, `kv.full` | The KV and recurrent state the start backs, what one more position adds, and the whole context's. A KV pool backs nothing at start and grows as a conversation does; an elastic KV backs its first cells and takes the rest from the expert cache's last slots. With `--kv-pool full` or a count of tokens (and `--max-running` slots) the start holds the floor up front, so `kv.bytes` is that floor on each card, laid out as the start lays it out: `full` is every slot at the whole context (`kv.full` for one slot), a count is whole conversations of the context and the rest in one. The experts, the verdict and `largest_context` are counted after it, and a floor the card cannot hold is verdict `no` with the start's own refusal and the count of tokens that does fit. |
-| `workspace` | The prompt and decode-window buffers held beside the caches. |
+| `workspace` | The prompt and decode-window buffers held beside the caches. With Muse Glimmer and `--kv-resident host`, each of the two alternating decode buffers on a single GPU holds one window per slot. If they do not fit, one buffer holds one window and excess segments read host memory directly. |
 | `runtime` | What the start allocates after it sizes the expert cache: graphs, the CUDA runtime's own memory, the mapping of page-locked RAM, what the first requests add. |
 | `vision` | The image encoder on the card. |
 | `experts.count`, `experts.full`, `experts.share` | Routed experts on the card at start, once the whole context is in use, and the share of all of them. |
@@ -78,15 +78,22 @@ The dry run covers:
 
 - Qwen4 and Flash-Next (`qwen4exp`): one card; peer with any number of peers, the experts the main card's cache leaves out and copies
   of its coldest dealt over the peers by their free memory, as the start deals them; split over any number of cards, at the cut the
-  start picks, each card's layers, weights, KV and expert cache of its own layers.
+  start picks, each card's layers, weights, KV and expert cache of its own layers. On one card or in peer mode, the plan
+  sizes the main card's expert cache in profile order, using each expert's padded size from `experts.layout`.
+  With `--expert-cache N`, the plan stops at N or the end of the ranking, whichever comes first. If those
+  experts exceed the estimated room, the verdict is `no`. The plan sizes peer slots in the order the peers load them,
+  starting with the ranked experts left off the main card, then any copies from its coldest slots.
+  The full-context check counts the packed experts that fit beside the KV cache, even when fewer
+  slots of the largest size would fit.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
 - Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
   layers, weights and cells.
-- Mistral 5 Nano: one card, and peer with up to five cards (experts, a block of layers each); split is refused. A decode or batch
-  window's pairs for the second cards go from card to card, with no host step, when every second card can reach the main card in
-  both directions; otherwise they go through the host. Prompt chunks and the drafter always use the host.
+- Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);
+  split is refused. A decode or batch window's pairs for the second cards go from card to card, with no host step, when there are
+  at most two second cards and each can reach the main card in both directions; otherwise they go through the host. Prompt chunks
+  and the drafter always use the host.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
   split at the start's cut, each card with every expert of its layers.
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
@@ -128,10 +135,10 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
-| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each | refused | refused |
-| [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; on this fork the peer is an Ada card | refused | refused |
+| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a share of every layer each; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
+| [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` (on this fork the peer is an Ada card) | refused | refused |
 
-A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
+A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: GLM-5.3-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
 
 ## Request pooling
@@ -140,7 +147,8 @@ With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU en
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
 its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
-sizes. Pool mode has no `gpu-share` setting.
+sizes. Pool mode has no `gpu-share` setting. A cold pool load may start its replicas at once (Linux, when memory
+headroom covers a private copy per replica); otherwise replicas load one after another, as before.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among
@@ -162,7 +170,9 @@ state. When the router switches to another configured model, it waits for reques
 
 ## Shares
 
-Shares are normalized to sum to 1 and stay fixed for the run. What a share divides depends on the mode:
+Give one positive decimal weight per card. The engine reduces the ratio to whole numbers before normalizing the shares
+to sum to 1. Equivalent inputs such as `91,37` and `9.1,3.7` therefore give the same layer cut even at a rounding boundary.
+Shares stay fixed for the run. What a share divides depends on the mode.
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
@@ -209,7 +219,6 @@ Use `--gpu-mode peer` (or `gpu-mode: "peer"` in a config) to let another GPU hel
     chunk short enough to be read routed-only on a slower peer, and a prompt that arrives while other slots decode stay on the main
     card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
-  - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
   head ([the GDN split](../precision/qwen38-flash-next.md#gdn-split-across-two-cards)). The head share prices its two crossings
   at the peer card measured host link rate and the solo window width, so a peer on a narrow link takes no head share.
@@ -256,6 +265,7 @@ model's experts or caches.
 Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
 expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
 16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
+
 
 ## Two 16 GB cards
 

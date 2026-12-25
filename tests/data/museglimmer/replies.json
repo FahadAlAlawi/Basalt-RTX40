@@ -1,0 +1,347 @@
+{
+  "note": "Replies of Muse Glimmer that the grammar's guard (tests/program/grammar_guard_replies_test.cpp) and the server's parser (serve/tests/test_museglimmer_dialect.py) both read. A dot ends a token. guard: a call holds the reply's end, or text does, or the token it refuses, with a trigger that has to open its message; guard_word: with the bare tag as the trigger, where that differs. parser: what the client gets.",
+  "call": "<\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>\u00b7\n\u00b7<\u00b7atem\u00b7:\u00b7invoke\u00b7 name\u00b7=\"\u00b7fact\u00b7\">\u00b7\n\u00b7<\u00b7atem\u00b7:\u00b7parameter\u00b7 name\u00b7=\"\u00b7text\u00b7\">\u00b7plan\u00b7</\u00b7atem\u00b7:\u00b7parameter\u00b7>\u00b7\n\u00b7</\u00b7atem\u00b7:\u00b7invoke\u00b7>\u00b7\n\u00b7</\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>",
+  "nosuch": "<\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>\u00b7\n\u00b7<\u00b7atem\u00b7:\u00b7invoke\u00b7 name\u00b7=\"\u00b7nosuch\u00b7\">\u00b7\n\u00b7<\u00b7atem\u00b7:\u00b7parameter\u00b7 name\u00b7=\"\u00b7text\u00b7\">\u00b7plan\u00b7</\u00b7atem\u00b7:\u00b7parameter\u00b7>\u00b7\n\u00b7</\u00b7atem\u00b7:\u00b7invoke\u00b7>\u00b7\n\u00b7</\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>",
+  "opened": "<\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>\u00b7\n\u00b7<\u00b7atem\u00b7:\u00b7invoke\u00b7 name\u00b7=\"\u00b7fact\u00b7\">\u00b7\n\u00b7<\u00b7atem\u00b7:\u00b7parameter\u00b7 name\u00b7=\"\u00b7text\u00b7\">\u00b7plan",
+  "replies": [
+    {
+      "name": "a call",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7{call}\u00b7<|eot|>",
+      "guard": "call",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a call whose header comes in more tokens",
+      "reply": " to\u00b7=\u00b7fa\u00b7ct\u00b7<|message|>\u00b7{call}\u00b7<|eot|>",
+      "guard": "call",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "the same in a later message",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7plan\u00b7<|eom|>\u00b7<|start|>\u00b7assistant\u00b7 to\u00b7=\u00b7fa\u00b7ct\u00b7<|message|>\u00b7{call}\u00b7<|eot|>",
+      "guard": "call",
+      "parser": [
+        [
+          "content",
+          "plan"
+        ],
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a header with a note",
+      "reply": " to\u00b7=\u00b7fact\u00b7 constrain=\u00b7json\u00b7<|message|>\u00b7{call}\u00b7<|eot|>",
+      "guard": "call",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a header with no name",
+      "reply": " to\u00b7=\u00b7<|message|>\u00b7plan\u00b7<|eot|>",
+      "guard": "refused at 2",
+      "parser": [
+        [
+          "content",
+          "plan"
+        ]
+      ]
+    },
+    {
+      "name": "a later header with no name",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7plan\u00b7<|eom|>\u00b7<|start|>\u00b7assistant\u00b7 to\u00b7=\u00b7<|message|>\u00b7plan\u00b7<|eot|>",
+      "guard": "refused at 9",
+      "parser": [
+        [
+          "content",
+          "planplan"
+        ]
+      ]
+    },
+    {
+      "name": "a newline before the call",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7\n\u00b7{call}\u00b7<|eot|>",
+      "guard": "refused at 3",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a space before the call",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7 \u00b7{call}\u00b7<|eot|>",
+      "guard": "refused at 3",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "two newlines before the call",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7\n\u00b7\n\u00b7{call}\u00b7<|eot|>",
+      "guard": "refused at 3",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a tool the request does not have",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7{nosuch}\u00b7<|eot|>",
+      "guard": "refused at 16",
+      "parser": [
+        [
+          "call",
+          "nosuch",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "the same after a newline",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7\n\u00b7{nosuch}\u00b7<|eot|>",
+      "guard": "refused at 3",
+      "parser": [
+        [
+          "call",
+          "nosuch",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "the same after a space",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7 \u00b7{nosuch}\u00b7<|eot|>",
+      "guard": "refused at 3",
+      "parser": [
+        [
+          "call",
+          "nosuch",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "the same after two newlines",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7\n\u00b7\n\u00b7{nosuch}\u00b7<|eot|>",
+      "guard": "refused at 3",
+      "parser": [
+        [
+          "call",
+          "nosuch",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a quoted tag in the thinking",
+      "reply": " to=\u00b7self\u00b7<|message|>\u00b7plan\u00b7 \u00b7<\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>\u00b7 \u00b7q\u00b7<|eom|>\u00b7<|start|>\u00b7assistant\u00b7 to=\u00b7user\u00b7<|message|>\u00b7plan\u00b7<|eot|>",
+      "guard": "text",
+      "guard_word": "refused at 11",
+      "parser": [
+        [
+          "reasoning",
+          "plan <atem:function_calls> q"
+        ],
+        [
+          "content",
+          "plan"
+        ]
+      ]
+    },
+    {
+      "name": "a quoted call in the thinking",
+      "reply": " to=\u00b7self\u00b7<|message|>\u00b7plan\u00b7 \u00b7{call}\u00b7<|eom|>\u00b7<|start|>\u00b7assistant\u00b7 to=\u00b7user\u00b7<|message|>\u00b7plan\u00b7<|eot|>",
+      "guard": "text",
+      "guard_word": "refused at 52",
+      "parser": [
+        [
+          "reasoning",
+          "plan <atem:function_calls>\n<atem:invoke name=\"fact\">\n<atem:parameter name=\"text\">plan</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+        ],
+        [
+          "content",
+          "plan"
+        ]
+      ]
+    },
+    {
+      "name": "a quoted tag in the answer",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7plan\u00b7 \u00b7<\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>\u00b7 \u00b7q\u00b7<|eot|>",
+      "guard": "text",
+      "guard_word": "refused at 11",
+      "parser": [
+        [
+          "content",
+          "plan  q"
+        ]
+      ]
+    },
+    {
+      "name": "a quoted tag that opens the answer",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7<\u00b7atem\u00b7:\u00b7function\u00b7_calls\u00b7>\u00b7 \u00b7q\u00b7<|eot|>",
+      "guard": "refused at 9",
+      "parser": [
+        [
+          "content",
+          " q"
+        ]
+      ]
+    },
+    {
+      "name": "a call in the answer",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7{call}\u00b7<|eot|>",
+      "guard": "call",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a call in the answer after two newlines",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7\n\u00b7\n\u00b7{call}\u00b7<|eot|>",
+      "guard": "call",
+      "parser": [
+        [
+          "content",
+          "\n\n"
+        ],
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a tool the request does not have, in the answer after a space",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7 \u00b7{nosuch}\u00b7<|eot|>",
+      "guard": "refused at 17",
+      "parser": [
+        [
+          "content",
+          " "
+        ],
+        [
+          "call",
+          "nosuch",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "a tag cut by the next marker",
+      "reply": " to=\u00b7user\u00b7<|message|>\u00b7<\u00b7atem\u00b7<|message|>\u00b7plan\u00b7<|eot|>",
+      "guard": "refused at 5",
+      "parser": [
+        [
+          "content",
+          "<atem<|message|>plan"
+        ]
+      ]
+    },
+    {
+      "name": "a call cut in a value by the reply's end",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7{opened}\u00b7<|eot|>",
+      "guard": "refused at 28",
+      "parser": []
+    },
+    {
+      "name": "a call cut in a value by the token limit",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7{opened}",
+      "guard": "call",
+      "parser": []
+    },
+    {
+      "name": "a call cut in its tag by the token limit",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7<\u00b7atem",
+      "guard": "call",
+      "parser": []
+    },
+    {
+      "name": "a call cut right after it by the token limit",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7{call}",
+      "guard": "call",
+      "parser": [
+        [
+          "call",
+          "fact",
+          {
+            "text": "plan"
+          }
+        ]
+      ]
+    },
+    {
+      "name": "text to a tool",
+      "reply": " to=\u00b7fact\u00b7<|message|>\u00b7plan\u00b7<|eot|>",
+      "guard": "refused at 3",
+      "parser": [
+        [
+          "content",
+          "plan"
+        ]
+      ]
+    }
+  ]
+}

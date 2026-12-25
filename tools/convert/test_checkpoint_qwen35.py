@@ -3,18 +3,16 @@ checkpoint: two layers (GDN, then gated attention) at the real GDN head geometry
 NVFP4 MLPs and head, a BF16 drafter, a two-block vision tower and tokenizer files; and on its compressed-tensors
 variant: every projection NVFP4 (weight_packed, weight_global_scale), the a / b projections too, the head BF16 (FP8 rows
 by default, NVFP4 with --head nvfp4).
-
     python3 tools/convert/test_checkpoint_qwen35.py
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_qwen35.py'"""
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-
 import numpy as np
-
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
@@ -24,7 +22,6 @@ import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 from test_checkpoint import basalt_values, bf16, modelopt_values, needs_regex, ue4m3, write_safetensors  # noqa: E402
-
 H = 256                    # hidden size (Q8_0 rows and 64-value NVFP4 blocks need multiples of 32 and 64)
 FF = 128                   # dense intermediate size
 VOCAB = 128                # NVFP4 planes tile rows in 128s (the head)
@@ -33,15 +30,10 @@ QKV = 2 * S.GDN_K_HEADS * S.GDN_HEAD + S.GDN_V_HEADS * S.GDN_HEAD      # 10240 G
 VALUE = S.GDN_V_HEADS * S.GDN_HEAD                                      # 6144
 VH, VDEPTH, VHEADS, VFF, VOUT = 32, 2, 2, 64, H                         # the vision tower
 NPOS = 9
-
-
 def e4m3(c: int) -> float:
     e, m = (c >> 3) & 15, c & 7
     return (-1 if c & 0x80 else 1) * (m / 8 * 2.0 ** -6 if e == 0 else (1 + m / 8) * 2.0 ** (e - 7))
-
-
 E4M3 = np.array([e4m3(c) for c in range(256)], dtype=np.float64)
-
 TEXT_CONFIG = {
     "model_type": "qwen3_5_text", "num_hidden_layers": 2, "layer_types": ["linear_attention", "full_attention"],
     "hidden_size": H, "intermediate_size": FF, "num_attention_heads": NHEAD, "num_key_value_heads": NKV, "head_dim": HD,
@@ -55,19 +47,14 @@ VISION_CONFIG = {"model_type": "qwen3_5_vision", "depth": VDEPTH, "hidden_size":
                  "spatial_merge_size": 2, "hidden_act": "gelu_pytorch_tanh", "deepstack_visual_indexes": []}
 TOKENS = list("abcdefghijkl") + ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|vision_start|>"]
 PADDED = TOKENS + [f"[PAD{i}]" for i in range(len(TOKENS), VOCAB)]   # the vocabulary padded to the head's rows
-
-
 def q8_values(blob: bytes, rows: int, cols: int):
     """A Q8_0 tensor of `rows` rows -> (values, per-value block step d)."""
     b = np.frombuffer(blob, np.uint8).reshape(rows * cols // 32, 34)
     d = np.ascontiguousarray(b[:, :2]).view("<f2").astype(np.float64).reshape(-1)
     q = b[:, 2:].view(np.int8).astype(np.float64)
     return (q * d[:, None]).reshape(rows, cols), np.repeat(d, 32).reshape(rows, cols)
-
-
 class Fixture:
     """Writes the checkpoint and keeps the values it holds."""
-
     def __init__(self, d: Path, extra: dict | None = None, ct: bool = False, preprocessor: bool = True):
         self.ct = ct                            # compressed-tensors: every projection NVFP4, the head BF16
         self.rng = np.random.default_rng(7)
@@ -168,7 +155,6 @@ class Fixture:
         (d / "tokenizer_config.json").write_text(json.dumps(
             {"eos_token": "<|im_end|>", "pad_token": "<|endoftext|>", "add_bos_token": False,
              "chat_template": "{{ messages }}"}))
-
     def bf(self, name, shape):
         x = (self.rng.integers(-64, 64, size=shape) / 64).astype(np.float32)
         self.v[name] = x
@@ -312,6 +298,29 @@ class Qwen35Test(unittest.TestCase):
             self.assertEqual(len(self.p.raw(n)), t["bytes"], n)
             self.assertEqual(t["offset"] % Q.TENSOR_ALIGN, 0, n)
             self.assertEqual(t["type_id"], Q.TYPE_ID[t["type"]], n)
+
+    # ---- a drafter beside the shards
+    def test_drafter_in_a_side_file(self):
+        shard, side = "model-00001-of-00001.safetensors", "model-mtp.safetensors"
+        self.assertEqual([s["path"] for s in self.p.meta["sources"]], [shard])
+        drafter = [k for k in self.fx.tens if k.startswith("mtp.")]
+        for moved in (drafter, [k for k in drafter if not k.startswith("mtp.layers.")]):
+            with self.subTest(moved=len(moved)), tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                shutil.copytree(self.out.parent / "ck", t / "ck")
+                write_safetensors(t / "ck" / shard, {k: v for k, v in self.fx.tens.items() if k not in moved})
+                write_safetensors(t / "ck" / side, {k: self.fx.tens[k] for k in moved})
+                r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--out",
+                                    str(t / "x.basalt"), "--workers", "2"], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                p = Pack(t / "x.basalt", t)
+                self.assertEqual(p.meta["tensors"].keys(), self.p.meta["tensors"].keys())
+                for n, info in self.p.meta["tensors"].items():
+                    got = p.meta["tensors"][n]
+                    self.assertEqual((got["type"], got["shape"]), (info["type"], info["shape"]), n)
+                    self.assertEqual(p.raw(n), self.p.raw(n), n)
+                self.assertEqual([(s["path"], s["size"]) for s in p.meta["sources"]],
+                                 [(f, (t / "ck" / f).stat().st_size) for f in (shard, side)])
 
     # ---- NVFP4
     def test_nvfp4_moved_bit_for_bit(self):
@@ -500,6 +509,44 @@ class Qwen35Test(unittest.TestCase):
         u = np.frombuffer(self.p.mm_raw("mm.2.weight"), "<u2").astype(np.uint32) << 16
         np.testing.assert_array_equal(u.view(np.float32).reshape(VOUT, 4 * VH), v[V + "merger.linear_fc2.weight"])
         np.testing.assert_array_equal(np.frombuffer(self.p.mm_raw("v.post_ln.weight"), "<f4"), v[V + "merger.norm.weight"])
+
+    # ---- the image processor's settings
+    def test_image_settings_in_processor_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            d, out = t / "ck", t / "x.basalt"
+            d.mkdir()
+            Fixture(d)
+            old = d / "preprocessor_config.json"
+            settings = json.loads(old.read_text())
+            old.unlink()
+            (d / "processor_config.json").write_text(json.dumps({"image_processor": settings}))
+            r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(out),
+                                "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(ModelFile(str(out)).read("vision/mmproj"), self.p.mmraw)
+            old.write_text(json.dumps(dict(settings, image_mean=[0, 0, 0])))      # with both files, this one counts
+            self.assertEqual(Q.image_processor(C.Checkpoint(d))["image_mean"], [0, 0, 0])
+
+    def test_no_image_settings_is_refused_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            d = t / "ck"
+            d.mkdir()
+            Fixture(d)
+            (d / "preprocessor_config.json").unlink()
+            for settings in (None, {"image_mean": [0.5] * 3}):
+                if settings:
+                    (d / "preprocessor_config.json").write_text(json.dumps(settings))
+                r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(t / "x.basalt"),
+                                    "--workers", "2"], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                if settings is None:
+                    self.assertEqual(r.stderr, f"convert: {d} has a vision tower and no preprocessor_config.json or processor_config.json (its image mean and std); --no-vision leaves the tower out\n")
+                else:
+                    self.assertEqual(r.stderr, f"convert: {d}: the vision tower needs image_mean and image_std in preprocessor_config.json or processor_config.json\n")
+                self.assertNotIn("writing sections", r.stdout)
+                self.assertEqual([p.name for p in t.iterdir()], ["ck"])
 
 
 def planes(codes: np.ndarray, sc: np.ndarray) -> bytes:

@@ -88,9 +88,15 @@ class Reference(unittest.TestCase):
         for need in ("tools", "tool_round_trip", "image", "history_preserved", "no_think", "max", "low", "late_system"):
             self.assertIn(need, names)
 
-    def test_a_template_without_the_suffix_is_refused(self):
-        with self.assertRaises(ValueError):
-            Hy4Flash().template("{{ messages }}")
+    def test_a_template_without_the_suffix_keeps_the_dialect_s(self):
+        # a template that writes the tokens as literals renders, and the reply is read with the suffix the model's
+        # own template named
+        dialect = Hy4Flash(suffix_of(pack_template()))
+        self.assertEqual(dialect.template("{{ messages }}").source, "{{ messages }}")
+        self.assertEqual(dialect.tags.suffix, PACK_SUFFIX)
+        fresh = Hy4Flash()                                  # no pack template to read: the official tokens
+        fresh.template("{{ messages }}")
+        self.assertEqual(fresh.tags.suffix, OFFICIAL_SUFFIX)
         self.assertEqual(suffix_of(pack_template()), PACK_SUFFIX)
 
 
@@ -214,7 +220,7 @@ def calls(*items):
     return T.calls + "".join(items) + T.calls_end
 
 
-def parse(text, thinking, cuts=None, tools=None):
+def parse(text, thinking, cuts=None, tools=({"name": "ping"},)):
     """(reasoning, content, calls, streamed argument JSON per call) from feeding `text` in pieces."""
     p = Hy4Parser(T, thinking=thinking, tools=tools)
     pieces, last = [], 0

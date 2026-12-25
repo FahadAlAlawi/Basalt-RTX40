@@ -1,4 +1,4 @@
-﻿// src/kernels/cuda/exl3_rows_v8.cuh - the v8 rows kernels of exl3_kernels.cu: the single-dispatch multi-rate
+// src/kernels/cuda/exl3_rows_v8.cuh - the v8 rows kernels of exl3_kernels.cu: the single-dispatch multi-rate
 // PAIR1 kernels, the MUL1 kernels and their shared-memory up/down variants, for the gateless EXL3 packs.
 // Included at the end of exl3_rows.cuh, which provides the base helpers (RowsArgs, mma16816, tile_frag,
 // band_rows) this file builds on; the two share the basalt::kernels anonymous namespace of one TU.
@@ -19,7 +19,7 @@
 #include <cstdint>
 
 namespace basalt::kernels {
-namespace {
+namespace oldv8 {
 // Single-dispatch multi-rate PAIR1 kernel for exl3_expert_grouped_v8: fuses all PAIR1 rate buckets of one
 // matrix pass (GU or Down) into one grid (n_mat * bands, total_groups). Every block owns one expert `g`, so
 // rate N and PairRow are block-uniform (0% warp divergence); N <= 42 (KIND=1, NW=2) and N >= 44 (KIND=2, NW=4)
@@ -989,5 +989,5 @@ __global__ void __launch_bounds__(32 * WPB, MIN_BLKS) exl3_down_smem_kernel(Mul1
     }
 }
 
-}  // namespace
+}  // namespace oldv8
 }  // namespace basalt::kernels

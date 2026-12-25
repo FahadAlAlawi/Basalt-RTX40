@@ -23,6 +23,7 @@
 #include "exl3_common.cuh"
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
+#include "exl3_rows_v8.cuh"
 #include "exl3_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
@@ -149,12 +150,16 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                                                                        nullptr, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
     RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, L.up_off, (long long) cap_entries, 2, ne, nf};
-    if (cpu::stq_pair_supported(L.gu_type)) launch_pair_rows(cpu::stq_pair_n(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
+    if (cpu::stq_pair_supported(L.gu_type))
+        launch_pair_rows(cpu::stq_pair_n(L.gu_type), cpu::stq_pair_window(L.gu_type),
+                         dim3((unsigned) (2 * nf / 16), gy), s, a);
     else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
-    if (cpu::stq_pair_supported(L.d_type)) launch_pair_rows(cpu::stq_pair_n(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
+    if (cpu::stq_pair_supported(L.d_type))
+        launch_pair_rows(cpu::stq_pair_n(L.d_type), cpu::stq_pair_window(L.d_type),
+                         dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
                (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf);
@@ -206,7 +211,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
             RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, b.up_off, (long long) cap_entries, 2, ne, nf,
                        gu_grp_idx + b.off, nullptr, b.count};
             const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
-            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, a);
+            if (cpu::stq_pair_supported(b.type))
+                launch_pair_rows(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, a);
             else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
         }
     }
@@ -220,7 +226,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
             RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, 0, (size_t) 0, (long long) cap_entries, 1, nf, ne,
                        d_grp_idx + b.off, grp_down_off, b.count};
             const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
-            if (cpu::stq_pair_supported(b.type)) launch_pair_rows(cpu::stq_pair_n(b.type), grid, s, d);
+            if (cpu::stq_pair_supported(b.type))
+                launch_pair_rows(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, d);
             else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
         }
     }
@@ -339,28 +346,28 @@ void exl3_expert_grouped_gateless_v8_dev(int64_t n_in, int64_t n_out, const Exl3
         const bool small_sm_smem = sms > 0 && sms <= 64 && n_in == 768 && (n_out % 64) == 0 &&
                                    (n_out / 128) <= 64;  // UP geometry for sm_121 / compact GPUs
         if (small_sm_smem && gg <= 16) {
-            const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+            const oldv8::Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
                                   (int) n_in, (int) n_out, 0};
-            launch_pdl(exl3_up_warpblock_smem_kernel<4, 8>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 0, s, u);
+            launch_pdl(oldv8::exl3_up_warpblock_smem_kernel<4, 8>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 0, s, u);
         } else if (small_sm_smem) {
             static std::atomic<uint64_t> up_smem_mask{0};
             if (dev >= 0 && dev < 64 && !(up_smem_mask.load(std::memory_order_acquire) & (1ull << dev))) {
-                (void) cudaFuncSetAttribute((const void*) exl3_up_fullband_smem_kernel<4, 4>,
+                (void) cudaFuncSetAttribute((const void*) oldv8::exl3_up_fullband_smem_kernel<4, 4>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);
                 up_smem_mask.fetch_or(1ull << dev, std::memory_order_release);
             }
-            const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+            const oldv8::Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
                                   (int) n_in, (int) n_out, 0};
-            launch_pdl(exl3_up_fullband_smem_kernel<4, 4>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 24576, s, u);
+            launch_pdl(oldv8::exl3_up_fullband_smem_kernel<4, 4>, dim3((unsigned) (n_out / 64), gg), dim3(32 * 4), 24576, s, u);
         } else {
-            const Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
+            const oldv8::Mul1V8DevArgs u{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, up,
                                   (int) n_in, (int) n_out, 0};
             const dim3 grid((unsigned) (n_out / 16), gg);
             const int nb = (int) (n_in / kHad);
-            if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, u);
-            else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, u);
-            else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, u);
-            else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, u);
+            if (nb % 4 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, u);
+            else if (nb % 6 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, u);
+            else if (nb % 5 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, u);
+            else launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, u);
         }
     }
     launch_pdl(exl3_mid_gateless_v8_dev_kernel, dim3((unsigned) (n_out / kHad), ce), dim3(kHad), 0, s,
@@ -374,21 +381,21 @@ void exl3_expert_grouped_gateless_v8_dev(int64_t n_in, int64_t n_out, const Exl3
         if (sms > 0 && sms <= 64 && nb == 32 && (n_in % 16) == 0) {
             static std::atomic<uint64_t> dn_smem_mask{0};
             if (dev >= 0 && dev < 64 && !(dn_smem_mask.load(std::memory_order_acquire) & (1ull << dev))) {
-                (void) cudaFuncSetAttribute((const void*) exl3_down_smem_kernel<8, 2>,
+                (void) cudaFuncSetAttribute((const void*) oldv8::exl3_down_smem_kernel<8, 2>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize, 32768);
                 dn_smem_mask.fetch_or(1ull << dev, std::memory_order_release);
             }
-            const Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
+            const oldv8::Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
                                   (int) n_out, (int) n_in, 1};
-            launch_pdl(exl3_down_smem_kernel<8, 2>, dim3((unsigned) (n_in / 16), gg), dim3(32 * 8), 32768, s, d);
+            launch_pdl(oldv8::exl3_down_smem_kernel<8, 2>, dim3((unsigned) (n_in / 16), gg), dim3(32 * 8), 32768, s, d);
         } else {
-            const Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
+            const oldv8::Mul1V8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, down,
                                   (int) n_out, (int) n_in, 1};
             const dim3 grid((unsigned) (n_in / 16), gg);
-            if (nb % 4 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
-            else if (nb % 6 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
-            else if (nb % 5 == 0) launch_pdl(exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
-            else launch_pdl(exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
+            if (nb % 4 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
+            else if (nb % 6 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<6>, grid, dim3(32 * 6), 0, s, d);
+            else if (nb % 5 == 0) launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
+            else launch_pdl(oldv8::exl3_mul1_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
         }
     }
     launch_pdl(exl3_out_gateless_v8_dev_kernel, dim3((unsigned) (n_in / kHad), ce), dim3(kHad), 0, s,
@@ -407,14 +414,18 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
     const NativeExpertLayout L = exl3_expert_layout(gu_type, d_type, n_embd, n_ff);
     const int gn = cpu::stq_pair_n(gu_type);
     const int dn = cpu::stq_pair_n(d_type);
-    const PairRow gpr = kPairRows[(gn - 24) / 2];
-    const PairRow dpr = kPairRows[(dn - 24) / 2];
+    // Direct host index, not pair_row(): pair_row() is __host__ __device__, and with a runtime rate its device
+    // form cannot read this internal-linkage table (nvcc: undefined in device code).
+    const PairRow gpr = kPairRows[(gn - cpu::kStqPairMinN) / 2];
+    const PairRow dpr = kPairRows[(dn - cpu::kStqPairMinN) / 2];
     Exl3ExpertDesc d{};
     d.vec_off = (uint32_t) (L.bytes - cpu::exl3_vec_bytes(n_embd, n_ff));
     d.up_off = (uint32_t) L.up_off;
     d.down_off = (uint32_t) L.down_off;
     d.gu_n = (uint16_t) gn;
     d.d_n = (uint16_t) dn;
+    d.gu_window = (uint16_t) cpu::stq_pair_window(gu_type);
+    d.d_window = (uint16_t) cpu::stq_pair_window(d_type);
     d.gu_mult = gpr.mult;
     d.gu_mask0 = gpr.mask0;
     d.gu_mask1 = pair_mask1_rot3(gpr);

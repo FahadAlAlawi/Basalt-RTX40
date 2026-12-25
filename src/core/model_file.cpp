@@ -128,6 +128,7 @@ struct JsonParser {
     const char* begin;
     std::string err;
     bool strict;
+    const std::function<bool(const std::string&)>& keep;
 
     bool fail(const char* what) {
         if (err.empty()) err = std::string(what) + " at byte " + std::to_string((size_t) (p - begin));
@@ -258,7 +259,7 @@ struct JsonParser {
                 Json child;
                 if (!value(child, depth + 1)) return false;
                 if (strict && v.members.count(key)) return fail("duplicate key");
-                v.members[std::move(key)] = std::move(child);
+                if (depth || !keep || keep(key)) v.members[std::move(key)] = std::move(child);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; return true; }
@@ -292,13 +293,25 @@ struct JsonParser {
 
 }  // namespace
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err, bool strict) {
-    JsonParser ps{text, text + n, text, {}, strict};
+namespace {
+bool parse_impl(const char* text, size_t n, Json& out, std::string& err, bool strict,
+                const std::function<bool(const std::string&)>& keep) {
+    JsonParser ps{text, text + n, text, {}, strict, keep};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();
     if (ps.p != ps.end) { err = "json: trailing data at byte " + std::to_string((size_t) (ps.p - ps.begin)); return false; }
     return true;
+}
+}  // namespace
+
+bool parse_json(const char* text, size_t n, Json& out, std::string& err, bool strict) {
+    return parse_impl(text, n, out, err, strict, {});
+}
+
+bool parse_json_filter(const char* text, size_t n, Json& out, std::string& err,
+                       const std::function<bool(const std::string&)>& keep) {
+    return parse_impl(text, n, out, err, false, keep);
 }
 
 // ================================ the model file ================================

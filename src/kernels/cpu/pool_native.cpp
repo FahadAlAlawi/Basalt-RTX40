@@ -1,29 +1,33 @@
-﻿// src/kernels/cpu/pool_native.cpp - the native expert-product methods of ExpertPool: gate/up rows,
-// down rows and quantize for the EXL3/STQ formats.  Split from pool.cpp so the scheduler core stays under
-// the file-length limit; read pool.hpp first, it explains the protocol.
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/core/progress.hpp"
-#include "basalt/core/window_clock.hpp"
-#include "basalt/kernels/cpu/cpu_quota.hpp"
+// src/kernels/cpu/pool_native.cpp - ExpertPool's native expert parts: the gate/up and down rows of one expert of a
+// batch and the quantization of its intermediate between them.  The batch and its tasks are in pool.cpp.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/cpu.hpp"
+#include "pool_bufs.hpp"
+#include "sectors/planes.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <chrono>
-#include "basalt/platform/compiler.hpp"
-#include "basalt/platform/cpu.hpp"
-
-#include <cstdio>
-#include <cstdlib>
-#include "basalt/log.hpp"
 
 namespace basalt::kernels::cpu {
 
-void ExpertPool::native_gu_range(int e, int r0, int r1) {
+void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const {
+    // into L2 (a part is tens of KB, more than L1 holds) by a load a cache line, checking every 4 KB whether the wait is
+    // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
+    uint64_t acc = 0;
+    for (size_t o = 0; o < bytes; o += 64) {
+        acc += *(const volatile uint8_t*) (p + o);
+        if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
+    }
+    warm_sink_.fetch_add(acc, std::memory_order_relaxed);
+}
+
+void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
@@ -88,10 +92,11 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
             if (!gateless) (void) prep_one(e, true, t);
         }
         int help_e = e + 1;
+        const bool need_g = which != 1, need_u = which != 0 && !gateless;
         for (int t = 0; t < j.nt; ++t) {
             YieldSpin spin(kYieldEvery);
-            while (eb.g_state[t].load(std::memory_order_acquire) != 2 ||
-                   (!gateless && eb.u_state[t].load(std::memory_order_acquire) != 2)) {
+            while ((need_g && eb.g_state[t].load(std::memory_order_acquire) != 2) ||
+                   (need_u && eb.u_state[t].load(std::memory_order_acquire) != 2)) {
                 bool helped = false;
                 while (help_e < fused_n_ && !helped) {
                     const int hnt = (std::min)(mjobs_[help_e].nt, MAXT);
@@ -102,7 +107,9 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
                 if (!helped) spin();
             }
         }
-        if (gateless)
+        if (which >= 0)
+            stq_gu_rows_prepped_one(isa, jf, j.blob, which ? ua : ga, j.nt, which ? up : gp, r0, r1, which == 1);
+        else if (gateless)
             exl3_rows(isa, jf.gu_type, j.blob, (int) jf.n_embd, ga, j.nt, gp, r0, r1);
         else if (stq_pair_supported(jf.gu_type))
             stq_gu_rows_prepped(isa, jf, j.blob, ga, ua, j.nt, gp, up, r0, r1);
@@ -118,10 +125,12 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const ExpertJobMulti& j = mjobs_[e];
     const NativeFmt& jf = j.fmt ? *j.fmt : *nfmt_;
-    if (jf.sparse_down) {   // the FP32 h straight from the up step, skipping its zero columns
+    if (jf.sparse_down) {
         const float* ff[MAXT];
         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
-        mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        static const bool avx512 = cpu_avx512_novbmi_ok();
+        if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
+        else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
         return;
     }
     if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) {
@@ -136,7 +145,10 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
         const Exl3PoolBuf& eb = *exl3_buf_[(size_t) e];
         const Exl3Act* da[MAXT];
         for (int t = 0; t < j.nt; ++t) da[t] = &eb.d_act[t];
-        if (exl3_supported(jf.d_type) && jf.relu2_cap > 0.f) {
+        if (fused_stq_) {
+            stq_down_rows_prepped_raw(isa, jf, j.blob, da, j.nt, j.out, r0, r1);
+            down_rows_done(e, r0, r1);
+        } else if (exl3_supported(jf.d_type) && jf.relu2_cap > 0.f) {
             const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
             const uint8_t* svh_d = j.blob + jf.bytes - jf.tail + 2 * ne + 4 * nf;
             exl3_rows(isa, jf.d_type, j.blob + jf.down_off, nf, da, j.nt, j.out, r0, r1);
@@ -148,13 +160,70 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    if constexpr (platform::kX86) {
+        if (jf.down_sectors && nfmt_->down_sectors && sector_plans_) {
+            for (int t = 0; t < j.nt; ++t) {
+                const auto& p = sector_plans_[e * MAXT + t];
+                if (p.valid) sectors::apply(j.blob + jf.down_off, p, j.out[t], r0, r1);
+                else native_down_rows(jf, j.blob, hq + t, 1, j.out + t, r0, r1);
+            }
+            return;
+        }
+    }
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
+}
+
+void ExpertPool::gu_rows_done(int e, int r0, int r1, int which) {
+    if (!fused_stq_) {
+        FusedExpert& fe = fused_[(size_t) e];
+        if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            native_quantize(e);
+            fe.ready.store(1, std::memory_order_release);
+        }
+        return;
+    }
+    // the rows stq_gu_rows_prepped computed: both ends rounded up to 32, so the parts still cover each row once
+    FusedBlocks& fb = fused_blocks_[(size_t) e];
+    r0 = (r0 + 31) & ~31;
+    r1 = (r1 + 31) & ~31;
+    for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
+        // the block waits for its gate rows and its up rows: a part with both counts its rows twice
+        const int rows = ((std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had)) * (which < 0 ? 2 : 1);
+        // acq_rel: the part that completes a block sees the rows the others wrote
+        if (fb.rows_left[b].fetch_sub(rows, std::memory_order_acq_rel) != rows) continue;
+        const ExpertJobMulti& j = mjobs_[e];
+        SplitBufMulti& sb = split_multi_[(size_t) e];
+        float* gp[MAXT];
+        float* up[MAXT];
+        Exl3Act* da[MAXT];
+        for (int t = 0; t < j.nt; ++t) {
+            gp[t] = sb.ff[t];
+            up[t] = sb.exl3_u[t];
+            da[t] = &exl3_buf_[(size_t) e]->d_act[t];
+        }
+        stq_gu_finish_prep_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, gp, up, da, b, b + 1);
+        if (fb.blocks_left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            fused_[(size_t) e].ready.store(1, std::memory_order_release);
+    }
+}
+
+void ExpertPool::down_rows_done(int e, int r0, int r1) {
+    // the rows stq_down_rows_prepped_raw computed: both ends rounded up to 32
+    FusedBlocks& fb = fused_blocks_[(size_t) e];
+    const ExpertJobMulti& j = mjobs_[e];
+    r0 = (r0 + 31) & ~31;
+    r1 = (r1 + 31) & ~31;
+    for (int b = r0 / kExl3Had; b * kExl3Had < r1; ++b) {
+        const int rows = (std::min)(r1, (b + 1) * kExl3Had) - (std::max)(r0, b * kExl3Had);
+        if (fb.out_left[b].fetch_sub(rows, std::memory_order_acq_rel) == rows)
+            stq_down_finish_blocks(exl3_isa(), j.fmt ? *j.fmt : *nfmt_, j.blob, j.nt, j.out, b, b + 1);
+    }
 }
 
 void ExpertPool::native_quantize(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt& jf = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
-    if (jf.sparse_down) return;   // the sparse down rows read FP32 h directly
+    if (jf.sparse_down) return;
     if (exl3_supported(jf.gu_type) && jf.relu2_cap > 0.f) {
         const Exl3Isa isa = exl3_isa();
         const int ne = (int) jf.n_embd, nf = (int) jf.n_ff;
@@ -196,6 +265,11 @@ void ExpertPool::native_quantize(int e) {
     for (int t = 0; t < mjobs_[e].nt; ++t)
         if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
         else native_quant_h(jf, sb.ff[t], sb.hq[t]);
+    // This worker owns the quantized activation until the ready store.
+    if constexpr (platform::kX86) {
+        if (jf.down_sectors && nfmt_->down_sectors && sector_plans_)
+            for (int t = 0; t < mjobs_[e].nt; ++t) sectors::prepare(sb.hq[t], sector_plans_[e * MAXT + t]);
+    }
 }
 
 }  // namespace basalt::kernels::cpu

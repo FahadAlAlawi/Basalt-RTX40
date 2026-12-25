@@ -189,6 +189,7 @@ struct AdaGemmArgs {
     const int32_t *bounds, *blk_off, *ids, *dst_ids;
     float* dst;
     uint16_t* dst_f16;
+    uint16_t* dst_bf16;
     int64_t ld_dst;
     int n, w_cols, half;
     float cg, cu, swiglu_limit;
@@ -426,7 +427,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                     }
                     if (a.dst_f16)
                         *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
-                    else
+                    if (a.dst_bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(a.dst_bf16 + out_row * a.ld_dst + col) = __floats2bfloat162_rn(v0, v1);
+                    if (!a.dst_f16)
                         *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
                 }
             }
@@ -447,7 +450,9 @@ __global__ __launch_bounds__(kAdaThreads, 2) void ada_gemm_kernel(const AdaGemmA
                     const float v0 = acc[mt][r][2 * h] * gscale, v1 = acc[mt][r][2 * h + 1] * gscale;
                     if (a.dst_f16)
                         *reinterpret_cast<__half2*>(a.dst_f16 + out_row * a.ld_dst + col) = __floats2half2_rn(v0, v1);
-                    else
+                    if (a.dst_bf16)
+                        *reinterpret_cast<__nv_bfloat162*>(a.dst_bf16 + out_row * a.ld_dst + col) = __floats2bfloat162_rn(v0, v1);
+                    if (!a.dst_f16)
                         *reinterpret_cast<float2*>(a.dst + out_row * a.ld_dst + col) = make_float2(v0, v1);
                 }
             }
@@ -679,6 +684,7 @@ void run_batch(const Batch& b, void* stream) {
     gu.blk_off = b.blk_off;
     gu.ids = b.ids;
     gu.dst_f16 = static_cast<uint16_t*>(b.a4h);
+    gu.dst_bf16 = b.h_bf16;
     gu.ld_dst = kFF;
     gu.n = b.n;
     gu.w_cols = kN;
@@ -693,6 +699,7 @@ void run_batch(const Batch& b, void* stream) {
     dn.gs = nullptr;
     dn.ids = nullptr;
     dn.dst_f16 = nullptr;
+    dn.dst_bf16 = nullptr;
     dn.dst = b.dm;
     dn.ld_dst = kN;
     ada_launch(dn, false, false, dim3((unsigned) (kN / kAdaBR), (unsigned) blocks), s);

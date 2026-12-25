@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(kThreads) gelu_pack_kernel(const float* __rest
 }
 
 __global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* g, const float* __restrict__ u, int n,
-                                                             int64_t ld_gu, int64_t ld, float* out) {
+                                                           int64_t ld_gu, int64_t ld, float* out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int r = blockIdx.y;

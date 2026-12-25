@@ -116,8 +116,9 @@ class Plan:
     DENSE = True                        # a dense FFN: the checkpoint has no experts
 
     def keys(self, ck: C.Checkpoint):
-        """The checkpoint tensors this plan maps, in order."""
-        return ck.order
+        """The checkpoint tensors this plan maps, in order: the shards', then the drafter's in a file beside them."""
+        order = set(ck.order)
+        return ck.order + [k for k in ck.t if k.startswith("mtp.") and k not in order]
 
     def make_kv(self, name: str | None) -> dict:
         return model_kv(self.ck, name)
@@ -579,8 +580,25 @@ VISION_TYPES = ("qwen3_5_vision", "qwen3_5_moe_vision", "qwen3_5_moe", "qwen3_5"
                 "qwen4_exp_vision")
 
 
+def image_processor(ck: C.Checkpoint) -> dict:
+    """The image processor's settings: preprocessor_config.json, or processor_config.json's image_processor (transformers 5
+    writes that file alone)."""
+    for file in ("preprocessor_config.json", "processor_config.json"):
+        path = ck.dir / file
+        if path.is_file():
+            try:
+                pp = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                raise S.ConvertError(f"{file}: {e}")
+            pp = pp.get("image_processor", pp) if isinstance(pp, dict) else None
+            if isinstance(pp, dict) and "image_mean" in pp and "image_std" in pp:
+                return pp
+    raise S.ConvertError(f"{ck.dir}: the vision tower needs image_mean and image_std in preprocessor_config.json or "
+                         "processor_config.json")
+
+
 def vision_params(ck: C.Checkpoint) -> tuple[dict, dict]:
-    """The vision tower's config.json vision_config and preprocessor_config.json (image_mean, image_std): every check
+    """The vision tower's config.json vision_config and image processor (image_mean, image_std): every check
     the mmproj writer makes on them, so a bad checkpoint fails before any pack section is written."""
     vc = ck.config.get("vision_config")
     if not isinstance(vc, dict) or vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
@@ -593,15 +611,14 @@ def vision_params(ck: C.Checkpoint) -> tuple[dict, dict]:
             int(vc[k])
     except (KeyError, TypeError, ValueError) as e:
         raise S.ConvertError(f"config.json: vision_config: {e}")
-    pp_file = ck.dir / "preprocessor_config.json"
-    if not pp_file.is_file():
-        raise S.ConvertError(f"{ck.dir} has a vision tower and no preprocessor_config.json (its image mean and std); "
-                             "--no-vision leaves the tower out")
+    if not (ck.dir / "preprocessor_config.json").is_file() and not (ck.dir / "processor_config.json").is_file():
+        raise S.ConvertError(f"{ck.dir} has a vision tower and no preprocessor_config.json or processor_config.json "
+                             "(its image mean and std); --no-vision leaves the tower out")
     try:
-        pp = json.loads(pp_file.read_text(encoding="utf-8"))
+        pp = image_processor(ck)
         [float(x) for x in pp["image_mean"]]
         [float(x) for x in pp["image_std"]]
-    except (OSError, ValueError, TypeError, KeyError) as e:
+    except (ValueError, TypeError, KeyError) as e:
         raise S.ConvertError(f"preprocessor_config.json: {e}")
     return vc, pp
 
@@ -922,8 +939,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
             meta = {
                 "format": "basalt", "version": 2, "name": name, "arch": plan.ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
-                "sources": [{"path": p.name, "size": p.stat().st_size,
-                             "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck.shards],
+                "sources": [source_entry(p) for p in ck.files],
                 "gguf_kv": kv,
                 "tensors": tens,
                 "license": {"name": LICENSE.get(lic, lic)},

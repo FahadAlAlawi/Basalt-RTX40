@@ -1,6 +1,5 @@
 """The Responses API (POST /v1/responses) against the mock engine (no GPU, no pack)."""
 from __future__ import annotations
-
 import base64
 import contextlib
 import http.client
@@ -10,7 +9,6 @@ import sys
 import unittest
 from unittest import mock
 from pathlib import Path
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.api.responses import (ENCRYPTED_PREFIX, ResponsesError, input_messages, request_tools,  # noqa: E402
@@ -19,23 +17,18 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
-
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
-
 CALL = ("Let me look.\n</think>\n\nChecking.\n\n<tool_call>\n<function=exec_command>\n<parameter=cmd>\ncat a.txt\n"
         "</parameter>\n</function>\n</tool_call>")
 ANSWER = "Read it.\n</think>\n\nThe file says before."
 TOOLS = [{"type": "function", "name": "exec_command", "description": "Runs a command.", "strict": False,
           "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]
-
-
 # ------------------------------------------------------------------------------------------------ parsing
 class Parsing(unittest.TestCase):
     def test_a_string_input_is_one_user_message(self):
         self.assertEqual(input_messages({"model": "basalt", "input": "hi", "instructions": "Be brief."}),
                          [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}])
-
     def test_leading_developer_messages_join_the_system_message_later_ones_become_user(self):
         msgs = input_messages({"instructions": "I", "input": [
             {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "D1"},
@@ -198,7 +191,44 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["mcp_fs.read"], ("mcp_fs", "read", "function"))
         self.assertEqual(names["apply_patch"], (None, "apply_patch", "custom"))
         self.assertEqual(skipped, ["web_search"])
-        self.assertIsNone(request_tools({"tools": TOOLS, "tool_choice": "none"})[0])
+        self.assertEqual(request_tools({"tools": TOOLS, "tool_choice": "none"}), request_tools({"tools": TOOLS}))
+
+    def test_additional_tools_supply_the_live_set_when_top_level_tools_are_absent(self):
+        tools, names, skipped = request_tools({"input": [
+            {"type": "additional_tools", "role": "developer", "tools": [
+                {"type": "namespace", "name": "functions", "tools": [
+                    {"type": "custom", "name": "exec", "description": "Run JavaScript."}]},
+                {"type": "namespace", "name": "clock", "tools": [
+                    {"type": "function", "name": "sleep", "description": "Sleep."}]},
+            ]},
+            {"type": "message", "role": "user", "content": "q"}]})
+        self.assertEqual([t["name"] for t in tools], ["functions.exec", "clock.sleep"])
+        self.assertEqual(names["functions.exec"], ("functions", "exec", "custom"))
+        self.assertEqual(names["clock.sleep"], ("clock", "sleep", "function"))
+        self.assertEqual(skipped, [])
+
+    def test_an_explicit_empty_tools_array_keeps_the_live_set_empty(self):
+        tools, names, _ = request_tools({
+            "tools": [],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "replayed"}]}]})
+        self.assertIsNone(tools)
+        self.assertNotIn("replayed", names)
+
+    def test_additional_tools_do_not_override_a_top_level_tools_array(self):
+        tools, names, _ = request_tools({
+            "tools": [{"type": "function", "name": "live"}],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "replayed"}]}]})
+        self.assertEqual([t["name"] for t in tools], ["live"])
+        self.assertNotIn("replayed", names)
+
+    def test_repeated_additional_tools_declarations_are_deduplicated(self):
+        decl = {"type": "function", "name": "once"}
+        tools, _, _ = request_tools({"input": [
+            {"type": "additional_tools", "tools": [decl]},
+            {"type": "additional_tools", "tools": [decl]}]})
+        self.assertEqual([t["name"] for t in tools], ["once"])
 
     def test_additional_tools_supply_the_live_set_when_top_level_tools_are_absent(self):
         tools, names, skipped = request_tools({"input": [

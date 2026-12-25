@@ -26,7 +26,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     basalt::core::Diag& diag = basalt::core::diagnostics();
     const std::string text = value.text != nullptr ? value.text : "";
     switch (row.id) {
-    case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
     case Flag::dump_residual: o.dump_residual = text; break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
     case Flag::dump_routing: o.dump_routing = text; break;
@@ -85,7 +84,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
     case Flag::control_vector_scaled: {
-        // FILE:SCALE, comma-separated; the LAST colon splits
         std::stringstream list(args.next(row.name));
         std::string item;
         while (std::getline(list, item, ',')) {
@@ -108,7 +106,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         o.cvec_last = (int) last.number;
         break;
     }
-    case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; break;   // add
+    case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; break;
     case Flag::cvec_dir: {
         const std::string d = args.next(row.name);
         if (d == "per-layer") o.cvec_single = -1;
@@ -116,8 +114,10 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             model::FlagValue layer;
             if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return true;
             o.cvec_single = (int) layer.number;
+        } else {
+            basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str());
+            { code = 2; return true; }
         }
-        else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
         break;
     }
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
@@ -127,7 +127,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::expert_profile_save: o.expert_profile_save = text; break;
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
-    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
