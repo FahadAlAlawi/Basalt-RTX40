@@ -253,7 +253,7 @@ bool run(int fmt) {
     ck(cudaMemcpy(steps, one.data(), one.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "shared steps");
     constexpr int repeats = 16;
     for (int i = 0; i < repeats; ++i)
-        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, NQ, cap, s, nullptr);
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, engine_fmt(fmt), ids, steps, NQ, cap, s, nullptr);
     ck(cudaDeviceSynchronize(), "shared resolve");
     const auto shared = k::kv_stream_counters(m);
     int32_t slot = -1, stamp = 0, ref_bit = 0;
@@ -809,7 +809,7 @@ bool run_prefill_staging(bool bench) {
                 ck(cudaMemcpyAsync(steps_d, qs.data(), qs.size() * 4, cudaMemcpyHostToDevice, compute_s), "qs");
             };
             // Resolve across [0, b2) so appended pages in [b0, b2) are resident in smap before appending.
-            for (int call = 0; call < 2; ++call) { upload_sel(kPast + 2 * kAppT, 1024, kPast, nullptr, true); k::kv_stream_resolve(smap, rnew.attn(smap.page_table), hnew.p, fmt, ids_d, steps_d, 4, cap, s, compute_s); }
+            for (int call = 0; call < 2; ++call) { upload_sel(kPast + 2 * kAppT, 1024, kPast, nullptr, true); k::kv_stream_resolve(smap, rnew.attn(smap.page_table), hnew.p, engine_fmt(fmt), ids_d, steps_d, 4, cap, s, compute_s); }
             ck(cudaStreamSynchronize(compute_s), "resolve");
             std::vector<int32_t> h_smap_pt((size_t) kSeqPages);
             ck(cudaMemcpy(h_smap_pt.data(), smap.page_table, (size_t) kSeqPages * 4, cudaMemcpyDeviceToHost), "smap pt");
