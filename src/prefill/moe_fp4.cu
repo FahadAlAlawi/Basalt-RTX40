@@ -691,7 +691,7 @@ __global__ void ada_a4_rows_kernel(const uint16_t* bf, uint16_t* f16out, int row
         amax = fmaxf(amax, v);
     }
     smax[threadIdx.x] = amax; __syncthreads();
-    for (int w = 64; w > 0; w >>= 1) { if (threadIdx.x < w) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + w]); __syncthreads(); }
+    for (int w = 32; w > 0; w >>= 1) { if (threadIdx.x < w) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + w]); __syncthreads(); }
     const float g = smax[0] * (1.0f / (6.0f * 448.0f));
     const float inv_g = smax[0] > 0.0f ? 1.0f / g : 0.0f;
     for (int b = 0; b < cols; b += 16) {
