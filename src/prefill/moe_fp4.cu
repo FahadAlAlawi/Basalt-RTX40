@@ -656,62 +656,6 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
            "ada quantize_tokens_f16 2d");
     }
 }
-
-__device__ __forceinline__ float ada_e4m3_round(float v) {
-    if (!(v > 0.0f)) return 0.0f;
-    if (v >= 448.0f) return 448.0f;
-    int best = 0; float bestv = 0.0f;
-    for (int c = 0; c < 127; ++c) {
-        const int e = c >> 3, m = c & 7;
-        const float t = e == 0 ? (float) m * 0x1p-9f : (1.0f + (float) m * 0.125f) * __int_as_float((e - 7 + 127) << 23);
-        if (t <= v) { best = c; bestv = t; } else {
-            const float next = e == 0 ? (float) (m + 1) * 0x1p-9f : (1.0f + (float) (m + 1) * 0.125f) * __int_as_float((e - 7 + 127) << 23);
-            const float mid = 0.5f * (t + next);
-            return v < mid ? bestv : v > mid ? t : (((c - 1) & 1) ? t : bestv);
-        }
-    }
-    return bestv;
-}
-__device__ __forceinline__ float ada_e2m1_round(float v) {
-    static const float kVal[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const float a = fabsf(v); int c = 7;
-    for (int i = 0; i < 7; ++i) { const float mid = 0.5f * (kVal[i] + kVal[i + 1]); if (a <= mid) { c = i; break; } }
-    if (c == 7 && a > 0.5f * (kVal[6] + kVal[7])) c = 7;
-    return copysignf(kVal[c], v);
-}
-__global__ void ada_a4_rows_kernel(const uint16_t* bf, uint16_t* f16out, int rows, int cols) {
-    const int row = blockIdx.x;
-    if (row >= rows) return;
-    const uint16_t* xr = bf + (int64_t) row * cols;
-    uint16_t* out = f16out + (int64_t) row * cols;
-    __shared__ float smax[128];
-    float amax = 0.0f;
-    for (int i = threadIdx.x; i < cols; i += blockDim.x) {
-        const float v = fabsf(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(xr + i)));
-        amax = fmaxf(amax, v);
-    }
-    smax[threadIdx.x] = amax; __syncthreads();
-    for (int w = 64; w > 0; w >>= 1) { if (threadIdx.x < w) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + w]); __syncthreads(); }
-    const float g = smax[0] * (1.0f / (6.0f * 448.0f));
-    const float inv_g = smax[0] > 0.0f ? 1.0f / g : 0.0f;
-    for (int b = 0; b < cols; b += 16) {
-        float bm = 0.0f;
-        for (int j = threadIdx.x; j < 16; j += blockDim.x) {
-            const float v = fabsf(__bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(xr + b + j)));
-            bm = fmaxf(bm, v);
-        }
-        smax[threadIdx.x] = bm; __syncthreads();
-        for (int w = 16; w > 0; w >>= 1) { if (threadIdx.x < w) smax[threadIdx.x] = fmaxf(smax[threadIdx.x], smax[threadIdx.x + w]); __syncthreads(); }
-        const float sd = ada_e4m3_round(smax[0] * inv_g * (1.0f / 6.0f));
-        const float inv = sd > 0.0f ? 1.0f / (sd * g) : 0.0f;
-        for (int j = threadIdx.x; j < 16; j += blockDim.x) {
-            const float v = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(xr + b + j));
-            const float y = ada_e2m1_round(v * inv) * sd * g;
-            *reinterpret_cast<__half*>(out + b + j) = __float2half_rn(y);
-        }
-        __syncthreads();
-    }
-}
 void run_batch(const Batch& b, void* stream) {
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (b.n > kMaxBatch) {
@@ -746,10 +690,6 @@ void run_batch(const Batch& b, void* stream) {
     gu.w_cols = kN;
     gu.half = kFF;
     ada_launch(gu, true, true, dim3((unsigned) (2 * kFF / kAdaBR), (unsigned) blocks), s);
-    if (b.h_bf16 && b.a4h) {
-        ada_a4_rows_kernel<<<(unsigned) b.total_rows, 64, 0, s>>>(b.h_bf16, static_cast<uint16_t*>(b.a4h), (int) b.total_rows, kFF);
-        ck(cudaGetLastError(), "ada a4 rows");
-    }
     // down (FP16 H -> FP32 dm rows, absolute): H carries its token scale, so gs is null
     AdaGemmArgs dn = gu;
     dn.w_off = b.down_off;
