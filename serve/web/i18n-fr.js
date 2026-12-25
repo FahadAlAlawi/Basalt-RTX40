@@ -134,6 +134,7 @@ window.BASALT_LOCALES.fr = {
   "hardware.expertsInVram": "Experts en VRAM",
   "hardware.expertsHeldInVram": "Experts gardés dans les slots VRAM",
   "hardware.uptime": "Disponibilité",
+  "hardware.engine": "Moteur",
   "hardware.driver": "Pilote",
   "ui.loaded": "Chargé",
   "ui.load": "Charger",

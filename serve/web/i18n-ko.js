@@ -134,6 +134,7 @@ window.BASALT_LOCALES.ko = {
   "hardware.expertsInVram": "VRAM의 전문가",
   "hardware.expertsHeldInVram": "VRAM 슬롯에 상주하는 전문가",
   "hardware.uptime": "가동 시간",
+  "hardware.engine": "엔진",
   "hardware.driver": "드라이버",
   "ui.loaded": "로드됨",
   "ui.load": "로드",

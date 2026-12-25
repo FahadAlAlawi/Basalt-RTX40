@@ -134,6 +134,7 @@ window.BASALT_LOCALES.hu = {
   "hardware.expertsInVram": "Szakértők a VRAM-ban",
   "hardware.expertsHeldInVram": "VRAM slotokban tárolt szakértők",
   "hardware.uptime": "Üzemidő",
+  "hardware.engine": "Motor",
   "hardware.driver": "Illesztőprogram",
   "ui.loaded": "Betöltve",
   "ui.load": "Betöltés",

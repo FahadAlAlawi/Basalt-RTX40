@@ -134,6 +134,7 @@ window.BASALT_LOCALES.ar = {
   "hardware.expertsInVram": "الخبراء في VRAM",
   "hardware.expertsHeldInVram": "الخبراء المحفوظون في VRAM",
   "hardware.uptime": "مدة التشغيل",
+  "hardware.engine": "المحرك",
   "hardware.driver": "برنامج التشغيل",
   "ui.loaded": "محمّل",
   "ui.load": "تحميل",
