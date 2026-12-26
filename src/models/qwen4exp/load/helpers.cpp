@@ -4,6 +4,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace basalt::models::qwen4exp::generate {
 
 // A start-ending failure: one `basalt error:` line, which the server shows as the reason.  Returns the exit code.
