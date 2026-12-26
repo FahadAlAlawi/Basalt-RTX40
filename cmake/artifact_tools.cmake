@@ -133,8 +133,9 @@ if(BUILD_TESTING)
     endif()
     if(BASALT_MODEL_MUSEGLIMMER AND BASALT_CUDA_CC VERSION_GREATER_EQUAL 90)
       # (Ada-only fork: below sm_90 the kernels carry no ACQBULK to audit; see pdl_order above)
+      find_program(_museglimmer_cuobjdump NAMES cuobjdump HINTS "${CUDAToolkit_BIN_DIR}" NO_CACHE)
       add_test(NAME pdl_order_museglimmer COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
-               --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump $<TARGET_OBJECTS:museglimmer_kernels>
+               --cuobjdump ${_museglimmer_cuobjdump} $<TARGET_OBJECTS:museglimmer_kernels>
                $<TARGET_OBJECTS:stq_dense_kernels> COMMAND_EXPAND_LISTS)
       set_property(TEST pdl_order_museglimmer APPEND PROPERTY LABELS cpu)
     endif()
