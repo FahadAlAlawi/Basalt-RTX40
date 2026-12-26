@@ -1,5 +1,6 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
+#include "loader_runs.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -285,48 +286,8 @@ struct Worker {
     Slot slot[2];
 };
 
-struct Task {
-    uint32_t item;
-    uint64_t off, len;   // the piece of the item's file bytes
-    std::atomic<size_t>* remaining = nullptr;
-};
 
-// A host range may be a run of whole device reads. Share their staging buffers
-// only when they cover it exactly. Partial hits keep the original host read.
-struct Mirror {
-    uint8_t* dst = nullptr;
-    size_t item = 0;
-};
 
-std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
-    std::map<std::pair<int, uint64_t>, size_t> gpu;
-    std::vector<Mirror> result(items.size());
-    if (std::none_of(items.begin(), items.end(), [](const LoadItem& it) { return it.host && !it.from; })) return result;
-    std::vector<size_t> run;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const auto& it = items[i];
-        if (it.from || it.from_device >= 0 || it.conv != Conv::Copy || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
-        if (it.dev) {
-            gpu.emplace(std::make_pair(it.file, it.off), i);
-            continue;
-        }
-        if (it.count != it.bytes) continue;
-        run.clear();
-        uint64_t offset = 0;
-        while (offset < it.bytes) {
-            const auto found = gpu.find({it.file, it.off + offset});
-            if (found == gpu.end() || result[found->second].dst) break;
-            const auto n = items[found->second].bytes;
-            if (n > it.bytes - offset) break;
-            run.push_back(found->second);
-            offset += n;
-        }
-        if (offset != it.bytes) continue;
-        result[i] = {it.host, i};
-        for (size_t j : run) result[j] = {it.host + (items[j].off - it.off), i};
-    }
-    return result;
-}
 
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
@@ -343,6 +304,7 @@ struct Loader::Impl {
     bool pinned = false;
     bool pinned_unavailable = false;
     bool fail_pinned = false;
+    uint64_t in_order_bytes = 1ull << 30;
     uint64_t cap = 0, out_cap = 0;   // the largest piece a slot reads, and what a conversion makes of one
     bool all_direct = true;                  // every file opened unbuffered
     std::atomic<uint64_t> buffered_bytes{0};   // bytes that were read the ordinary way after all
@@ -529,6 +491,7 @@ void Loader::release_staging() {
 }
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
 bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
+void Loader::set_in_order_bytes(uint64_t bytes) { impl_->in_order_bytes = bytes; }
 void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
 
 bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
@@ -666,6 +629,26 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
         }
     }
+    // A plan of many reads goes in file order instead, neighbours read together whatever their destinations: the experts of a
+    // mixture-of-experts model lie side by side in the file, some for a card and some for RAM, and a drive reads one range
+    // of 16 MiB a third faster than nine ranges of a card's experts between them.
+    std::vector<Task> pieces;
+    std::vector<Run> runs;
+    {
+        uint64_t plain = 0;
+        for (const auto* v : {&rounds[0], &host_reads})
+            for (const Task& t : *v) plain += items[t.item].conv == Conv::Copy ? t.len : 0;
+        if (plain >= m.in_order_bytes) {
+            for (auto* v : {&rounds[0], &host_reads}) {
+                const auto keep = std::stable_partition(v->begin(), v->end(), [&](const Task& t) { return items[t.item].conv != Conv::Copy; });
+                pieces.insert(pieces.end(), keep, v->end());
+                v->erase(keep, v->end());
+            }
+            early_ram = 0;
+            runs = runs_of(pieces, items, kChunk);
+            for (const Run& r : runs) piece = std::max(piece, r.len);
+        }
+    }
     // one card after the other, in the engine's card order (the main card, the current device, then the others by
     // ordinal), so each card's share is complete before the next begins: the drive is slower than any card's link
     int main_card = 0;
@@ -676,7 +659,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     });
     const size_t device_tasks = rounds[0].size();
     rounds[0].insert(rounds[0].end(), host_reads.begin(), host_reads.end());
-    const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max(rounds[0].size(), rounds[1].size()));
+    const int n_workers = (int) std::min<size_t>((size_t) m.threads, std::max({rounds[0].size(), rounds[1].size(), runs.size()}));
     if (!m.staging(n_workers, round_up(piece), out_piece > 0 ? round_up(out_piece) + kAlign : 0, any_dev, err)) return false;
 
     int prev_device = 0;
@@ -748,6 +731,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             const std::string part = part_of(items[rounds[0][ti].item]);
             if (std::find(stages.begin(), stages.end(), part) == stages.end()) stages.push_back(part);
         }
+        for (const bool card : {true, false})   // the reads in file order: their cards, then their other parts
+            for (const Task& t : pieces)
+                if (const std::string part = part_of(items[t.item]); (items[t.item].dev != nullptr) == card && std::find(stages.begin(), stages.end(), part) == stages.end())
+                    stages.push_back(part);
         LoadProgress::stages(stages);
     }
     if (device_tasks > 0) {
@@ -755,6 +742,11 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         card_label();
     }
     if (device_tasks == 0 && !rounds[0].empty()) host_label(0);
+    // the reads in file order: a worker reads a run into a staging slot and hands its pieces out
+    size_t run_device_pieces = 0;
+    for (const Task& t : pieces) run_device_pieces += items[t.item].dev != nullptr;
+    std::atomic<size_t> run_device_left{run_device_pieces};
+    if (!runs.empty()) LoadProgress::into(run_device_pieces > 0 ? LoadProgress::cuda(main_card) : part_of(items[pieces[0].item]));
     // Round 0's workers: most read the cards' share first, in the sweep's order, and RAM once it is all taken.  When
     // the plan queued RAM reads among its card reads (a tier whose experts go to RAM and to a card layer by layer), a few
     // workers (kRamFirst, of a pool at least twice that) read those from the start: RAM reads land in fresh pages and
@@ -889,6 +881,66 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
             if (e != cudaSuccess) fail(std::string("copy to device ") + std::to_string(d) + ": " + cudaGetErrorString(e));
         }
     };
+
+    const auto work_runs = [&](int wi, std::atomic<size_t>& next) {
+        Worker& w = *m.workers[(size_t) wi];
+        std::map<int, DevState*> devs;
+        std::vector<int> pending[2];   // the devices whose copies still read the slot
+        for (int s = 0; !failed.load(); s ^= 1) {
+            const size_t ri = next.fetch_add(1);
+            if (ri >= runs.size()) break;
+            const Run& r = runs[ri];
+            for (const int d : pending[s]) (void) cudaEventSynchronize(devs[d]->ev[s]);
+            pending[s].clear();
+            const uint8_t* const src = read_staged(*handles[(size_t) r.file], w.slot[s].raw, r.off, r.len, m.buffered_bytes);
+            if (src == nullptr) { fail("short read at file offset " + std::to_string(r.off)); break; }
+            for (size_t i = r.first; i < r.first + r.n; ++i) {
+                const Task& t = pieces[i];
+                const LoadItem& it = items[t.item];
+                const uint8_t* const from = src + (it.off + t.off - r.off);
+                if (it.host != nullptr) {
+                    std::memcpy(it.host + t.off, from, (size_t) t.len);
+                    if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) (*it.ready)();
+                } else {
+                    DevState*& ds = devs[it.device];
+                    if (ds == nullptr && (ds = m.stream(wi, it.device)) == nullptr) {
+                        fail("cannot create the copy stream of device " + std::to_string(it.device));
+                        break;
+                    }
+                    const cudaError_t e = cudaSetDevice(it.device) != cudaSuccess
+                                              ? cudaErrorInvalidDevice
+                                              : cudaMemcpyAsync((uint8_t*) it.dev + t.off, from, (size_t) t.len, cudaMemcpyHostToDevice, ds->stream);
+                    if (e != cudaSuccess) { fail(std::string("copy to device ") + std::to_string(it.device) + ": " + cudaGetErrorString(e)); break; }
+                    if (std::find(pending[s].begin(), pending[s].end(), it.device) == pending[s].end()) pending[s].push_back(it.device);
+                    if (const auto& copy = mirror[t.item]; copy.dst) {
+                        std::memcpy(copy.dst + t.off, from, (size_t) t.len);
+                        LoadProgress::placed(t.len, share_of[copy.item]);
+                    }
+                }
+                LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes), share_of[t.item]);
+                if (it.dev != nullptr && run_device_left.fetch_sub(1) == 1) LoadProgress::into("ram");
+            }
+            for (const int d : pending[s]) (void) cudaEventRecord(devs[d]->ev[s], devs[d]->stream);
+        }
+        for (auto& [d, s] : devs) {
+            if (s == nullptr) continue;
+            (void) cudaSetDevice(d);
+            const cudaError_t e = cudaStreamSynchronize(s->stream);
+            if (e != cudaSuccess) fail(std::string("copy to device ") + std::to_string(d) + ": " + cudaGetErrorString(e));
+        }
+    };
+    if (!runs.empty()) {
+        std::atomic<size_t> next{0};
+        const int n = (int) std::min<size_t>((size_t) n_workers, runs.size());
+        std::vector<std::thread> pool;
+        for (int i = 1; i < n; ++i) pool.emplace_back(work_runs, i, std::ref(next));
+        work_runs(0, next);
+        for (auto& t : pool) t.join();
+        uint64_t bytes = 0;
+        for (const Run& r : runs) bytes += r.len;
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count();
+        basalt::log::info("basalt loader", "%.2f GiB read in file order in %.1f s (%.2f GB/s)", (double) bytes / 1073741824.0, s, (double) bytes / 1e9 / s);
+    }
 
     for (const std::vector<Task>& tasks : rounds) {   // each round's copies are complete before the next round reads them
         if (&tasks == &rounds[1] && !failed.load())   // the reads have landed: the plan's steps, before the copies
