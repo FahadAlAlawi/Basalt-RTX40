@@ -40,11 +40,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     };
     std::vector<Block> act;
     int total = 0;
+    for (int i = 0; i < count; ++i) ss[i]->ds_->clear_offer();
     for (int i = 0; i < count; ++i) {
         Session& x = *ss[i];
         DraftState& ds = *x.ds_;
-        ds.pending = 0;
-        ds.tree_ready = false;
         ds.drawn_ready = false;
         if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
         if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {

@@ -105,6 +105,18 @@ struct DraftState {
     int drawn_n = 0;
     int64_t drawn_pos = -1;
     int32_t drawn_anchor = -1;
+
+    void clear_offer() {
+        pending = 0;
+        tree_ready = false;
+        tree_offered = 0;
+    }
+
+    void rewind(int64_t pos) {
+        end = std::min(end, pos);
+        from = std::min(from, end);
+        clear_offer();
+    }
 };
 
 
@@ -235,6 +247,7 @@ inline void note_commit(DraftState& ds, int64_t pos, int n) {
     if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
     note_written(ds, pos + n);
     ds.end = pos + n;
+    ds.clear_offer();
 }
 
 // The conversation goes back to pos in place: the rows below it stay, unless none is left there.
