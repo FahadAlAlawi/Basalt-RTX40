@@ -425,10 +425,17 @@ template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // At 5120 values, IQ2_XXS fits four blocks per SM at 64 registers
 // without spilling. The other formats need more registers, especially
-// IQ2_S and IQ3_S. Leave the shorter 2560-value rows unchanged.
+// IQ2_S and IQ3_S. Leave the shorter 2560-value rows unchanged, but on
+// sm_89: there a block of 170 to 220 registers has an SM to itself and
+// waits for memory most of its time. Two blocks at 128 registers read
+// 5 to 25% faster (an RTX 4090, one to eight tokens), the same bits.
 template<int TG, int TU, int KC>
-inline constexpr int kGu2MinBlocks = KC != 160 || TG == 21 || TG == 22 ? 1
+inline constexpr int kGu2MinBlocks = KC != 160 || TG == 21 || TG == 22 ? (BASALT_CUDA_CC < 90 && KC != 160 ? 2 : 1)
                                     : TG == 16 && TU == 16 ? 4 : 3;
+
+// The launch's rows of groups for a plan of up to `groups`: a block each, but on sm_89 at most six, whose blocks take every sixth
+// group in turn. A block stages its grid once then, and IQ2_S and IQ3_S run a tenth faster.
+inline unsigned gu2_group_rows(unsigned groups) { return BASALT_CUDA_CC < 90 && groups > 6 ? 6u : groups; }
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
