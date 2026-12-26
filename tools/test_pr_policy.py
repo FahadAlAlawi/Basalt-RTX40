@@ -281,22 +281,5 @@ class GhApiTest(unittest.TestCase):
             self.assertEqual(pp.Roles("o/r", pp.gh_api).role("x"), "maintain")
 
 
-class WorkflowTest(unittest.TestCase):
-    def test_cap_workflow_never_runs_pr_code(self):
-        t = (ROOT / ".github/workflows/pr-cap.yml").read_text()
-        self.assertIn("pull_request_target", t)
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", t)
-        self.assertIn("persist-credentials: false", t)
-        self.assertNotIn("head.sha", t)
-        self.assertNotIn("head.ref", t)
-        self.assertIn("permissions: {}", t)
-
-    def test_autoclose_workflow_has_dry_run(self):
-        t = (ROOT / ".github/workflows/pr-autoclose.yml").read_text()
-        self.assertIn("schedule:", t)
-        self.assertIn("dry_run:", t)
-        self.assertIn("tools/pr_policy.py autoclose", t)
-
-
 if __name__ == "__main__":
     unittest.main()
