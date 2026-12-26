@@ -43,6 +43,7 @@ from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
+from serve.util.text import gib, prefix_length
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
@@ -52,26 +53,6 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 POOL_SESSION_LIMIT = 1024
 POOL_PREFIX_LIMIT = 16
 POOL_PREFIX_CHARS = 4096
-
-
-def prefix_length(prompt: str, previous: str) -> int:
-    """Find the shared prefix, ignoring short incidental matches."""
-    if prompt == previous:
-        return len(prompt)
-    low, high = 32, min(len(prompt), len(previous))
-    if high < low or not previous.startswith(prompt[:low]):
-        return 0
-    while low < high:
-        middle = (low + high + 1) // 2
-        if previous.startswith(prompt[:middle]):
-            low = middle
-        else:
-            high = middle - 1
-    return low
-
-
-def gib(mib: int) -> str:
-    return f"{mib / 1024:.1f} GiB"
 
 
 class Turn:
