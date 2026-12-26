@@ -7,16 +7,7 @@ name: ci
 on:
   # every pull request runs, so ci-ok always reports: the changes job turns the builds off for paths that need none
   pull_request:
-  push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "tools/check_benchmarks.py"
-      - ".github/workflows/community.yml"
   workflow_dispatch:
-  schedule:
-    - cron: "17 5 * * *"   # keeps the compiler caches from expiring
 
 permissions:
   contents: read
