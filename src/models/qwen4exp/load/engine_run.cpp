@@ -10,6 +10,8 @@
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "helpers.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -562,6 +564,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             o.pcie_frac = base;
             basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
         }
+    }
+    // The CPU's share of a prompt's streamed experts, when the flag leaves it to the machine: the pool's workers and the
+    // probed link, in steps of 0.05, deterministic for a machine.
+    if (o.prefill_cpu_share < 0.0) {
+        const int workers = basalt::kernels::cpu::start_pool_workers(o.pool_workers, o.pool_affinity_given, o.pool_affinity).workers;
+        o.prefill_cpu_share = prefill_cpu_share_for(workers, basalt::kernels::cpu::cpu_avx512_ok(), main_link_gbps);
+        basalt::log::info("basalt generate", "the CPU computes %.2f of a prompt's streamed experts (%d workers)", o.prefill_cpu_share, workers);
     }
     // a server on one card: the adaptive round's swaps follow the probed link (their copies share it with the windows)
     if (o.serve && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode || tensor_mode) && main_link_gbps > 0.0) {
