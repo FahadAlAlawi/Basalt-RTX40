@@ -306,6 +306,12 @@ Flow SessionRequest::restore_image() {
     // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
     // the restore below reports the pool's own refusal.
     bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
+    // The parked tail can extend past the shorter new request's KV backing.
+    // Retry on this slot only. Retain the original validation and cold fallback.
+    if (!sized && positions > runtime_.admit_backed && rt_.session().kv_back(positions).ok()) {
+        runtime_.admit_backed = positions;
+        sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
+    }
     for (const ConvCheckpoint& c : incoming->checkpoints)
         sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
