@@ -151,8 +151,12 @@ __global__ void __launch_bounds__(kAdaThreads, 1) fp4_dense_ada_kernel(const __g
                     float c[4];
                     ada_mma_i8(c, af[mt][0], af[mt][1], bf);
 #pragma unroll
-                    for (int j = 0; j < 4; ++j)   // (the group's sum and its first scaling are exact)
-                        acc[mt][mn][j] = fmaf((c[j] - kAdaBias) * (j & 1 ? sb.y : sb.x), sa[mt][j >> 1], acc[mt][mn][j]);
+                    // The E4M3 scale times the bias is exact and shared across the token fragments.
+                    for (int j = 0; j < 4; ++j) {
+                        const float scale = j & 1 ? sb.y : sb.x;
+                        const float scaled = fmaf(c[j], scale, -kAdaBias * scale);
+                        acc[mt][mn][j] = fmaf(scaled, sa[mt][j >> 1], acc[mt][mn][j]);
+                    }
                 }
             }
         }
