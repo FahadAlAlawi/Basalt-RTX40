@@ -4,6 +4,7 @@
 #include "logprobs.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"
+#include "window_guards.hpp"
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/trace.hpp"
@@ -54,19 +55,29 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
+    const bool sampled = sampled_copies(b);
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained);
+        const int widest = s.max_lookup_window();
+        // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
+        int copy_cap = 0, series_cap = 0;
+        if ((!greedy || constrained) && widest > most && available > most) {
+            int32_t next = 0;
+            if (sl.sfx->propose(1, &next) > 0) copy_cap = sl.wide_copy.cap(s.max_window(), widest, sl.sfx->last_match());
+            series_cap = sl.wide_copy.series_cap(s.max_window(), widest);
+        }
+        const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, copy_cap);
+        const int series_rows = basalt::spec::SuffixDrafter::lookup_rows(most, widest, available, greedy, constrained, series_cap);
         const int extra = lone_round && greedy && !constrained
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
-        const int rows = extra > lookup && extra <= available ? extra : lookup;
-        if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
+        const int rows = extra > series_rows && extra <= available ? extra : series_rows;
+        if ((size_t) std::max(rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(rows, lookup));
         const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
         int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, fields) : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
-        if (rows > lookup && series + 1 != rows) series = 0;
+        if (rows > series_rows && series + 1 != rows) series = 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
@@ -75,8 +86,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
+                    ? bpolicy->choose(w.T, k, w.match, sampled)
+                    : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match, sampled);
                 if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
                     w.T = std::min(pk.t, lookup);
                     w.from_sfx = true;
@@ -93,13 +105,15 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
         const int n_in = T - 1;
-        const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
+        // a copy wider than the drafter's window keeps its own rows: every token the grammar takes stays in it
+        const int width = w.from_sfx && T > s.max_window() ? std::min(T, s.max_lookup_window()) : most;
+        const int cap = (int) std::min<int64_t>((int64_t) (width - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
         const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
         int max_extend_kept = 0;
         if (allow_extend) {
             double joint = 1.0;
             for (; max_extend_kept < n_in; ++max_extend_kept) {
-                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match) : bpolicy->chance_rate(w.chance[max_extend_kept]);
+                joint *= w.from_sfx ? bpolicy->lookup_rate(w.match, sampled) : bpolicy->chance_rate(w.chance[max_extend_kept]);
                 if (joint < 0.60) break;
             }
         }
@@ -197,90 +211,48 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
-    if (sl.script_guard.on && script_vocab) {
-        const int max_emit = (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
-                                                     std::max<int64_t>(1, ctx - sl.p - 1));
-        std::string why;
-        if (!sl.script_guard.check_window(
-                script_vocab.get(), out_.data(), 0, emit_a, a, max_emit, o.eos_ids, sl.bias,
-                [&](int miss, const std::vector<float>& bias, int32_t& t) {
-                    const basalt::model::Result r = s.resample_row(miss, nullptr, bias.data(), t);
-                    if (!r.ok()) why = r.message;
-                    return r.ok();
-                }))
-            return failed(why.empty() ? "the script filter draw failed" : why);
-    }
-    if (sl.guard != nullptr && sl.guard->on()) {
-        std::shared_ptr<const std::vector<float>> g_sb;
-        std::vector<float> g_comb;
-        const std::vector<float>* g_bias_ptr = &sl.bias;
-        const bool script_bias_on = sl.script_guard.on && script_vocab;
-        if (script_bias_on) {
-            if (sl.bias.empty()) {
-                g_sb = script_vocab->bias(sl.script_guard.banned_mask, sl.script_guard.hard_ban);
-                g_bias_ptr = g_sb.get();
-            } else {
-                script_vocab->combined_bias(sl.bias, sl.script_guard.banned_mask, sl.script_guard.hard_ban, g_comb);
-                g_bias_ptr = &g_comb;
-            }
-        }
-        const float* redraw_bias = (script_bias_on && g_bias_ptr->size() == (size_t) n_vocab)
-                                       ? g_bias_ptr->data()
-                                       : nullptr;
+    {
+        const int max_emit = sl.stop
+            ? 1
+            : (int) std::min<int64_t>(std::max<int64_t>(0, sl.max_new - sl.produced),
+                                      std::max<int64_t>(1, ctx - sl.p - 1));
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
         const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
-        int scan_from = 0;
-        bool first_scan = true;
-        while (scan_from <= a) {
-            // Only scan picks this window would actually emit (stop at EOS, cancel, max_new, or context limit).
-            int scan_rows = scan_from;
-            for (int i = scan_from; i <= a; ++i) {
-                ++scan_rows;
-                const int32_t y = out_[(size_t) i];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-                if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
-            }
-            // the first pick the grammar refuses is drawn again under its mask, and the window ends there; with no token
-            // allowed at all the slot ends after the valid picks before it, as an error
-            const int miss = sl.guard->scan(out_.data(), scan_rows, scan_from, first_scan);
-            first_scan = false;
-            if (miss < 0) break;
-            int32_t y = -1;
-            std::string why;
-            const basalt::program::grammar::Redraw verdict = sl.guard->redraw(
-                *g_bias_ptr,
-                [&](const uint32_t* allow_mask, size_t, int32_t& t) {
-                    const basalt::model::Result r = s.resample_row(miss, allow_mask, redraw_bias, t);
-                    if (!r.ok()) why = r.message;
-                    return r.ok();
-                },
-                [&](std::vector<float>& lg) {
-                    lg.resize((size_t) n_vocab);
-                    const basalt::model::Result r = s.copy_logits(miss, lg.data());
-                    if (!r.ok()) why = r.message;
-                    return r.ok();
-                },
-                y);
-            if (verdict == basalt::program::grammar::Redraw::failed) return failed(why.empty() ? "the masked draw failed" : why);
-            if (verdict == basalt::program::grammar::Redraw::dead) {
-                grammar_dead = true;
-                emit_a = miss - 1;
-                a = std::max(0, miss - 1);
-                break;
-            }
-            out_[(size_t) miss] = y;
-            emit_a = a = miss;
-            ++sl.grammar_resamples;
-            // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
-            // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
-            const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
-                sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
-                break;
-            a = miss + 1;
-            while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
-            emit_a = a;
-            scan_from = miss + 1;
+        std::string why;
+        const WindowGuardStatus wgs = check_window_guards(
+            sl.script_guard, script_vocab.get(), sl.guard.get(), win_.data(), out_.data(), T, 0, emit_a, a, max_emit,
+            o.eos_ids, sl.bias, n_vocab, grammar_dead, sl.grammar_resamples,
+            [&](int scan_from, int cur_a) {
+                int scan_rows = scan_from;
+                for (int i = scan_from; i <= cur_a; ++i) {
+                    ++scan_rows;
+                    const int32_t y = out_[(size_t) i];
+                    const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                    if (eos || sl.stop || sl.produced + scan_rows >= sl.max_new || sl.p + scan_rows + 2 > ctx) break;
+                }
+                return scan_rows;
+            },
+            [&](int miss, int32_t y) {
+                // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the
+                // exact same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them.
+                const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+                return cont_ok && miss + 1 < T && win_[(size_t) miss + 1] == y && !y_eos && !sl.stop &&
+                       sl.produced + (miss + 1) < sl.max_new && sl.p + (miss + 1) + 2 <= ctx;
+            },
+            [&](int row, const uint32_t* allow_mask, size_t, const float* bias, int32_t& t) {
+                const basalt::model::Result r = s.resample_row(row, allow_mask, bias, t);
+                if (!r.ok()) why = r.message;
+                return r.ok();
+            },
+            [&](int row, std::vector<float>& lg) {
+                const basalt::model::Result r = s.copy_logits(row, lg.data());
+                if (!r.ok()) why = r.message;
+                return r.ok();
+            });
+        if (wgs != WindowGuardStatus::ok) {
+            const char* fallback_err = wgs == WindowGuardStatus::script_failed ? "the script filter draw failed"
+                                                                               : "the masked draw failed";
+            return failed(why.empty() ? fallback_err : why);
         }
     }
     sl.drafts_offered += T - 1;
@@ -334,7 +306,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
         // what leaves the neural drafts behind them
         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
-        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
+        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m, sampled_copies(b)) >= 0.90, grammar_window)) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
@@ -448,7 +420,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 int tail_match = 0;
                 const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
                 if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) bpolicy->lookup_rate(tail_match);
+                    const float q = (float) bpolicy->lookup_rate(tail_match, sampled_copies(b));
                     for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
                     sl.n_dr += ext;
                 }
@@ -461,13 +433,16 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
+        if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+            !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
+            sl.wide_copy.observe(s.max_window(), s.max_lookup_window(), w.from_sfx, w.match, T, a);
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
-                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+                if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
-                bpolicy->observe_cost(T, ms);
+                if (T <= basalt::spec::DraftPolicy::kMaxT) bpolicy->observe_cost(T, ms);   // a longer series says nothing about its cost
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
         } else if (!w.from_sfx) {

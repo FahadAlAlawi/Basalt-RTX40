@@ -56,6 +56,9 @@ Protocol (one line each):
     by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    `INFO media_references=1` also permits `SVH1` records inside mixed embeddings files: magic and handle length
+    (two little-endian uint32), then 1..256 handle bytes. They retain the image hash used by SVM1, and missing
+    handles return `ERR media rows needed <place>` so the server can supply the verified rows.
     In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
     conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
     `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
@@ -245,12 +248,26 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
     # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
-        return dict(getattr(self._tl, "state", None) or {})
+        state = dict(getattr(self._tl, "state", None) or {})
+        prior = state.pop("yielded", None)
+        if prior is not None:
+            # RESUME and PP/PL describe this run. A checkpoint can put it behind what the stream already saw.
+            cache, reached, elapsed = prior
+            state["read"] = max(reached, state.get("cache", 0), state.get("read", 0))
+            state["cache"] = cache
+            state["ms"] = elapsed + state.get("ms", 0)
+        return state
+
+    @property
+    def owns_progress(self) -> bool:
+        """Only the current reader can show the shared figures on its slot's console line."""
+        return getattr(self._tl, "reading", False)
 
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
         tl = self._tl
+        tl.reading = True
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
         try:
@@ -290,14 +307,18 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo, EngineP
 
     def _reset_read(self) -> None:
         self._tl.state = None
+        self._tl.reading = False
 
-    def _start_read(self) -> None:
+    def _start_read(self, yielded: tuple[int, int, float] | None = None) -> None:
         """Reset shared progress only once this request owns the prompt read."""
         self._end_read()
         self._reset_read()
+        if yielded is not None:
+            self._tl.state = {"yielded": yielded}
 
     def _end_read(self) -> None:
         """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
+        self._tl.reading = False
         self.progress = None
         self.prefill_tok_s_mean = None
 

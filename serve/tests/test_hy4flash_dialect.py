@@ -304,11 +304,10 @@ class Parse(unittest.TestCase):
         r, c, done, _ = parse("a < b and <tool_calls> are tags", False)
         self.assertEqual((c, done), ("a < b and <tool_calls> are tags", []))
 
-    def test_a_cut_call_is_closed_without_a_tool_call(self):
+    def test_a_cut_call_stays_open_without_a_tool_call(self):
         text = T.calls + T.call + "get_weather" + T.key + "city" + T.key_end + T.value + "Par"
         _, _, done, streamed = parse(text, False, tools=[WEATHER])
-        self.assertEqual(done, [])
-        self.assertEqual(json.loads(streamed[0]), {"city": "Par"})
+        self.assertEqual((done, streamed), ([], ['{"city":"Par']))
 
     def test_a_held_start_that_never_completes_is_text(self):
         self.assertEqual(parse("answer <tool_c", False)[1], "answer <tool_c")
@@ -486,7 +485,8 @@ class Served(unittest.TestCase):
 
     def test_props_reports_the_caps(self):
         with urllib.request.urlopen(self.base + "/props", timeout=10) as r:
-            self.assertEqual(json.loads(r.read().decode())["chat_template_caps"], Hy4Flash.caps)
+            caps = json.loads(r.read().decode())["chat_template_caps"]
+        self.assertEqual(caps, {**Hy4Flash.caps, **self.svc.effort_caps()})
 
     def test_non_streaming_truncated_tool_call_does_not_leak(self):
         # cut off mid-call: non-streaming OpenAI and Anthropic must not return executable tool calls

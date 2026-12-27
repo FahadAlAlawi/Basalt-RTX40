@@ -72,6 +72,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+  With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
+  hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
@@ -170,8 +172,9 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
   thinking or answer as text. In a stream, each call is sent when the next call
-  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. If all calls were rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
+  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers and a key
+  repeated in one object, fall back to answer text, as does a call naming no tool of the request. If all calls were
+  rejected and one swallowed a second `[TOOL_CALLS]` and `[ARGS]` control-token
   header, the server leaves the rejected calls out of the retry prompt, keeps the preceding reasoning and prose,
   and asks the model to try again once. Neither fragment runs. A valid call anywhere in the reply prevents the retry.
   The retry needs room for the note and at least 64 more tokens, with no forced call or stop strings.
@@ -247,8 +250,9 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
   three identify a unique next numeric token. For a table with several changing fields, three completed
   rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. The model verifies every token and keeps only the matching
-  prefix. Sampling and grammars keep the ordinary window.
+  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
+  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
+  grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

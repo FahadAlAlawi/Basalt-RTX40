@@ -84,6 +84,40 @@ class PickSlot(unittest.TestCase):
         e.claim_slot(0, "s1")
         self.assertEqual(e.pick_slot([6700, 0, 0], 6750, "s1"), 1)
 
+    def test_a_short_shared_head_takes_an_empty_slot(self):
+        e = self.engine(4)
+        e.slot_held = [9000, 0, 137000, 111000]     # three long chats share a 2400-token start; one lost its slot
+        e.slot_used = [5.0, 0.0, 1.0, 2.0]
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 1)
+        self.assertEqual(e.pick_slot([0, 0, 137000, 2400], 138000), 2)     # a continuation keeps its slot
+        self.assertEqual(e.pick_slot([0, 0, 2400, 0], 2500), 2)            # most of the prompt: its checkpoint
+        e.slot_cancelled = [False, False, True, False]
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 2)       # a cancelled slot is reused as before
+        e.slot_cancelled = [False] * 4
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 2)       # nothing empty: the older of the two
+        e.slot_busy[1] = False
+        e.slot_owner = {0: "a", 1: "b", 2: "c", 3: "d"}
+        self.assertEqual(e.pick_slot([0, 0, 2400, 2400], 135000), 1)       # every slot owned, no session named
+
+    def test_an_empty_slot_waits_for_half_a_start_and_for_the_last_pass(self):
+        e = self.engine(2)
+        for held, size in ((10000, 11000), (11000, 10000)):
+            e.slot_held = [held, 0]
+            self.assertEqual(e.pick_slot([4999, 0], size), 1)              # under half of the shorter one
+            self.assertEqual(e.pick_slot([5000, 0], size), 0)
+        e.slot_held = [10000, 0]
+        for meet in (1023, 1024):
+            self.assertEqual(e.pick_slot([meet, 0], 11000, prefer=0), 0)   # the slot its last pass ended in
+        e.slot_owner = {0: "a", 1: "b"}
+        self.assertEqual(e.pick_slot([1024, 0], 11000, prefer=0), 1)       # not when another session owns it
+
+    def test_a_kept_turn_beats_an_empty_slot(self):
+        e = self.engine(2)
+        e.slot_held = [22000, 0]                    # the chat came back cut to under half of what its slot holds
+        self.assertEqual(e.pick_slot([10000, 0], 21000, turns={0}), 0)
+        self.assertEqual(e.pick_slot([10000, 0], 21000), 1)                # a shared start alone
+
     def test_a_cancelled_slot_reuses_its_checkpoint(self):
         e = self.engine(3)
         e.slot_held = [400, 0, 400]                 # below SHARED_HEAD_MIN: slot 0 ended cancelled, slot 2 ended normally
@@ -183,6 +217,56 @@ class GiveWayCancel(unittest.TestCase):
         list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
         self.assertIsNone(e._yielded, "the cancelled read's yield was left for the next admission")
         self.assertEqual([x.split()[:2] for x in self.sent if x.startswith("BGEN ")], [["BGEN", "1"]], self.sent)
+
+    def test_cancel_after_yield_counts_the_furthest_prompt_position(self):
+        from serve.service_core import prompt_tokens_seen, request_timings
+
+        # A read reaches 500. It can resume there or at an earlier checkpoint and read some tokens twice.
+        for resume, read, seen, waiting in ((500, 150, 650, None), (450, 150, 600, None),
+                                            (450, 20, 500, None), (500, 150, 650, "control"),
+                                            (450, 150, 600, "kv"), (450, 150, 600, "close")):
+            with self.subTest(resume=resume, read=read, waiting=waiting):
+                e = self.engine([waiting == "kv", False], 1, None)
+                e.info["continuous"] = 1
+                runs = iter(((100, 400, (1, 500)), (resume, read, (1, seen) if waiting else None), (0, 0, None)))
+                take = e._take_control
+
+                def take_control(cancel, plen, after_epoch=None):
+                    if waiting == "close" and e.slot_held[1] == seen:
+                        yield None  # the client leaves during a queue heartbeat
+                    if waiting == "control" and e.slot_held[1] == seen:
+                        cancel.set()
+                        return False
+                    return (yield from take(cancel, plen, after_epoch))
+
+                def control(cancel, on_tok, **kw):
+                    cached, fresh, e._yielded = next(runs)
+                    if waiting == "kv" and not e._yielded:
+                        e._ctl_result = ("wait",)  # BWAIT has no DONE of its own
+                        cancel.set()
+                        return iter(())
+                    e._parse_done(f"DONE 0 800 120.0 0.0 cancel 0 0 {cached} 0 0 0 0 0.0 {fresh} 0 0 100.0")
+                    e._ctl_result = ("badm", False)
+                    if e._yielded is None:
+                        cancel.set()
+                    return iter(())
+
+                e._control = control
+                e._take_control = take_control
+                stream = e._generate_batched(list(range(800)), {"handle": 1, "gen": 1}, 800, 4, {},
+                                             threading.Event(), None, None, None)
+                if waiting == "close":
+                    self.assertIsNone(next(stream))
+                    stream.close()
+                else:
+                    list(stream)
+                self.assertEqual(e.last["reused"], 100)
+                self.assertEqual(e.last["prompt_ms"], 240.0)
+                self.assertEqual(prompt_tokens_seen(800, e.last), seen)
+                timing = request_timings(seen, 0, e.last)
+                self.assertEqual(timing["prompt_n"], seen - 100)
+                self.assertEqual(timing["read_ms"], 200.0)
+                self.assertEqual(timing["read_per_second"], (400 + read) / 0.2)
 
     def test_a_request_sent_back_to_wait_holds_its_prompt_again_before_freeing_the_old_one(self):
         """BWAIT, then room: the engine holds the prompt under a new handle before the old one is freed, so a read of it

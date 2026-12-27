@@ -11,7 +11,8 @@ from serve.engine.process_lines import request_err
 
 
 # A prompt that shares at least this many tokens with an idle slot's conversation (up to a checkpoint, as a common
-# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds.
+# system prompt) goes to that slot rather than an empty one, though it does not continue all the slot holds - unless the
+# shared start is short beside the prompt and that conversation (`pick_slot`).
 SHARED_HEAD_MIN = 1024
 
 
@@ -32,11 +33,13 @@ class EngineSlots:
             raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
 
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None, received: int | None = None):
+                                born: int | None = None, received: int | None = None, owner=None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
         background). When supplied, received includes the entire BT window where the consumer stopped."""
         with self.slot_cv:
+            if owner is not None and self._run is not owner:
+                return None
             if getattr(self, "starting", False) or (born is not None and self.gen != born) or slot >= len(self.slot_q):
                 return None
             slots = self.slot_q
@@ -175,8 +178,14 @@ class EngineSlots:
         """Keep the reused-prefix count of the request's first engine run: later runs of the same request (solo, then
         a slot; a read that gave way) find its own prompt and tokens in the slot, which is not an earlier cache."""
         last = self.last
-        if not first and isinstance(last, dict) and last is not last0 and last.get("reused") is not None:
-            first.append(last["reused"])
+        if not isinstance(last, dict) or last is last0 or last.get("reused") is None:
+            return
+        if not first:
+            first.extend((last["reused"], last["reused"]))
+        # A resumed read can start at an earlier checkpoint. Count each prompt position once for cancellation,
+        # while net_read still counts every token processed for the read rate.
+        if last.get("prompt_read") is not None:
+            first[1] = max(first[1], last["reused"] + last["prompt_read"])
 
     def _carry_run(self, carry: list[int], first: list, last0, final: bool):
         """After an engine run: carry the draft counts and, at the request's last run, report the first run's reuse
@@ -185,7 +194,10 @@ class EngineSlots:
         last = self.last
         if final and isinstance(last, dict) and last is not last0:
             if first:
-                last["reused"] = first[0]
+                cached, reached = first
+                last["reused"] = cached
+                if last.get("finish") == "cancel" and last.get("prompt_read") is not None:
+                    last["prompt_read"] = reached - cached
             if self.read_ms > 0:
                 # the read count of the whole request belongs beside the read time of all its runs, else a later run
                 # that re-reads almost nothing reports a stamp-sized prompt_ms for the whole prompt
@@ -423,6 +435,20 @@ class EngineSlots:
                 return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
+        def place(pool: list[int]) -> int:
+            # a short shared start is not worth the longer conversation it would overwrite while a slot is empty
+            # (the slot this request's last pass ended in stays its choice, and so does an unowned slot whose latest turn
+            # the prompt continues: its checkpoint may only be restored there)
+            top = best(pool)
+            if session is None and top not in self.slot_owner and top in turns:
+                return top
+            own_pass = top == prefer and self.slot_owner.get(top) in (None, session)
+            head = 0 if own_pass or held_prefix(top) > 0 or is_cancelled(top) else shared_head(top)
+            empty = [b for b in pool if self.slot_held[b] == 0]
+            if empty and 0 < head * 2 < min(self.slot_held[top], size):
+                return min(empty, key=lambda b: self.slot_used[b])
+            return top
+
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if mine:
@@ -434,13 +460,13 @@ class EngineSlots:
                     or hinted:
                 return top
         if unowned:
-            return best(unowned)
+            return place(unowned)
         if mine:
             # An idle slot holding no tokens has no conversation to protect.
             empty = [b for b in free if self.slot_held[b] == 0]
             if empty:
                 return min(empty, key=lambda b: (self.slot_owner.get(b) != session, self.slot_used[b]))
-        return best(mine or free)
+        return place(mine or free)
 
     def stamp_slot(self, stamps, slot: int) -> None:
         """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.

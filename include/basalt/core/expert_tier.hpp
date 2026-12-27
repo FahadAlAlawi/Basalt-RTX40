@@ -103,6 +103,7 @@ struct ExpertTierSpec {
     // workers rather than each holding half of them idle. Default null: every other model starts its own pool, unchanged.
     std::shared_ptr<kernels::cpu::ExpertPool> shared_pool;
     std::string expert_profile;   ///< the routing order of the experts (empty: the file's own)
+    bool learn_profile = false;    ///< count lookups independently of the map and victim policy
     /// When this tier covers only a slice of the model's layers (a `--gpu-mode split` card): the model's total MoE
     /// layer count and this tier's first layer in it. Used both to slice a full-model expert profile in `load_rank`
     /// (`core::build_expert_rank`) and to share the machine's RAM room proportionally across split tiers when
@@ -146,6 +147,9 @@ struct ExpertTierSpec {
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
     int fetch_scratch = 0;
+    /// While the RAM tier caches the file, stage ready pinned RAM hits through non-evicting fetch_scratch under the
+    /// adaptive PCIe/CPU split.
+    bool fetch_spill_hits = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -497,6 +501,8 @@ public:
     /// The tier's pairs (layer-major) with each one's home (core::ExpertHome) and its lookups since the last call (the first
     /// call starts counting them): what core::tier_map joins over a session's tiers into the server's one map.
     void expert_pairs(std::vector<uint8_t>& pair_home, std::vector<uint32_t>& lookups);
+    /// Append the learned order of this tier's slice of the model, with global layer numbers.
+    void append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
 
 private:
     bool plan_ext(std::string& err);
@@ -560,6 +566,7 @@ private:
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too);
+    void promote_pinned(int layer, const Lookup& lk, int i);
     void restore_enqueue(bool ranked_too);
     bool bulk_place(int layer, int e, uint64_t stamp = 0);   ///< `stamp` 0: the next tick; else the recency the expert starts with
     bool place_with_reloc(int layer, int e, bool allow_base, uint64_t stamp = 0);
@@ -626,6 +633,8 @@ private:
     uint64_t tiered_ext_bytes(int64_t ext_per_layer) const;
     /// Maximum ext_ slots per layer fitting into `free_b - room_reserve - floor_b` under multi-class sizing.
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
+    /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
+    int64_t fit_ext_slots(int64_t cap) const;
     /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
     int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const;
     /// Moves (layer, e) into the second card when peer promotion beats the main card by age, bandwidth, and load.
@@ -679,6 +688,7 @@ private:
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
+    std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending {

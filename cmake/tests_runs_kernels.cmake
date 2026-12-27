@@ -107,6 +107,14 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
+# disk-spill restart across undersized write queues against the ample-queue restore control
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME disk_spill_restore_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/disk_spill_restore_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(disk_spill_restore_test PROPERTIES TIMEOUT 900 SKIP_RETURN_CODE 77)
+endif()
+
 # images on a layer split: the in-engine encoder lends the main card's expert-cache slots and gives them back, and the
 # picture's rows go through the split prompt path (two cards; a pack with --vision dynamic, e.g. Qwen4-35B-A3B)
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
@@ -611,6 +619,14 @@ target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 basalt_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 basalt_gpu_test(NAME sampler_drawn_parity COMMAND sampler_parity --drawn)
+# a greedy batch slot beside one with a thinking temperature
+if(BASALT_MODEL_QWEN4EXP)
+  add_executable(slot_thinking_parity tests/models/qwen4exp/kernels/slot_thinking_parity.cpp)
+  target_include_directories(slot_thinking_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(slot_thinking_parity PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME slot_thinking_parity COMMAND slot_thinking_parity)
+  set_tests_properties(slot_thinking_parity PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 # the wide sampler with a seed and draw index of its own for every row against the one-row call of each row, the same
 # tokens (GPU, synthetic; --bench times N one-row calls against one batched call)
 add_executable(sampler_rows_wide_parity tests/kernels/sampler_rows_wide_parity.cpp)
@@ -839,6 +855,11 @@ add_executable(kv_disk_verifier_test tests/models/qwen4exp/kv_disk_verifier_test
 target_include_directories(kv_disk_verifier_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_disk_verifier_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_disk_verifier_test COMMAND kv_disk_verifier_test)
+# the waits for the host's expert plan: published, and given up while the host still writes it
+add_executable(host_wait_test tests/models/qwen4exp/host_wait_test.cpp)
+target_include_directories(host_wait_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(host_wait_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME host_wait_test COMMAND host_wait_test)
 if(BASALT_BUILD_BENCH)
   add_executable(kv_stream_disk_bench tests/models/qwen4exp/kernels/kv_stream_disk_bench.cu)
   set_target_properties(kv_stream_disk_bench PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

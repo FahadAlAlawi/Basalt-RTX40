@@ -6,6 +6,7 @@
 #include "basalt/core/conversation_store.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/idle_kv_recycle.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -304,13 +305,21 @@ void* Mistral5Model::device_buf(uint64_t bytes, int rank) {
     return p;
 }
 
+void* Mistral5Model::dense_buf(uint64_t bytes) {
+    const uint64_t aligned = (bytes + 255) & ~uint64_t(255);
+    if (aligned > dense_arena_bytes_ - dense_at_) return nullptr;
+    void* p = dense_arena_ + dense_at_;
+    dense_at_ += aligned;
+    return p;
+}
+
 float* Mistral5Model::small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return nullptr;
@@ -403,7 +412,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
         err = name + " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]";
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -427,7 +436,7 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    void* p = device_buf(t->bytes);
+    void* p = dense_buf(t->bytes);
     if (!p) {
         err = "out of device memory loading " + name;
         return false;
@@ -569,6 +578,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_host_ = static_cast<uint16_t*>(embd.host);
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
+    }
+    // Pack all dense weights into one 256-byte-aligned arena to avoid per-tensor 2 MiB CUDA allocation rounding.
+    {
+        const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
+        std::string missing;
+        dense_arena_bytes_ = dense_weight_bytes(pack_, want_mtp, missing);
+        if (!missing.empty()) return fail(missing + " is missing");
+        dense_arena_ = static_cast<uint8_t*>(device_buf(dense_arena_bytes_));
+        if (!dense_arena_) return fail("out of device memory for dense weights");
+        dense_at_ = 0;
     }
     if (!mx8("output", V, E, reads, file, head_[0], err) ||
         !(output_norm_[0] = small("output_norm", (uint64_t) E, reads, file, err)) ||
@@ -721,7 +740,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_name(kv_), mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }
 
@@ -937,12 +956,6 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
     return {};
-}
-
-uint64_t Mistral5Model::prompt_room() const {
-    if (!prompt_) return 0;   // tensor mode: the pair's prompt path keeps no reserve of its own
-    const uint64_t held = prompt_->held_bytes();
-    return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
 }
 
 }  // namespace basalt::models::mistral5

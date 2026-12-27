@@ -167,7 +167,7 @@ vision-external.help = "--serve takes images whose embeddings come from basalt-v
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
-no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
+no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer, the last one up to its attention. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}
 prompt-cache.flag = {value = "N", type = "int", min = 0, default = 6}
 prompt-cache.help = "--serve: keep N conversation checkpoints between requests (default {default}, ~118 MB\nof RAM each; 0 = read every prompt from the start)"
 prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."}
@@ -365,10 +365,10 @@ ppl-out.doc_in = "ppl-base"
 gpu-stages.flag = {models = ["qwen4exp"], by_hand = true}
 gpu-stages.help = "capture the layer as three graphs (mixer / ffn+router / post)\nand time them from OUTSIDE the capture.  The per-stage table on the\nreal graph that --stage-timing cannot give.  Prints and exits."
 gpu-stages.doc = {binary = "CLI", text = "Time each layer's three graphs, print, exit. Not with `gpu-mode split`."}
-expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp"], by_hand = true}
-expert-profile-save.help = "--serve: save what the adaptive tier learned (the experts in\nVRAM, then the routing counted since the start) as a profile at P, on\nQUIT and every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only) between requests; a start with P already there\nplaces that profile instead of the engine's; it is the format of\ndata/profiles"
-expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B and Flash-Next. Save the adaptive tier's learned placement on exit and between requests. The next start reads it."}
-expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp"]}
+expert-profile-save.flag = {value = "P", type = "string", models = ["qwen4exp", "deepseek41"], by_hand = true}
+expert-profile-save.help = "--serve: save learned expert placement to P on QUIT and between\nrequests every --expert-profile-save-every MIN minutes (default 10;\n0 = on QUIT only). The next start reads P. Use a separate path\nfor each engine and pack."
+expert-profile-save.doc = {type = "file", default = "off", text = "Qwen4-35B-A3B, Flash-Next and DeepSeek-V4.1. Save learned placement on exit and between requests for the next start. Qwen4 ranks resident experts first. DeepSeek counts decode lookups and reorders only experts of equal size in the same layer. On DeepSeek an explicit `--expert-profile` takes precedence over the saved file at startup. Use a separate path per engine and pack."}
+expert-profile-save-every.flag = {value = "F", type = "f64", default = 10.0, models = ["qwen4exp", "deepseek41"]}
 expert-profile-save-every.help_in = "expert-profile-save"
 expert-profile-save-every.doc = {type = "minutes", default = "10 (`0` = on exit only)", text = "Minimum minutes between saves. A periodic save waits for the last active request to finish. Zero saves on exit only."}
 expert-cache.flag = {value = "N|auto", type = "custom", default = 0}
@@ -394,9 +394,9 @@ adapt-every.doc = {type = "windows", default = "1 on a server, 4 with `gpu-mode 
 adapt-decay.flag = {value = "F", type = "f64", default = 0.7, models = ["qwen4exp"]}
 adapt-decay.help = "factor the routing counts are multiplied by after each round (default\n0.85 on a server with or without the peer tier, 0.7 with the layers\nsplit over GPUs and outside --serve); lower forgets sooner"
 adapt-decay.doc = {type = "number", default = "0.85 (0.7 with `gpu-mode split`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md)"}
-prefill-cpu-share.flag = {value = "F", type = "f64", default = 0.6, models = ["qwen4exp"]}
-prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default\n0.6; 0 = the GPU streams them all).  Fixed, so the output is the same\nfrom run to run; a weaker CPU may prefer a lower value"
-prefill-cpu-share.doc = {type = "0 to 1", default = "0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run."}
+prefill-cpu-share.flag = {value = "F", type = "f64", default = -1.0, models = ["qwen4exp"]}
+prefill-cpu-share.help = "share of the streamed prompt experts the CPU computes, 0 to 1 (default:\nfrom the CPU's cores and the PCIe link, 0.6 at most; 0 = the GPU streams\nthem all).  Deterministic per machine, so the output is the same run to run"
+prefill-cpu-share.doc = {type = "0 to 1", default = "from the CPU's cores and the PCIe link, at most 0.6", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Share of streamed prompt experts the CPU computes. From the CPU's cores and the PCIe link, at most 0.6 (deterministic per machine), so output is the same run to run."}
 adapt-swaps.flag = {value = "N", type = "int", default = 96, models = ["qwen4exp"]}
 adapt-swaps.help = "most experts a round swaps into the main GPU (default {default}; 0 = off). On a\nserver without a layer split, a round after one that found twice as many\nmisses swaps four times as many, and the RAM copy keeps 4 N free places"
 adapt-swaps.doc = {type = "integer", default = "96 (`0` = off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md)"}

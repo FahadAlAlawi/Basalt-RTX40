@@ -162,3 +162,22 @@ class StopMatcher:
     def flush(self) -> str:
         held, self.held = self.held, ""
         return held
+
+
+def prefix_length(prompt: str, previous: str) -> int:
+    """Find the shared prefix, ignoring short incidental matches."""
+    if prompt == previous:
+        return len(prompt)
+    low, high = 32, min(len(prompt), len(previous))
+    if high < low or not previous.startswith(prompt[:low]):
+        return 0
+    while low < high:
+        middle = (low + high + 1) // 2
+        if previous.startswith(prompt[:middle]):
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+def gib(mib: int) -> str:
+    return f"{mib / 1024:.1f} GiB"

@@ -43,6 +43,7 @@ from serve.session_dates import SessionDates
 from serve.service_sleep import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 from serve.util.console import tagged
+from serve.util.text import gib, prefix_length
 
 WAITING, GRANTED, FAILED, LEFT = "waiting", "granted", "failed", "left"
 PARK_BUSY_WAIT_S = 3.0      # a model's last request may still be closing its books when its turn ends
@@ -52,26 +53,6 @@ GUARD_BEAT_S = 2.0          # how often the RAM floor is checked while models ar
 POOL_SESSION_LIMIT = 1024
 POOL_PREFIX_LIMIT = 16
 POOL_PREFIX_CHARS = 4096
-
-
-def prefix_length(prompt: str, previous: str) -> int:
-    """Find the shared prefix, ignoring short incidental matches."""
-    if prompt == previous:
-        return len(prompt)
-    low, high = 32, min(len(prompt), len(previous))
-    if high < low or not previous.startswith(prompt[:low]):
-        return 0
-    while low < high:
-        middle = (low + high + 1) // 2
-        if previous.startswith(prompt[:middle]):
-            low = middle
-        else:
-            high = middle - 1
-    return low
-
-
-def gib(mib: int) -> str:
-    return f"{mib / 1024:.1f} GiB"
 
 
 class Turn:
@@ -659,22 +640,25 @@ class Router(RouterStatus):
     def clear_cache(self) -> dict:
         """POST /v1/cache/clear: every loaded model's engine empties its conversation cache. The totals are over the
         models that answered; `models` has each one's figures, or the reason it did not answer."""
-        active = self.shown()
-        with self.cv:
-            others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
+        # During a swap the status routes show the incoming model, which may not be loaded yet.
+        others = self.loaded_models()
+        active = others.pop() if others else self.shown()
         rows, totals = [], {"conversations": 0, "ram_mib": 0, "disk_conversations": 0, "disk_mib": 0}
+        primary_error = None
         for svc in (active, *others):
             for r in self.replicas_for(svc):
                 try:
                     got = r.clear_cache()
                 except (ValueError, EngineDied, TimeoutError) as e:
                     if r is active and not others:
-                        raise
+                        primary_error = e   # An idle primary can be unloaded while another replica still serves.
                     rows.append({"model": r.model, "status": "error", "error": str(e)})
                     continue
                 rows.append({"model": r.model, "status": "ok", **got})
                 for k in totals:
                     totals[k] += int(got.get(k) or 0)
+        if primary_error is not None and all(row["status"] == "error" for row in rows):
+            raise primary_error
         return {"status": "ok", **totals, "models": rows}
 
     def start_telemetry(self) -> None:

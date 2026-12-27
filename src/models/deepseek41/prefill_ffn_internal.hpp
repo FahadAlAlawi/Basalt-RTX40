@@ -51,7 +51,6 @@ namespace basalt::models::deepseek41 {
 namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
-constexpr int kReadThreads = 8;     // concurrent blob reads
 constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
@@ -64,7 +63,8 @@ struct CpuRows {
 
     void add(const Geometry& g, const PromptHost& host, const uint8_t* blob, const std::vector<int32_t>& pairs,
              std::vector<int32_t>& tok_row);
-    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool);
+    void run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt, kernels::cpu::ExpertPool& pool,
+             bool parallel_quant = false);
 };
 
 struct alignas(32) StqFusedPlan {
@@ -110,7 +110,7 @@ using namespace prefill_ffn_detail;
 class PrefillFfnImpl final : public PrefillFfn {
 public:
     PrefillFfnImpl(const DsModel& m, LayerOps& ops, int cap, int card)
-        : m_(m), g_(m.geo()), ops_(ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
+        : m_(m), g_(m.geo()), ops_(&ops), cap_(cap), device_(m.card_device(card)), tier_lo_(m.tier_lo(card)) {}
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
@@ -123,6 +123,8 @@ public:
     void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) override;
     void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) override;
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
+    void detach() override;
+    bool rebind(LayerOps& ops, std::string& err) override;
 private:
     friend struct PromptShared;   // adapter_parity.cpp
     // prefill_ffn_stq.cpp
@@ -131,6 +133,7 @@ private:
 
     struct Share {
         CpuRows cpu;
+        bool cpu_err = false;
         int64_t cpu_at = 0;                      // the CPU rows' first row in the layer's rows
         bool peer = false;                       // the second card took a share
         const float* peer_acc = nullptr;         // non-null when PeerShare reduced into [T, n_embd] on main
@@ -179,6 +182,8 @@ private:
     void prepare_peer(int il);
     int peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                    int tokens = 0, bool use_lead = false) const;
+    bool ensure_cpu_rates(int il, prefillp::CpuPrefillRates& out);
+    bool wait_cpu_rows(std::string& err);
     bool plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                     std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err,
                     void* input_ready_event = nullptr);
@@ -191,7 +196,7 @@ private:
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
-    void stop_prefetch();
+    cudaError_t stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
     bool stage_next(int il, std::string& err);
@@ -217,7 +222,7 @@ private:
 
     const DsModel& m_;
     const Geometry& g_;
-    LayerOps& ops_;
+    LayerOps* ops_ = nullptr;
     core::ExpertTier* tier_ = nullptr;
     bool tier_tried_ = false;
     prefill::PeerShare* split_share_ = nullptr;
@@ -272,6 +277,8 @@ private:
     float *gu_ = nullptr, *rows_ = nullptr;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
+    cudaEvent_t cpu_hrows_done_ev_ = nullptr;
+    bool cpu_hrows_pending_ = false;
     cudaEvent_t h_done_[2] = {nullptr, nullptr};
     basalt::prefill::mmq::Context ctx_;
     bool has_stq_ = false, all_stq_ = false;
@@ -288,6 +295,22 @@ private:
     // Only the STQ path uses these banks. A bank is writable after the last H2D
     // from it, independently of the two device stages consumed by the kernels.
     core::FileReads stq_reads_;
+    // The other packs' experts that neither a card nor the RAM tier holds.
+    core::FileReads blob_reads_;
+    bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
+    // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
+    struct LayerFiles {
+        std::vector<int> experts;
+        size_t first = 0, end = 0, next = 0;   // the ones being read, and the next one a launch takes
+    };
+    LayerFiles files_;
+    uint8_t* file_at_ = nullptr;                           // the first ring place
+    std::vector<core::FileReads::ReadState> file_ready_;   // [ring place]
+    cudaEvent_t ring_free_ = nullptr;                      // the last copy out of the ring
+    bool in_file(int tl, int e) const;
+    prefillp::FileSpan file_place(int tl, int e) const;
+    bool start_files(int tl, std::string& err);
+    const uint8_t* take_file(int tl, int e, std::string& err);
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
     std::vector<const uint8_t*> primed_;

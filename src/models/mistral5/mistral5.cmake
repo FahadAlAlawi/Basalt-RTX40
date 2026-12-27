@@ -8,7 +8,7 @@ target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
-add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
+add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp src/models/mistral5/model_sessions.cpp
   src/models/mistral5/model_tp2.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_part.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_tp2.cpp src/models/mistral5/session_tp2_draft.cpp
@@ -81,9 +81,17 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_vision_tp2_test PRIVATE warnings)
   basalt_embed_manifest(mistral5_vision_tp2_test)
   basalt_cpu_test(NAME mistral5_vision_tp2_test COMMAND mistral5_vision_tp2_test)
+  add_executable(mistral5_idle_kv_recycle_test src/models/mistral5/idle_kv_recycle_test.cpp)
+  target_include_directories(mistral5_idle_kv_recycle_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mistral5_idle_kv_recycle_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_idle_kv_recycle_test)
+  basalt_cpu_test(NAME mistral5_idle_kv_recycle_test COMMAND mistral5_idle_kv_recycle_test)
   add_executable(mistral5_residency_test src/models/mistral5/residency_test.cpp)
   target_include_directories(mistral5_residency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_residency_test COMMAND mistral5_residency_test)
+  add_executable(mistral5_draft_batch_collect_test src/models/mistral5/draft_batch_collect_test.cpp)
+  target_include_directories(mistral5_draft_batch_collect_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME mistral5_draft_batch_collect_test COMMAND mistral5_draft_batch_collect_test)
   add_executable(mistral5_experts_learn_test src/models/mistral5/experts_learn_test.cpp)
   target_include_directories(mistral5_experts_learn_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(mistral5_experts_learn_test PRIVATE warnings)
@@ -94,6 +102,11 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_peer_graph_cache_test PRIVATE warnings)
   basalt_embed_manifest(mistral5_peer_graph_cache_test)
   basalt_cpu_test(NAME mistral5_peer_graph_cache_test COMMAND mistral5_peer_graph_cache_test)
+  add_executable(mistral5_capture_or_direct_test src/models/mistral5/capture_or_direct_test.cpp)
+  target_include_directories(mistral5_capture_or_direct_test PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mistral5_capture_or_direct_test PRIVATE warnings)
+  basalt_embed_manifest(mistral5_capture_or_direct_test)
+  basalt_cpu_test(NAME mistral5_capture_or_direct_test COMMAND mistral5_capture_or_direct_test)
   add_executable(mistral5_prompt_peer_ping_test src/models/mistral5/prompt_peer_ping_test.cpp)
   target_include_directories(mistral5_prompt_peer_ping_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(mistral5_prompt_peer_ping_test PRIVATE warnings)

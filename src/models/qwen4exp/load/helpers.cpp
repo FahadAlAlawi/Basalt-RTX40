@@ -4,6 +4,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace basalt::models::qwen4exp::generate {
 
 // A start-ending failure: one `basalt error:` line, which the server shows as the reason.  Returns the exit code.
@@ -100,6 +103,16 @@ double pcie_frac_for_gbps(double gbps, double base) {
 int adapt_swaps_for_gbps(double gbps, int base, int floor) {
     if (gbps <= 0.0 || gbps >= 50.0) return base;
     return std::max(floor, (int) std::lround((double) base * gbps / 50.0));
+}
+
+// The CPU's share of a prompt's streamed experts, for a pool of `workers` and a link measured at `gbps`: the pool and the link
+// finish together.  Fifteen AVX-512 workers (a 16-core Ryzen 9 7950X, DDR5) read them best at 0.65 beside a PCIe 4.0 x16 card, seven at
+// 0.5 and five at 0.45; an AVX2 worker does about 0.6 of one's work.  The link counts by its class and the share goes in steps of
+// 0.05, so a machine's prompts are read the same way in every run.  Capped at 0.6, the fork's fixed default.
+double prefill_cpu_share_for(int workers, bool avx512, double gbps) {
+    const double pool = std::max(workers, 1) * (avx512 ? 1.0 : 0.6);
+    const double link = gbps <= 0.0 || gbps >= 18.0 ? 6.5 : gbps >= 9.0 ? 3.25 : 1.6;
+    return std::clamp(std::round(pool / (pool + link) * 20.0) / 20.0, 0.2, 0.6);
 }
 
 // The chunk size from which one card streams every expert, for a link measured at `gbps`.  Streaming them all costs

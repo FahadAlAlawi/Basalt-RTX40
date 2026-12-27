@@ -103,6 +103,7 @@ WIDTH_OK = {
     "include/basalt/prefill/moe_mmq.hpp": "the Q2_0 blob layout of that format's instance",
     "include/basalt/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",
     "src/kernels/cpu/kq_avx2.cpp": "a loop bound in a comment",
+    "include/basalt/prefill/f16_gemm.hpp": "a measured benchmark shape in a comment, not a constant",
 }
 hits = []
 for f in tracked:
