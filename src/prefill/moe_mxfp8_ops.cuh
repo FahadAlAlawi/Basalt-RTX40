@@ -41,34 +41,6 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
-#else
-// Four E2M1 codes (one a byte, low nibble) as two FP16 pairs of half their values, exactly.
-__device__ __forceinline__ void e2m1x4_half2(uint32_t x, uint32_t& lo, uint32_t& hi) {
-    const uint32_t m = x & 0x07070707u;
-    const uint32_t sel = (m & 0x7u) | ((m >> 4) & 0x70u) | ((m >> 8) & 0x700u) | ((m >> 12) & 0x7000u);
-    const uint32_t h = __byte_perm(0x3A383400u, 0x42403E3Cu, sel) | ((x & 0x08080808u) << 4);   // the FP16s' high bytes
-    lo = __byte_perm(h, 0u, 0x1404);
-    hi = __byte_perm(h, 0u, 0x3424);
-}
-
-/// d += a b on mma.m16n8k16 with FP16 operands and FP16 sums, two values a register: FP32 sums can run at half its rate.
-__device__ __forceinline__ void mma_f16_acc(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
-                 : "+r"(d[0]), "+r"(d[1])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#endif
-}
-
-/// Scale byte KS of `w` (UE8M0, 2^(u - 127)) as a float: its bits moved into the exponent, without a branch. 0 is
-/// 2^-127, the NaN byte 0xFF is 0.
-template <int KS>
-__device__ __forceinline__ float ue8m0_at(unsigned w) {
-    unsigned e;
-    if constexpr (KS == 3) e = (w >> 1) & 0x7F800000u;
-    else e = (w << (23 - 8 * KS)) & 0x7F800000u;
-    return __uint_as_float(e == 0x7F800000u ? 0u : max(e, 0x00400000u));
-}
 #endif
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -115,15 +87,14 @@ __device__ __forceinline__ float gelu_tanh(float g) {
 __device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols, int g, int lane, uint8_t* __restrict__ codes,
                                               uint8_t* __restrict__ scales) {
     const int col = (g << 7) + (lane << 2);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float amax = fmaxf(fmaxf(code_abs(v.x), code_abs(v.y)), fmaxf(code_abs(v.z), code_abs(v.w)));
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
 
     float inv;
     const uint8_t sb = block_scale(amax, inv);
 
-    const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
-    const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t p0 = code2(v.x * inv, v.y * inv), p1 = code2(v.z * inv, v.w * inv);
     *reinterpret_cast<uint32_t*>(codes + r * cols + col) = (uint32_t) p0 | ((uint32_t) p1 << 16);
 
     const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);

@@ -4,7 +4,8 @@
 // addresses from write_table, gate/up gathering tokens:
 //
 //   - quantize_tokens: every code and scale is the CPU's rounding (UE8M0 bringing the block's largest magnitude within
-//     448, E4M3 to nearest, ties to even).
+//     the largest code: 448 with E4M3 to nearest ties-to-even on the block-scaled FP8 tensor cores, or 127 with int8
+//     codes below compute capability 10.0, where the products run on the int8 ones).
 //   - gate/up + SwiGLU into FP32 H: against double on the kernel's own activation planes.
 //   - quantize_range: the flush's rows of H are the CPU's rounding of the kernel's H; rows outside it untouched.
 //   - down into FP32 Dm rows: against double on the kernel's H planes; rows outside the flush untouched.
@@ -12,6 +13,7 @@
 //   - --bench: a chunk of 8192 tokens x 8 over 256 experts in two batches of 128, TOP/s.
 // Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/core/cuda_cc.hpp"
 
 #include <cuda_runtime.h>
 
@@ -42,6 +44,18 @@ double e4m3(uint8_t b) {
     return (b & 0x80) ? -v : v;
 }
 double ue8m0(uint8_t u) { return std::ldexp(1.0, (int) u - 127); }
+// Below compute capability 10.0 the products run on the int8 tensor cores (src/prefill/mx_i8.cuh): activation planes hold int8
+// codes, and an MXFP8 weight's E4M3 value is rounded once to an int8 code kE4m3Step apart.
+#if BASALT_CUDA_CC >= 100
+constexpr float kCodeMax = 448.0f;
+double act_code(uint8_t b) { return e4m3(b); }
+double w_code(uint8_t b) { return e4m3(b); }
+#else
+constexpr float kCodeMax = 127.0f;
+constexpr float kE4m3Step = 0.283447265625f;   // an FP16 number: 448 of it is 126.98
+double act_code(uint8_t b) { return (double) (int8_t) b; }
+double w_code(uint8_t b) { return std::nearbyint(e4m3(b) * kE4m3Step) / kE4m3Step; }
+#endif
 
 // the CPU's MXFP8 rounding of one 32-value block: (scale byte, codes)
 void quant_block(const float* x, uint8_t& sb, uint8_t* q) {
@@ -50,7 +64,7 @@ void quant_block(const float* x, uint8_t& sb, uint8_t* q) {
     sb = 0;
     float inv = 0.0f;
     if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
+        const float ratio = amax * (1.0f / kCodeMax);
         uint32_t bits;
         std::memcpy(&bits, &ratio, 4);
         int e = (int) ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0 ? 1 : 0);
@@ -60,8 +74,9 @@ void quant_block(const float* x, uint8_t& sb, uint8_t* q) {
         std::memcpy(&inv, &ib, 4);
     }
     for (int i = 0; i < 32; ++i) {
-        // to nearest in magnitude, ties to the even code, the sign kept (a value rounding to zero is a signed zero)
         const float v = x[i] * inv;
+#if BASALT_CUDA_CC >= 100
+        // to nearest in magnitude, ties to the even code, the sign kept (a value rounding to zero is a signed zero)
         const double a = std::fabs((double) v);
         int best = 0;
         double bd = 1e30;
@@ -71,6 +86,12 @@ void quant_block(const float* x, uint8_t& sb, uint8_t* q) {
         }
         if (a > 448.0) best = 0x7E;   // saturating
         q[i] = (uint8_t) (best | (std::signbit(v) ? 0x80 : 0));
+#else
+        // the low byte of 1.5 * 2^23 + v: rint, half to even (the kernel's code2)
+        float r = std::nearbyint(v);
+        r = std::max(-127.0f, std::min(127.0f, r));
+        q[i] = (uint8_t) (int8_t) (int) r;
+#endif
     }
 }
 
@@ -94,7 +115,7 @@ double dot(const uint8_t* ac, const uint8_t* as, const uint8_t* w, int cols, dou
         for (int sb = 0; sb < 4; ++sb) {
             double part = 0.0, part_mag = 0.0;
             for (int k = 0; k < 32; ++k) {
-                const double t = e4m3(ac[b * 128 + sb * 32 + k]) * e4m3(w[b * 132 + 4 + sb * 32 + k]);
+                const double t = act_code(ac[b * 128 + sb * 32 + k]) * w_code(w[b * 132 + 4 + sb * 32 + k]);
                 part += t;
                 part_mag += std::fabs(t);
             }

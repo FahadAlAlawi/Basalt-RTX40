@@ -2,8 +2,8 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 
-#include "basalt/kernels/mma_e4m3.cuh"
 #include "../kernels/cuda/mx_mma.cuh"
+#include "mx_i8.cuh"
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -39,11 +39,13 @@ constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
 constexpr int kB4RowStride = 80;                         // 16B-aligned staging including up to 12B before a row
 constexpr int kB4CmRowStride = 76;                       // column-major weights' tile row: 4 scales, 64 B of codes, 8 B pad
 constexpr int kB4Stage = kBR * kB4RowStride;             // holds kBR * kB4CmRowStride too
-constexpr int kTileTokensW4 = 48;
+// 96 tokens a block, two of them an SM; below sm_100 192, one an SM: the unpacking of a weight then serves twice the int8 products, and a
+// block computes only the token steps its expert fills (row0 in gemm_kernel).
+constexpr int kTileTokensW4 = BASALT_CUDA_CC < 100 ? 96 : 48;
 constexpr int kBlockTilesW4 = 2;
-constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 96 tokens per CTA
+constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;
 static_assert(kBT == kBlockTokens, "non-W4 block tokens must match the header's kBlockTokens");
-static_assert(kBT4 == kBlockTokensW4, "W4 block tokens must match the header's kBlockTokensW4");
+static_assert(kBT4 % kBlockTokensW4 == 0, "the header's kBlockTokensW4 must bound the W4 blocks (max_blocks_w4)");
 constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
 constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
@@ -195,13 +197,13 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 }
 
 template <bool GATHER, bool SWIGLU, bool W4, bool CM = false, bool Sectors = false>
-__global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
+__global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
     static_assert(!CM || (W4 && !SWIGLU), "column-major weights: MXFP4, the plain product");
     constexpr int BT = W4 ? kBT4 : kBT;
     constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
     constexpr int BlockTiles = W4 ? kBlockTilesW4 : kBlockTiles;
     constexpr int MT = Tile / 16;
-    static_assert(!W4 || (MT >= 1 && MT <= 3), "W4 LiveMT dispatch covers 1..3 16-token steps per tile");
+    static_assert(!W4 || (MT >= 1 && MT <= (BASALT_CUDA_CC < 100 ? 6 : 3)), "W4 LiveMT dispatch covers a tile's 16-token steps");
     constexpr int ACodeBytes = W4 ? kACodeBytes4 : kACodeBytes;
     constexpr int AStage = W4 ? kAStage4 : kAStage;
     constexpr int NS = W4 ? kNS4 : kNS;
@@ -241,7 +243,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int warp_m = warp >> 2, warp_n = warp & 3;   // 2 token tiles x 4 row quarters
-    const bool live = warp_m < ntiles;
+    // A warp's groups of 16 tokens. MXFP4 blocks below sm_100 deal them out in turn, so a block an expert fills in part ends sooner.
+    constexpr bool kDealt = W4 && BASALT_CUDA_CC < 100;
+    const auto row0 = [&](int mt) { return kDealt ? (mt * BlockTiles + warp_m) * 16 : warp_m * Tile + mt * 16; };
+    const bool live = kDealt ? first + warp_m * 16 < cnt : warp_m < ntiles;
     const int group = lane >> 2, tig = lane & 3;
     const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
     const int a_col = ((lane >> 4) & 1) * 16;
@@ -254,7 +259,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
     for (int mt = 0; mt < MT; ++mt) {
         mt_live[mt] = true;
-        if constexpr (W4) mt_live[mt] = first + warp_m * Tile + mt * 16 < cnt;
+        if constexpr (W4) mt_live[mt] = first + row0(mt) < cnt;
     }
     unsigned b_base_mod16[4];
 #pragma unroll
@@ -397,13 +402,6 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 compute.template operator()<MT>();
             }
 #else
-            unsigned sfa_lo[MT], sfa_hi[MT];
-#pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                sfa_lo[mt] = asc[warp_m * Tile + mt * 16 + group];
-                sfa_hi[mt] = asc[warp_m * Tile + mt * 16 + group + 8];
-            }
-
             unsigned sfb0[4], sfb1[4];
             const uint8_t* bp[4];
             const unsigned kt_pad = (unsigned) (kt * (W4 ? kB4Row : kBlockBytes));
@@ -417,13 +415,12 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
                     v = (unsigned) scales[0] | ((unsigned) scales[32] << 8) | ((unsigned) scales[64] << 16) |
                         ((unsigned) scales[96] << 24);
-                    // 0xFF stays 0xFF here: ue8m0_at reads it as a literal 0.0f scale (zero block). Masking it to
-                    // 0x00 would turn it into 2^-127 and leak a non-zero product with large activations.
+                    v &= ~__vcmpeq4(v, 0xffffffffu);
                 } else if constexpr (CM) {   // the row's four scales, then its four blocks' 16 bytes of pairs
                     const uint8_t* p = bs + sr * kB4CmRowStride;
                     bp[r] = p + 4;
                     v = *reinterpret_cast<const uint32_t*>(p);
-                    // (see Sectors: leave a 0xFF scale for ue8m0_at to read as 0.0f)
+                    v &= ~__vcmpeq4(v, 0xffffffffu);
                 } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51 (padded to 16B stride kB4RowStride)
                     const uint8_t* p = bs + sr * kB4RowStride + pad;
                     bp[r] = p;
@@ -434,97 +431,72 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     bp[r] = p + 4;
                     v = *reinterpret_cast<const uint32_t*>(p);
                 }
-                const unsigned sfb_raw = v;
+                const unsigned sfb_raw = CM || Sectors ? v : i8::weight_word(v);   // (theirs are clean above)
                 sfb0[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig) * 4);
                 sfb1[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig + 1) * 4);
             }
 
+            const auto compute = [&]<int LiveMT>() {
+            unsigned sfa_lo[LiveMT], sfa_hi[LiveMT];
+#pragma unroll
+            for (int mt = 0; mt < LiveMT; ++mt) {
+                sfa_lo[mt] = asc[row0(mt) + group];
+                sfa_hi[mt] = asc[row0(mt) + group + 8];
+            }
             auto step = [&]<int KS>() {
-                unsigned af[MT][4];
+                unsigned af[LiveMT][4];
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt)
+                for (int mt = 0; mt < LiveMT; ++mt)
                     ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                          smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
-                float fa0[MT], fa1[MT];
-                [[maybe_unused]] uint32_t ah[MT][2][4];
-                // MXFP4 weights: each 32 inputs sum in FP16 with the weights halved, so that no sum overflows (at most
-                // 32 x 448 x 3 = 43,008). The activation scale takes the factor of 2: block_scale's is at most 2^120.
-                constexpr float kUnhalve = W4 ? 2.0f : 1.0f;
+                          smem_addr(as + swa(row0(mt) + a_row, KS * 32 + a_col)));
+                float fa0[LiveMT], fa1[LiveMT];
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-                    fa0[mt] = kUnhalve * ue8m0_at<KS>(sfa_lo[mt]);
-                    fa1[mt] = kUnhalve * ue8m0_at<KS>(sfa_hi[mt]);
-                    if constexpr (W4) {
-#pragma unroll
-                        for (int k = 0; k < 2; ++k) {
-                            const uint32_t lo = af[mt][2 * k], hi = af[mt][2 * k + 1];
-                            ah[mt][k][0] = kernels::mxmma::e4m3x2_half2(lo);
-                            ah[mt][k][1] = kernels::mxmma::e4m3x2_half2(hi);
-                            ah[mt][k][2] = kernels::mxmma::e4m3x2_half2(lo >> 16);
-                            ah[mt][k][3] = kernels::mxmma::e4m3x2_half2(hi >> 16);
-                        }
-                    }
-                }
+                for (int mt = 0; mt < LiveMT; ++mt) fa0[mt] = i8::scale_at<KS>(sfa_lo[mt]), fa1[mt] = i8::scale_at<KS>(sfa_hi[mt]);
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     unsigned b0, b1;
-                    [[maybe_unused]] uint32_t bh[2][2];
                     if constexpr (Sectors) {
                         const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + 512 * KS);
                         const int perm = r & 1 ? 0x7632 : 0x5410;
                         const uint32_t x = __byte_perm(w[0], w[32], perm);
                         const uint32_t y = __byte_perm(w[64], w[96], perm);
                         const unsigned shift = r < 2 ? 0 : 4;
-                        b0 = (x >> shift) & 0x0F0F0F0Fu;
-                        b1 = (y >> shift) & 0x0F0F0F0Fu;
+                        // four codes of each word are this step's: x's in the low nibbles, y's in the high ones
+                        i8::e2m1x8(((x >> shift) & 0x0F0F0F0Fu) | (((y >> shift) & 0x0F0F0F0Fu) << 4), b0, b1);
                     } else if constexpr (CM) {   // bytes 4t..4t+3 of block KS's pairs, word-aligned in the tile
                         const uint32_t x = *reinterpret_cast<const uint32_t*>(bp[r] + KS * 16 + 4 * tig);
-                        b0 = x & 0x0F0F0F0Fu;
-                        b1 = (x >> 4) & 0x0F0F0F0Fu;
-                    } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (byte-safe load for any pad)
-                        const uint8_t* q = bp[r] + KS * kB4Block + 1 + 4 * tig;
-                        const uint32_t x = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
-                        b0 = x & 0x0F0F0F0Fu;
-                        b1 = (x >> 4) & 0x0F0F0F0Fu;
+                        i8::e2m1x8(x, b0, b1);
+                    } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
+                        constexpr int kOff = (KS * kB4Block + 1) & 3;
+                        const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
+                        const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
+                        i8::e2m1x8(x, b0, b1);
                     } else {
                         const uint8_t* q = bp[r] + KS * 32;
-                        b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
-                        b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                        b0 = i8::e4m3x4(*reinterpret_cast<const uint32_t*>(q + 4 * tig));
+                        b1 = i8::e4m3x4(*reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig));
                     }
-                    if constexpr (W4) {
-                        e2m1x4_half2(b0, bh[0][0], bh[0][1]);
-                        e2m1x4_half2(b1, bh[1][0], bh[1][1]);
-                    }
-                    const float fb0 = ue8m0_at<KS>(sfb0[r]);
-                    const float fb1 = ue8m0_at<KS>(sfb1[r]);
+                    const float fb0 = i8::scale_at<KS>(sfb0[r]), fb1 = i8::scale_at<KS>(sfb1[r]);
 #pragma unroll
-                    for (int mt = 0; mt < MT; ++mt) {
-                        float d[4] = {};
-                        if constexpr (W4) {
-                            uint32_t h[2] = {};
-                            mma_f16_acc(h, ah[mt][0], bh[0][0], bh[0][1]);
-                            mma_f16_acc(h, ah[mt][1], bh[1][0], bh[1][1]);
-                            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
-                            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
-                            d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
-                        } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                            // the exact f16 widen for MXFP8 weights: the native e4m3 mma drops low accumulator
-                            // bits and fails this fork's MXFP8 accuracy bound (moe_mxfp8_test down product)
-                            kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
-#endif
-                        }
-                        acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
-                        acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
-                        acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);
-                        acc[mt][r][3] = fmaf(d[3], fa1[mt] * fb1, acc[mt][r][3]);
-                    }
+                    for (int mt = 0; mt < LiveMT; ++mt) i8::step(acc[mt][r], af[mt], b0, b1, fa0[mt], fa1[mt], fb0, fb1);
                 }
             };
             step.template operator()<0>();
             step.template operator()<1>();
             step.template operator()<2>();
             step.template operator()<3>();
+            };
+            if constexpr (W4) {
+                static_assert(MT == 6);
+                if (mt_live[5]) compute.template operator()<6>();
+                else if (mt_live[4]) compute.template operator()<5>();
+                else if (mt_live[3]) compute.template operator()<4>();
+                else if (mt_live[2]) compute.template operator()<3>();
+                else if (mt_live[1]) compute.template operator()<2>();
+                else compute.template operator()<1>();
+            } else {
+                compute.template operator()<MT>();
+            }
 #endif
         }
         if constexpr (CM) {
@@ -533,8 +505,12 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     }
 
     if (!live) return;
+#if BASALT_CUDA_CC < 100   // what a code of the weights stands for
+    constexpr float kUnit = W4 ? i8::kE2m1Unit : i8::kE4m3Unit;
+#pragma unroll
+    for (int i = 0; i < MT * 16; ++i) acc[i >> 4][(i >> 2) & 3][i & 3] *= kUnit;
+#endif
 
-    const int base_m = warp_m * Tile + group;
     if constexpr (SWIGLU) {
         const bool scg = a.gate_softcap > 0.0f, scu = a.up_softcap > 0.0f;
         const float cg = a.gate_softcap, cu = a.up_softcap;
@@ -547,7 +523,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = row0(mt) + group + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
 #pragma unroll
@@ -589,7 +565,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = row0(mt) + group + h * 8;
                 const bool row_live = first + lr < cnt;
                 float v[8];
                 float amax = 0.0f;
@@ -599,7 +575,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     for (int e = 0; e < 2; ++e) {
                         const float c = fmaxf(cap * tanhf(acc[mt][r][2 * h + e] / cap), 0.0f);
                         v[2 * r + e] = c * c;
-                        amax = fmaxf(amax, v[2 * r + e]);
+                        amax = fmaxf(amax, code_abs(v[2 * r + e]));
                     }
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
@@ -610,8 +586,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
-                    *reinterpret_cast<uint16_t*>(row + r * 8) = (uint16_t) __nv_cvt_float2_to_fp8x2(
-                        make_float2(v[2 * r] * inv, v[2 * r + 1] * inv), __NV_SATFINITE, __NV_E4M3);
+                    *reinterpret_cast<uint16_t*>(row + r * 8) = code2(v[2 * r] * inv, v[2 * r + 1] * inv);
                 if (tig == 0) a.mx_scales[out_row * (F >> 5) + blk] = sb;
             }
         }
@@ -623,7 +598,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = row0(mt) + group + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t tok = (int64_t) a.dst_tok[brow0 + lr];
                 const int64_t wi = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
@@ -646,7 +621,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int lr = base_m + mt * 16 + h * 8;
+                const int lr = row0(mt) + group + h * 8;
                 if (first + lr >= cnt) continue;
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
 #pragma unroll
