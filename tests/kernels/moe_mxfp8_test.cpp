@@ -2,6 +2,7 @@
 // Mini expert shapes (E=2304, F=1152), the MXFP4-weight product (W4A8) against the same reference over its E2M1 codes,
 // and --bench TOP/s (the MXFP4 product at Mistral 5 Nano's expert shapes too). Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "../../src/kernels/cpu/sectors/planes.hpp"
 #define GGML_COMMON_DECL_CPP
 #include "basalt/ggml/ggml_common.h"
@@ -63,6 +64,15 @@ double e2m1_d(unsigned c) {
     static const double v[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
     return (c & 8) ? -v[c & 7] : v[c & 7];
 }
+// The MXFP4 product's error is taken against the sum it should have. Below sm_100 each 32 inputs sum in FP16, whose error
+// follows the size of the terms, so there it is taken against the sum of their magnitudes.
+#if BASALT_CUDA_CC >= 100
+constexpr double kW4Tol = 2e-5;
+double w4_rel(double err, double sum, double) { return err / std::max(1.0, std::abs(sum)); }
+#else
+constexpr double kW4Tol = 5e-4;   // two rounded FP16 sums can reach about 1e-3 at worst; 2.3e-4 seen here
+double w4_rel(double err, double, double mag) { return err / std::max(1e-30, mag); }
+#endif
 
 // Random MXFP4 rows: `rows` x `cols` (cols a multiple of 32) of block_mxfp4.
 void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
@@ -130,18 +140,22 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
+                double sum = 0.0, mag = 0.0;
                 for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
+                    double part = 0.0, amag = 0.0;
                     for (int k = 0; k < 32; ++k) {
                         const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(ha[(size_t) hids[i] * C + b * 32 + k]) * e2m1_d(c);
+                        const double t = e4m3_d(ha[(size_t) hids[i] * C + b * 32 + k]) * e2m1_d(c);
+                        part += t;
+                        amag += std::abs(t);
                     }
-                    sum += part * ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    const double sc = ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    sum += part * sc;
+                    mag += amag * sc;
                 }
                 const double got = hout[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst = INFINITY;
-                worst = std::max(worst, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+                worst = std::max(worst, w4_rel(std::abs(got - sum), sum, mag));
             }
     // one pair alone: the last expert's first row through a one-row plan
     const int last = n - 1;
@@ -238,22 +252,26 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
+                double sum = 0.0, mag = 0.0;
                 for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
+                    double part = 0.0, amag = 0.0;
                     for (int k = 0; k < 32; ++k) {
                         const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
+                        const double t = e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
+                        part += t;
+                        amag += std::abs(t);
                     }
-                    sum += part * ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    const double sc = ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    sum += part * sc;
+                    mag += amag * sc;
                 }
                 const double got = houtn[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst_n = INFINITY;
-                worst_n = std::max(worst_n, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+                worst_n = std::max(worst_n, w4_rel(std::abs(got - sum), sum, mag));
             }
     std::printf("moe_mxfp8 MXFP4 weights, non-GATHER: max_rel=%.3e\n", worst_n);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh, da_n}) cudaFree(q);
-    return worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
+    return worst < kW4Tol && worst_n < kW4Tol && same && relu2_ok ? 0 : 1;
 }
 
 // The resident down product must give the same bits as the ordinary W4 product
@@ -328,24 +346,28 @@ bool resident_down() {
     for (const int i : {0, 16, 17, rows - 2, rows - 1}) {
         const auto* plane = reinterpret_cast<const block_mxfp4*>(w.data() + (i >= bounds[1] ? sectors::kPlane : 0));
         for (int r = 0; r < R; ++r) {
-            double sum = 0.0;
+            double sum = 0.0, mag = 0.0;
             for (int b = 0; b < C / 32; ++b) {
                 const auto& block = plane[r * (C / 32) + b];
-                double part = 0.0;
+                double part = 0.0, amag = 0.0;
                 for (int k = 0; k < 32; ++k) {
                     const unsigned code = k < 16 ? block.qs[k] & 15 : block.qs[k - 16] >> 4;
-                    part += e4m3_d(a[i * C + b * 32 + k]) * e2m1_d(code);
+                    const double t = e4m3_d(a[i * C + b * 32 + k]) * e2m1_d(code);
+                    part += t;
+                    amag += std::abs(t);
                 }
-                sum += part * ue8m0_d(a[rows * C + i * (C / 32) + b]) * ue8m0_d(block.e);
+                const double sc = ue8m0_d(a[rows * C + i * (C / 32) + b]) * ue8m0_d(block.e);
+                sum += part * sc;
+                mag += amag * sc;
             }
             const double err = std::abs(got[i * R + r] - sum);
             abs_err = std::max(abs_err, err);
-            rel_err = std::max(rel_err, err / std::max(1.0, std::abs(sum)));
+            rel_err = std::max(rel_err, w4_rel(err, sum, mag));
         }
     }
     std::printf("moe_mxfp8 MXFP4 resident down: %s, CPU max_abs=%.3e max_rel=%.3e\n",
                 same ? "bitwise equal" : "FAILED", abs_err, rel_err);
-    return same && rel_err < 2e-5;
+    return same && rel_err < kW4Tol;
 }
 
 // Row-major MXFP4 rows [rows][cols / 32 blocks] into the column-major layout (Product::colmajor_w4): group cg at

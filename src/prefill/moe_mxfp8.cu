@@ -135,6 +135,10 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     constexpr int AStage = W4 ? kAStage4 : kAStage;
     constexpr int NS = W4 ? kNS4 : kNS;
     constexpr int BStage = W4 ? kB4Stage : kBStage;
+    const auto cp16 = [](void* dst, const void* src) {
+        if constexpr (W4 && BASALT_CUDA_CC < 100) cp_async16_line(dst, src);
+        else cp_async16(dst, src);
+    };
     uint8_t* as = smem + stage * AStage;
     uint8_t* bs = smem + NS * AStage + stage * BStage;
     const int n_rows = ntiles * Tile;
@@ -145,7 +149,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         if (i >= n_rows * 8) break;
         const int r = i >> 3, q = i & 7;
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
-        cp_async16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
+        cp16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
     }
     if ((int) threadIdx.x < n_rows) {
         const int r = threadIdx.x;
@@ -168,12 +172,12 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
                              + (i & 32) * 4 + (i & 16) * 16 + (i & 12) * 8 + (i & 1) * 16;
             // Consecutive 16-byte stores alternate between two 32-row tiles.
             // Swap 64-byte halves for the second tile to cover all 32 banks.
-            cp_async16(bs + (offset ^ ((i & 2) * 32)), src + 4096 + 1024 * b + 16 * (i & 63));
+            cp16(bs + (offset ^ ((i & 2) * 32)), src + 4096 + 1024 * b + 16 * (i & 63));
         }
         if (threadIdx.x < 32) {
             const int i = threadIdx.x, tile = i >> 3, ks = (i >> 1) & 3;
             const uint8_t* src = w_src + (2 * rb + (tile >> 1)) * 139264 + (ks & 1) * 69632;
-            cp_async16(bs + 8192 + 16 * i, src + 64 * (2 * kt + (ks >> 1)) + 32 * (tile & 1) + 16 * (i & 1));
+            cp16(bs + 8192 + 16 * i, src + 64 * (2 * kt + (ks >> 1)) + 32 * (tile & 1) + 16 * (i & 1));
         }
         return;
     }
@@ -186,7 +190,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes +
                              (size_t) kt * (W4 ? kB4Row : kBlockBytes);
         const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
-        cp_async16(bs + row * stride + part * 16, src_al + part * 16);
+        cp16(bs + row * stride + part * 16, src_al + part * 16);
     }
 }
 
@@ -442,46 +446,74 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
                           smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
                 float fa0[MT], fa1[MT];
+                [[maybe_unused]] uint32_t ah[MT][2][4];
+                // MXFP4 weights: each 32 inputs sum in FP16 with the weights halved, so that no sum overflows (at most
+                // 32 x 448 x 3 = 43,008). The activation scale takes the factor of 2: block_scale's is at most 2^120.
+                constexpr float kUnhalve = W4 ? 2.0f : 1.0f;
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
-                    fa0[mt] = ue8m0_at<KS>(sfa_lo[mt]);
-                    fa1[mt] = ue8m0_at<KS>(sfa_hi[mt]);
+                    fa0[mt] = kUnhalve * ue8m0_at<KS>(sfa_lo[mt]);
+                    fa1[mt] = kUnhalve * ue8m0_at<KS>(sfa_hi[mt]);
+                    if constexpr (W4) {
+#pragma unroll
+                        for (int k = 0; k < 2; ++k) {
+                            const uint32_t lo = af[mt][2 * k], hi = af[mt][2 * k + 1];
+                            ah[mt][k][0] = kernels::mxmma::e4m3x2_half2(lo);
+                            ah[mt][k][1] = kernels::mxmma::e4m3x2_half2(hi);
+                            ah[mt][k][2] = kernels::mxmma::e4m3x2_half2(lo >> 16);
+                            ah[mt][k][3] = kernels::mxmma::e4m3x2_half2(hi >> 16);
+                        }
+                    }
                 }
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     unsigned b0, b1;
+                    [[maybe_unused]] uint32_t bh[2][2];
                     if constexpr (Sectors) {
                         const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + 512 * KS);
                         const int perm = r & 1 ? 0x7632 : 0x5410;
                         const uint32_t x = __byte_perm(w[0], w[32], perm);
                         const uint32_t y = __byte_perm(w[64], w[96], perm);
                         const unsigned shift = r < 2 ? 0 : 4;
-                        b0 = e2m1_e4m3x4((x >> shift) & 0x0F0F0F0Fu);
-                        b1 = e2m1_e4m3x4((y >> shift) & 0x0F0F0F0Fu);
+                        b0 = (x >> shift) & 0x0F0F0F0Fu;
+                        b1 = (y >> shift) & 0x0F0F0F0Fu;
                     } else if constexpr (CM) {   // bytes 4t..4t+3 of block KS's pairs, word-aligned in the tile
                         const uint32_t x = *reinterpret_cast<const uint32_t*>(bp[r] + KS * 16 + 4 * tig);
-                        b0 = e2m1_e4m3x4(x & 0x0F0F0F0Fu);
-                        b1 = e2m1_e4m3x4((x >> 4) & 0x0F0F0F0Fu);
+                        b0 = x & 0x0F0F0F0Fu;
+                        b1 = (x >> 4) & 0x0F0F0F0Fu;
                     } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (byte-safe load for any pad)
                         const uint8_t* q = bp[r] + KS * kB4Block + 1 + 4 * tig;
                         const uint32_t x = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
-                        b0 = e2m1_e4m3x4(x & 0x0F0F0F0Fu);
-                        b1 = e2m1_e4m3x4((x >> 4) & 0x0F0F0F0Fu);
+                        b0 = x & 0x0F0F0F0Fu;
+                        b1 = (x >> 4) & 0x0F0F0F0Fu;
                     } else {
                         const uint8_t* q = bp[r] + KS * 32;
                         b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
                         b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                    }
+                    if constexpr (W4) {
+                        e2m1x4_half2(b0, bh[0][0], bh[0][1]);
+                        e2m1x4_half2(b1, bh[1][0], bh[1][1]);
                     }
                     const float fb0 = ue8m0_at<KS>(sfb0[r]);
                     const float fb1 = ue8m0_at<KS>(sfb1[r]);
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
                         float d[4] = {};
+                        if constexpr (W4) {
+                            uint32_t h[2] = {};
+                            mma_f16_acc(h, ah[mt][0], bh[0][0], bh[0][1]);
+                            mma_f16_acc(h, ah[mt][1], bh[1][0], bh[1][1]);
+                            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
+                            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
+                            d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
+                        } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                        // the exact f16 widen for both weight types: the native e4m3 mma drops low accumulator
-                        // bits and fails this fork's MXFP8 accuracy bound (moe_mxfp8_test down product)
-                        kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
+                            // the exact f16 widen for MXFP8 weights: the native e4m3 mma drops low accumulator
+                            // bits and fails this fork's MXFP8 accuracy bound (moe_mxfp8_test down product)
+                            kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
 #endif
+                        }
                         acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
                         acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
                         acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);

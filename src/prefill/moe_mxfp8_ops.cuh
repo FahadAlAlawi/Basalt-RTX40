@@ -11,6 +11,10 @@ __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
 }
+// The same with the hint that the rest of the 128-byte line is wanted too: by this stage, or for weight rows the next.
+__device__ __forceinline__ void cp_async16_line(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
@@ -38,11 +42,22 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
 #else
-// Four E2M1 codes (one a byte, low nibble) as four E4M3 codes: the same values.
-__device__ __forceinline__ uint32_t e2m1_e4m3x4(uint32_t x) {
+// Four E2M1 codes (one a byte, low nibble) as two FP16 pairs of half their values, exactly.
+__device__ __forceinline__ void e2m1x4_half2(uint32_t x, uint32_t& lo, uint32_t& hi) {
     const uint32_t m = x & 0x07070707u;
     const uint32_t sel = (m & 0x7u) | ((m >> 4) & 0x70u) | ((m >> 8) & 0x700u) | ((m >> 12) & 0x7000u);
-    return __byte_perm(0x3C383000u, 0x4C484440u, sel) | ((x & 0x08080808u) << 4);
+    const uint32_t h = __byte_perm(0x3A383400u, 0x42403E3Cu, sel) | ((x & 0x08080808u) << 4);   // the FP16s' high bytes
+    lo = __byte_perm(h, 0u, 0x1404);
+    hi = __byte_perm(h, 0u, 0x3424);
+}
+
+/// d += a b on mma.m16n8k16 with FP16 operands and FP16 sums, two values a register: FP32 sums can run at half its rate.
+__device__ __forceinline__ void mma_f16_acc(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 /// Scale byte KS of `w` (UE8M0, 2^(u - 127)) as a float: its bits moved into the exponent, without a branch. 0 is
