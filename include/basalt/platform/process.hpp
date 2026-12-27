@@ -110,6 +110,11 @@ int spawn_and_wait(const std::vector<std::string>& argv);
 /// the system ends it - about 5 s at most. The process then ends as it would have. Elsewhere the system cleans up after a signal.
 void on_console_end(void (*fn)());
 
+/// Windows: a process of this program's name that has ended, but whose memory the system is still taking back (it takes 40 GB of pinned RAM ten
+/// seconds and more), is waited for, `most_ms` at most, so that a start right after a close finds the PC's memory free. The time waited, 0
+/// where there was none; `before` runs once ahead of a wait. Elsewhere 0.
+int await_closing_twins(int most_ms, void (*before)());
+
 /// Gives `argv` this process's place. It does not return when it works. -1 with errno set when the program cannot
 /// be run, which is the caller's message. Linux replaces the process; Windows has no exec, so the child is run,
 /// waited on, and this process ends with the child's exit code - which is what makes a wrapper's exit status mean
