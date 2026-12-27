@@ -52,16 +52,16 @@ measured on an NVIDIA GeForce RTX 4080 16 GB.
 
 | Model / Pack | Prefill 32K (tok/s) | Decode: Conversation (tok/s) |
 |:-------------|--------------------:|-----------------------------:|
-| Swift-Qwen4-35B-A3B NVFP4 (int8 KV) | 14,813.7 | 270.7 |
-| [Qwen4-35B-A3B NVFP4](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-NVFP4.basalt) (int8 KV) | 14,839.9 | 211.5 |
-| Qwen4-35B-A3B GSQ-RCO-IQ3_S (int8 KV, MTP) | 11,154.2 | 288.4 |
-| [Qwen4-35B-A3B MXFP8](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-MXFP8.basalt) (int8 KV) | 12,137.3 | 155.6 |
-| [Inkling 2 Mini](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40/blob/main/Inkling-2-Mini-NVFP4-MX8.basalt) (fp8 KV) | 6,129.9 | 149.9 |
-| [Qwen3.8-Flash-Next UD IQ3_XXS](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40/blob/main/Qwen3.8-FN-UD-IQ3_XXS.basalt) (int8 KV) | 4,127.5 | 87.1 |
-| Swift Qwen3.8-Flash-Next IQ3_S (int8 KV) | 4,607.1 | 92.5 |
-| [Mistral 5 Nano Preview MXFP4](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40) (fp8 KV) | 6,355.7 | 87.6 |
-| [Muse Glimmer 1.5 30B IQ3_S](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) (nvfp4 KV, spec 8) | 1,843.2 | 59.9 |
-| [Gemma 4 26B A4B](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40/blob/main/Gemma-4-26B-A4B-it-NVFP4-F8.basalt) (fp8 KV) | 6,070.2 | 205.9 |
+| Swift-Qwen4-35B-A3B NVFP4 (int8 KV) | 15,373.9 | 273.5 |
+| [Qwen4-35B-A3B NVFP4](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-NVFP4.basalt) (int8 KV) | 15,328.0 | 268.7 |
+| Qwen4-35B-A3B GSQ-RCO-IQ3_S (int8 KV, MTP) | 11,107.7 | 272.0 |
+| [Qwen4-35B-A3B MXFP8](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-MXFP8.basalt) (int8 KV) | 12,069.4 | 197.6 |
+| [Inkling 2 Mini](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40/blob/main/Inkling-2-Mini-NVFP4-MX8.basalt) (fp8 KV) | 6,274.5 | 152.4 |
+| [Qwen3.8-Flash-Next UD IQ3_XXS](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40/blob/main/Qwen3.8-FN-UD-IQ3_XXS.basalt) (int8 KV) | 3,959.0 | 93.8 |
+| Swift Qwen3.8-Flash-Next IQ3_S (int8 KV) | 4,370.3 | 96.0 |
+| [Mistral 5 Nano Preview MXFP4](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40) (fp8 KV) | 6,393.3 | 86.7 |
+| [Muse Glimmer 1.5 30B IQ3_S](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) (nvfp4 KV, spec 8) | 1,820.2 | 60.3 |
+| [Gemma 4 26B A4B](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40/blob/main/Gemma-4-26B-A4B-it-NVFP4-F8.basalt) (fp8 KV) | 7,967.6 | 210.4 |
 
 <sub>Warm/steady-state top speeds using the latest release binaries on an RTX
 4080 16 GB; the cold startup pass is excluded. Results depend on the
@@ -78,12 +78,12 @@ lowest.
 
 | KV format | KV cache VRAM at 256K | Prefill 8K / 16K / 32K tok/s | Decode conv / struct / prose tok/s |
 |:----------|----------------------:|-----------------------------:|-----------------------------------:|
-| `fp16` | 5.29 GiB | 8,129 / 11,856 / 11,823 | 190.6 / 490.5 / 165.2 |
-| `int8` | 2.90 GiB | 8,152 / 12,049 / 12,017 | 203.3 / 514.7 / 164.0 |
-| `k8v5` | 2.60 GiB | 7,811 / 11,670 / 11,779 | 188.1 / 496.8 / 160.2 |
-| `k8v4` | 2.33 GiB | 7,947 / 12,032 / 12,124 | 199.3 / 491.5 / 159.2 |
-| `nvfp4` | 1.75 GiB | 7,968 / 12,014 / 12,142 | 201.1 / 515.1 / 159.4 |
-| `q4_0` | 1.75 GiB | 7,952 / 11,997 / 12,102 | 196.1 / 502.6 / 161.0 |
+| `fp16` | 5.29 GiB | 11,375 / 14,438 / 14,814 | 263.6 / 563.6 / 210.1 |
+| `int8` | 2.90 GiB | 11,461 / 14,936 / 15,328 | 280.7 / 589.3 / 217.1 |
+| `k8v5` | 2.60 GiB | 10,863 / 14,253 / 14,787 | 260.8 / 564.4 / 211.6 |
+| `k8v4` | 2.33 GiB | 11,136 / 14,520 / 15,434 | 247.7 / 567.5 / 221.2 |
+| `nvfp4` | 1.75 GiB | 11,364 / 14,660 / 15,528 | 274.1 / 587.3 / 219.6 |
+| `q4_0` | 1.75 GiB | 11,239 / 14,590 / 15,353 | 280.5 / 584.8 / 214.6 |
 
 ### Benchmark hardware
 
