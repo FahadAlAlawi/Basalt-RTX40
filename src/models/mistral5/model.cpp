@@ -4,6 +4,8 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/ablate.hpp"
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/mistral5/down_sparse.hpp"
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
@@ -596,6 +598,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 
     const GdpShape& gs = g.gdp;
     int n_gdp = 0, n_sdsa = 0;
+    const int by_cols = (int) core::exp_flag("down_cols", 1);   // 0: none, 1: the dense MLPs, 2: the experts' shared MLPs too
     std::array<float*, 40> bases{};
     std::array<int, 40> ranks{};
     if (!req.ablate.empty()) {
@@ -636,7 +639,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
         if (w.b.kind == Kind::Mlp) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(b, "ffn", reads, file, w.ffn, err) ||
-                !mx8(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) || !mx8(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+                !mx8(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) || !mx8(b + "ffn_down", E, g.n_ff, reads, file, w.down, err) ||
+                (by_cols > 0 && !down_cols(w.down, err)))
                 return fail(err);
             continue;
         }
@@ -656,7 +660,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
         if (w.b.moe >= 0) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(b, "ffn", reads, file, w.ffn, err) ||
-                !(w.moe.read = S("moe_read", kStreams)) || !moe(b, w.b.moe, reads, file, w.moe, err))
+                !(w.moe.read = S("moe_read", kStreams)) || !moe(b, w.b.moe, reads, file, w.moe, err) ||
+                (by_cols > 1 && !down_cols(w.moe.sh_down, err)))
                 return fail(err);
         }
     }
@@ -893,6 +898,21 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     return ok;
 }
 
+bool Mistral5Model::down_cols(Mx8& m, std::string& err) {
+    if (m.rows % kSparseTile || slots_ > 1) return true;
+    m.cols = static_cast<uint8_t*>(device_buf(down_sparse_bytes((int) m.K, (int) m.rows)));
+    if (!m.cols) err = "out of device memory for an MLP's output matrix by columns";
+    return m.cols != nullptr;
+}
+
+void Mistral5Model::pack_down_cols() {
+    const auto pack = [](const Mx8& m) {
+        if (m.cols) down_sparse_pack(m.w, (int) m.K, (int) m.rows, m.cols, nullptr);
+    };
+    for (const BlockWeights& b : blocks_[0]) pack(b.b.kind == Kind::Mlp ? b.down : b.moe.sh_down);
+    if (mtp_) pack(mtp_w_[0].moe.sh_down);
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tp2_) return attach_tp2(sessions);
     std::string err;
@@ -900,6 +920,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, decode_copies, err)))
         return {model::Status::Error, "mistral5: " + err};
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
+    pack_down_cols();
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
     // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of

@@ -19,6 +19,7 @@
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#include <tlhelp32.h>
 #include <fcntl.h>   // _O_BINARY, _O_WRONLY, _O_RDONLY
 #include <io.h>      // _open_osfhandle, _read, _write, _close
 #else
@@ -399,6 +400,42 @@ void child_terminate(Child& c) {
     if (c.handle != nullptr) (void) TerminateProcess((HANDLE) c.handle, 1);
 #else
     if (c.id > 0) (void) kill((pid_t) c.id, SIGTERM);
+#endif
+}
+
+int await_closing_twins(int most_ms, void (*before)()) {
+#if defined(_WIN32)
+    wchar_t self[MAX_PATH];
+    const DWORD len = GetModuleFileNameW(nullptr, self, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return 0;
+    const wchar_t* const slash = wcsrchr(self, L'\\');
+    const wchar_t* const name = slash ? slash + 1 : self;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto waited = [&] { return (int) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(); };
+    bool any = false;
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    PROCESSENTRY32W e{};
+    e.dwSize = sizeof e;
+    for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e)) {
+        if (_wcsicmp(e.szExeFile, name) != 0 || e.th32ProcessID == GetCurrentProcessId()) continue;
+        const HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, e.th32ProcessID);
+        if (h == nullptr) continue;
+        DWORD code = STILL_ACTIVE;   // a process that runs; one that ended has its code while its memory goes back
+        if (GetExitCodeProcess(h, &code) && code != STILL_ACTIVE && WaitForSingleObject(h, 0) == WAIT_TIMEOUT) {
+            if (!any && before) before();
+            any = true;
+            (void) WaitForSingleObject(h, (DWORD) std::max(0, most_ms - waited()));
+        }
+        CloseHandle(h);
+    }
+    CloseHandle(snap);
+    if (!any) return 0;
+    Sleep(300);   // the last of it
+    return waited();
+#else
+    (void) most_ms, (void) before;
+    return 0;
 #endif
 }
 

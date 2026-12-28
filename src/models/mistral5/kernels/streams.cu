@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <stdexcept>
 #include <string>
 
@@ -134,6 +135,112 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     }
 }
 
+// Below sm_90 a window's residual step runs over kSplit blocks a row (the same slices, blocks and sums in the same order, so
+// the same bits; the slices' sums through device memory: each block writes its own with the launch's number in the same word
+// and reads the others' until they carry it). A launch's blocks are few (kSplit a row, kSplitRows rows at most), so those
+// waiting never keep the rest off the card. Port of Basalt-4090 c092fbbe4, adapted to this fork's StepArgs/StreamRead.
+constexpr int kSplitRows = 32, kSplitSlots = 64;
+struct SplitSync {
+    uint2 sum[kSplit][2];   // a slice's sum for each read, and the number of the launch that wrote it, in one 64-bit store
+};
+__device__ SplitSync g_split[kSplitSlots][kSplitRows];   // a launch's slot: launches side by side take different ones
+
+template <int Width>
+__global__ void __launch_bounds__(kThreads) step_split_kernel(const StepArgs a, int slot) {
+    constexpr bool full = Width != 0;
+    constexpr int per = full ? Width / (kSplit * kThreads) : kPer;
+    __shared__ float2 part[kThreads / 32];
+    __shared__ float2 slice_sum[kSplit];
+    bk::pdl_wait();
+    const int r = blockIdx.y, slice = blockIdx.x;
+    const int W = full ? Width : a.width, n = W / kSplit, base = slice * n;
+    float wr[kStreams], ret[kStreams], f[2][kStreams];
+    if (a.write) {
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            wr[s] = 2.0f * sigmoidf(a.write[s]);
+            ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j)
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
+    float* x = a.streams + (size_t) r * kStreams * W;
+    SplitSync& sy = g_split[slot][r];
+    // a row's slices are launched together every time, so each slice's own number is the row's
+    const uint32_t tag = threadIdx.x < kSplit ? *(const volatile uint32_t*) &sy.sum[slice][0].y + 1 : 0;
+    float o[2][per], ss[2] = {0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < per; ++k) {
+        o[0][k] = o[1][k] = 0.f;
+        if (!full && threadIdx.x + k * kThreads >= n) continue;
+        const int i = base + threadIdx.x + k * kThreads;
+        float u = 0.f, v[kStreams];
+        if (a.write) {
+            u = a.update[(size_t) r * W + i];
+            if (a.update2) u += a.update2[(size_t) r * W + i];
+        }
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            float xs = x[(size_t) s * W + i];
+            if (a.write) {
+                xs = xs * ret[s] + u * wr[s];
+                x[(size_t) s * W + i] = xs;
+            }
+            v[s] = xs;
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float t = 0.f;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) t += f[j][s] * v[s];
+            o[j][k] = t;
+            ss[j] += t * t;
+        }
+    }
+    bk::pdl_launch_dependents();
+    if (a.reads == 0) return;   // no slice of the row writes its number: they stay the same
+#pragma unroll
+    for (int o2 = 16; o2; o2 >>= 1) {
+        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o2);
+        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
+    }
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = make_float2(ss[0], ss[1]);
+    __syncthreads();
+    if (threadIdx.x < kSplit) {
+        const auto word = [](float v, uint32_t t) { return (unsigned long long) t << 32 | __float_as_uint(v); };
+        if (threadIdx.x == 0) {
+            float2 t = make_float2(0.f, 0.f);
+            for (int w = 0; w < kThreads / 32; ++w) t.x += part[w].x, t.y += part[w].y;
+            *(volatile unsigned long long*) &sy.sum[slice][1] = word(t.y, tag);
+            *(volatile unsigned long long*) &sy.sum[slice][0] = word(t.x, tag);
+        }
+        unsigned long long p0, p1;
+        const auto* p = (const volatile unsigned long long*) sy.sum[threadIdx.x];
+        do p0 = p[0]; while ((uint32_t) (p0 >> 32) != tag);
+        do p1 = p[1]; while ((uint32_t) (p1 >> 32) != tag);
+        slice_sum[threadIdx.x] = make_float2(__uint_as_float((uint32_t) p0), __uint_as_float((uint32_t) p1));
+    }
+    __syncthreads();
+    float2 tot = make_float2(0.f, 0.f);
+    for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
+    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= a.reads) break;
+        const StreamRead& rd = a.read[j];
+#pragma unroll
+        for (int k = 0; k < per; ++k) {
+            if (!full && threadIdx.x + k * kThreads >= n) break;
+            const int i = base + threadIdx.x + k * kThreads;
+            const float y = o[j][k] * inv[j] * rd.norm[i];
+            rd.out[(size_t) r * W + i] = y;
+            if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+        }
+    }
+}
+
 // y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
 __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
                                   float cap) {
@@ -170,9 +277,17 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     const bool gdp = n_reads && reads[n_reads - 1].out_bf16;
+    bool plain_reads = true;   // the split kernel writes FP32 rows and their q8_1 codes only
+    for (int j = 0; j < n_reads; ++j)
+        if (!reads[j].out || reads[j].out_mx || reads[j].out_bf16) plain_reads = false;
     if (!gdp && n_reads == 1 && reads[0].out_mx)
         bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else
+    else if (!gdp && plain_reads && rows <= kSplitRows) {   // a window's: 7.2 -> 5.7 us on a 4090, some 70 of them a window
+        static std::atomic<uint32_t> launches{0};
+        const int slot = (int) (launches.fetch_add(1, std::memory_order_relaxed) % kSplitSlots);
+        auto kernel = width == 3072 ? step_split_kernel<3072> : step_split_kernel<0>;
+        bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a, slot);
+    } else
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));

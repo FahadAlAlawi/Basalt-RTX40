@@ -2,6 +2,7 @@
 // block-scaled FP8 sliced-AR stream_step_fp8_halves and rms_norm_fp8_halves_kshard).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
 #include "q8_1_put.cuh"
 
@@ -728,20 +729,6 @@ gdp_conv_prep_gram_prompt_kernel(const float* __restrict__ proj, int64_t ld, con
 // ---- Fused gdp_gate_norm_mxfp8 --------------------------------------------------------------------------------------
 constexpr int kGateNormWarps = 8;
 
-__device__ __forceinline__ void mxfp8_scale_inv(float amax, uint8_t& sb, float& inv) {
-    sb = 0u;
-    inv = 0.0f;
-    if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
-        const uint32_t bits = __float_as_uint(ratio);
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        if (e < -127) e = -127;
-        if (e > 127) e = 127;
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
-}
-
 __global__ void __launch_bounds__(kGateNormWarps * 32)
 gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                            const float* __restrict__ w, float eps, int rows, int heads, uint8_t* __restrict__ codes,
@@ -763,25 +750,22 @@ gdp_gate_norm_mxfp8_kernel(const float* __restrict__ x, const float* __restrict_
     const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
     float v0 = __fmul_rn(__fmul_rn(t0, inv), wn0);
     float v1 = __fmul_rn(__fmul_rn(t1, inv), wn1);
-    float amax0 = fabsf(v0), amax1 = fabsf(v1);
+    float amax0 = basalt::prefill::mxfp8::code_abs(v0), amax1 = basalt::prefill::mxfp8::code_abs(v1);
 #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) {
         amax0 = fmaxf(amax0, __shfl_xor_sync(0xffffffffu, amax0, m));
         amax1 = fmaxf(amax1, __shfl_xor_sync(0xffffffffu, amax1, m));
     }
-    uint8_t sb0, sb1;
     float qinv0, qinv1;
-    mxfp8_scale_inv(amax0, sb0, qinv0);
-    mxfp8_scale_inv(amax1, sb1, qinv1);
+    const uint8_t sb0 = basalt::prefill::mxfp8::block_scale(amax0, qinv0);
+    const uint8_t sb1 = basalt::prefill::mxfp8::block_scale(amax1, qinv1);
     const float s0 = v0 * qinv0, s1 = v1 * qinv1;
     const float s0n = __shfl_down_sync(0xffffffffu, s0, 1);
     const float s1n = __shfl_down_sync(0xffffffffu, s1, 1);
     if ((lane & 1) == 0) {
         uint8_t* cr = codes + ((size_t) r * heads + h) * kGdpV;
-        *reinterpret_cast<uint16_t*>(cr + lane) =
-            (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(s0, s0n), __NV_SATFINITE, __NV_E4M3);
-        *reinterpret_cast<uint16_t*>(cr + 32 + lane) =
-            (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(s1, s1n), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint16_t*>(cr + lane) = basalt::prefill::mxfp8::code2(s0, s0n);
+        *reinterpret_cast<uint16_t*>(cr + 32 + lane) = basalt::prefill::mxfp8::code2(s1, s1n);
     }
     if (lane == 0) {
         *reinterpret_cast<uint16_t*>(scales + ((size_t) r * heads + h) * 2) =

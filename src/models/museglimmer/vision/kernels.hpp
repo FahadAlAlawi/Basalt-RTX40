@@ -20,7 +20,7 @@ void launch_patch_rows(const uint8_t* a, const uint8_t* b, int gw, int n, float*
 void launch_embed(const float* e, const int32_t* order, const float* table, int grid, const float* w, const float* b, float* x,
                   int n, int W, int gh, int gw, float eps, cudaStream_t s);
 
-/// LayerNorm of `rows` rows of x (fp32 [rows][W]) rounded into MXFP8 planes `act` of `rows` rows (E4M3 codes
+/// LayerNorm of `rows` rows of x (fp32 [rows][W]) rounded into MXFP8 planes `act` of `rows` rows (their codes
 /// [rows][W], then UE8M0 scales [rows][W / 32]: prefill/moe_mxfp8.hpp's layout, its rounding).
 void launch_ln_mx8(const float* x, const float* w, const float* b, int rows, int W, float eps, void* act, cudaStream_t s);
 /// LayerNorm of `rows` rows of x as bf16 rows of W.

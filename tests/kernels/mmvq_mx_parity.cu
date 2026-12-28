@@ -13,6 +13,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -556,8 +557,10 @@ void mmq_case(int rows, int cols, int T, bool bench) {
             const double u = std::clamp<double>(gu[(size_t) t * 2 * cols + cols + k], -limit, limit);
             const double h = g / (1.0 + std::exp(-g)) * u;
             const double sb = ue8m0(hs[scale_off(T, cols) + (size_t) t * (cols / 32) + k / 32]);
-            const double got = e4m3(hs[(size_t) t * cols + k]) * sb;
-            hw = std::max(hw, std::fabs(got - h) / (std::fabs(h) * 0.0625 + sb * std::ldexp(1.0, -9) + 1e-30));
+            const bool i8 = basalt::prefill::mxfp8::kI8Planes;   // below sm_100 the planes hold int8 codes (mxfp8_scale.cuh)
+            const double got = i8 ? (double) (int8_t) hs[(size_t) t * cols + k] * sb : e4m3(hs[(size_t) t * cols + k]) * sb;
+            const double err = i8 ? 0.5 * sb + std::fabs(h) * 1e-6 : std::fabs(h) * 0.0625 + sb * std::ldexp(1.0, -9);
+            hw = std::max(hw, std::fabs(got - h) / (err + 1e-30));
         }
     std::snprintf(what, sizeof what, "mmq MXFP8 clamped SwiGLU planes within E4M3 rounding of h (worst %.2f of it)", hw);
     check(hw <= 1.0001, what);

@@ -2,6 +2,7 @@
 // sequence-parallel FP32 residual steps for TP=2 prefill (included only by prefill_tp2_ops.cu).
 #pragma once
 
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
 
 namespace basalt::models::mistral5 {
@@ -27,26 +28,15 @@ __device__ __forceinline__ void store_mxfp8_4_pf(float4 v, int64_t r, int64_t co
                                                  uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
     const int g = tid >> 5, lane = tid & 31;
     const int col = tid << 2;
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    using prefill::mxfp8::code_abs;
+    float amax = fmaxf(fmaxf(code_abs(v.x), code_abs(v.y)), fmaxf(code_abs(v.z), code_abs(v.w)));
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
 
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
-        const uint32_t bits = __float_as_uint(ratio);
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        if (e < -127) e = -127;
-        if (e > 127) e = 127;
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
+    float inv;
+    const uint8_t sb = prefill::mxfp8::block_scale(amax, inv);
 
-    const uint16_t p0 =
-        (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
-    const uint16_t p1 =
-        (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t p0 = prefill::mxfp8::code2(v.x * inv, v.y * inv), p1 = prefill::mxfp8::code2(v.z * inv, v.w * inv);
     *reinterpret_cast<uint32_t*>(codes + r * cols + col) = (uint32_t) p0 | ((uint32_t) p1 << 16);
 
     const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);
@@ -61,22 +51,12 @@ __device__ __forceinline__ void store_mxfp8_4_pf(float4 v, int64_t r, int64_t co
 // Scalar 1-elem-per-lane MXFP8 store for fallback kernel (warp == 1 exact 32-element block).
 __device__ __forceinline__ void store_mxfp8_1_pf(float v, int64_t r, int64_t cols, int col,
                                                  uint8_t* __restrict__ codes, uint8_t* __restrict__ scales) {
-    float amax = fabsf(v);
+    float amax = prefill::mxfp8::code_abs(v);
 #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
-        const uint32_t bits = __float_as_uint(ratio);
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        if (e < -127) e = -127;
-        if (e > 127) e = 127;
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
-    const __nv_fp8_storage_t q = __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
-    codes[r * cols + col] = (uint8_t) q;
+    float inv;
+    const uint8_t sb = prefill::mxfp8::block_scale(amax, inv);
+    codes[r * cols + col] = prefill::mxfp8::code1(v * inv);
     if ((threadIdx.x & 31) == 0) scales[r * (cols >> 5) + (col >> 5)] = sb;
 }
 

@@ -2,6 +2,8 @@
 // flash attention (heads of 96, a block table of windows and frames, fp32 out).
 #include "models/museglimmer/vision/kernels.hpp"
 
+#include "basalt/prefill/mxfp8_scale.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -44,21 +46,15 @@ __device__ __forceinline__ void row_stats(const float* x, int W, float eps, floa
     inv = 1.0f / sqrtf(block_sum(q, sh) / (float) W + eps);
 }
 
-// One warp's 32 values (one per lane) as E4M3 codes and their UE8M0 scale: prefill/moe_mxfp8.cu's store_mxfp8_4 rounding.
+// One warp's 32 values (one per lane) as a block of the products' activation planes: the codes and the scale the card's tensor
+// cores take (mxfp8_scale.cuh: E4M3, or int8 below compute capability 10.0).
 __device__ __forceinline__ void store_mx8(float v, uint8_t* code, uint8_t* scale) {
-    float amax = fabsf(v);
+    float amax = prefill::mxfp8::code_abs(v);
 #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f) {
-        const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        e = max(-127, min(127, e));
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
-    *code = (uint8_t) __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+    float inv;
+    const uint8_t sb = prefill::mxfp8::block_scale(amax, inv);
+    *code = prefill::mxfp8::code1(v * inv);
     if ((threadIdx.x & 31) == 0) *scale = sb;
 }
 

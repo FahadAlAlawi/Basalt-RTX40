@@ -46,6 +46,7 @@ struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
+    uint8_t* cols = nullptr;   ///< an MLP's output matrix by columns too (down_sparse.hpp): a window reads those that count
     int exl3_n = 0;
     basalt::kernels::Exl3DenseSlice exl3[4] = {};
     bool is_exl3() const { return exl3_n > 0; }
@@ -243,6 +244,8 @@ private:
     void* device_buf(uint64_t bytes, int rank = 0);
     void* dense_buf(uint64_t bytes);
     bool pack_paired_downs(int rank, std::string& err);
+    bool down_cols(Mx8& m, std::string& err);   ///< room for m's copy by columns, packed in attach
+    void pack_down_cols();
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
 

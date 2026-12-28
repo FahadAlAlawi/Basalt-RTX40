@@ -1,7 +1,7 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/peer.cu
   src/models/mistral5/kernels/ablate.cu src/models/mistral5/kernels/sdsa.cu
-  src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu
+  src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/down_sparse.cu src/models/mistral5/kernels/vision.cu
   src/models/mistral5/kernels/tp_ops.cu src/models/mistral5/kernels/prefill_tp2_ops.cu
   src/models/mistral5/kernels/gdp_scan_tc.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -37,6 +37,10 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
+  add_executable(mistral5_down_sparse_test src/models/mistral5/kernels/down_sparse_test.cpp)
+  target_include_directories(mistral5_down_sparse_test PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_down_sparse_test PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_down_sparse COMMAND mistral5_down_sparse_test)
   add_executable(mistral5_tp_ops_test src/models/mistral5/kernels/tp_ops_test.cpp)
   target_include_directories(mistral5_tp_ops_test PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_tp_ops_test PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})

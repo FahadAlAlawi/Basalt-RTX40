@@ -11,6 +11,10 @@ __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
 }
+// The same with the hint that the rest of the 128-byte line is wanted too: by this stage, or for weight rows the next.
+__device__ __forceinline__ void cp_async16_line(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
@@ -36,23 +40,6 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
-}
-#else
-// Four E2M1 codes (one a byte, low nibble) as four E4M3 codes: the same values.
-__device__ __forceinline__ uint32_t e2m1_e4m3x4(uint32_t x) {
-    const uint32_t m = x & 0x07070707u;
-    const uint32_t sel = (m & 0x7u) | ((m >> 4) & 0x70u) | ((m >> 8) & 0x700u) | ((m >> 12) & 0x7000u);
-    return __byte_perm(0x3C383000u, 0x4C484440u, sel) | ((x & 0x08080808u) << 4);
-}
-
-/// Scale byte KS of `w` (UE8M0, 2^(u - 127)) as a float: its bits moved into the exponent, without a branch. 0 is
-/// 2^-127, the NaN byte 0xFF is 0.
-template <int KS>
-__device__ __forceinline__ float ue8m0_at(unsigned w) {
-    unsigned e;
-    if constexpr (KS == 3) e = (w >> 1) & 0x7F800000u;
-    else e = (w << (23 - 8 * KS)) & 0x7F800000u;
-    return __uint_as_float(e == 0x7F800000u ? 0u : max(e, 0x00400000u));
 }
 #endif
 
@@ -100,15 +87,14 @@ __device__ __forceinline__ float gelu_tanh(float g) {
 __device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols, int g, int lane, uint8_t* __restrict__ codes,
                                               uint8_t* __restrict__ scales) {
     const int col = (g << 7) + (lane << 2);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    float amax = fmaxf(fmaxf(code_abs(v.x), code_abs(v.y)), fmaxf(code_abs(v.z), code_abs(v.w)));
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
 
     float inv;
     const uint8_t sb = block_scale(amax, inv);
 
-    const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
-    const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t p0 = code2(v.x * inv, v.y * inv), p1 = code2(v.z * inv, v.w * inv);
     *reinterpret_cast<uint32_t*>(codes + r * cols + col) = (uint32_t) p0 | ((uint32_t) p1 << 16);
 
     const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);
