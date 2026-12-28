@@ -13,6 +13,8 @@
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
 #include "fp4_dense_quant.hpp"
+#include "fp4_dense_reread.cuh"
+#include "fp4_dense_e2m1.cuh"
 
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/silu.cuh"
@@ -47,41 +49,6 @@ void ck(cudaError_t e, const char* what) {
 }
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
-
-// The blocks of a quantizer that reads a row once per reduction (its RMS, its largest value) and once more for its codes.
-// When the chunk outgrows a small L2 and all its rows are in flight, the rereads go to memory again: there, smaller blocks
-// that ask for unused shared memory bound the blocks resident on an SM, and so the rows in flight, until a reread hits.
-struct RereadShape {
-    unsigned grid, threads;
-    size_t smem;
-};
-RereadShape reread_shape(int64_t rows, int64_t cols) {
-#if BASALT_CUDA_CC == 121
-    constexpr int64_t kL2Bytes = 20 << 20;
-    if (rows * cols * (int64_t) sizeof(float) > kL2Bytes)
-        return {(unsigned) (padded(rows) / 2), 64, 48 << 10};
-#endif
-    return {(unsigned) (padded(rows) / 8), 256, 0};
-}
-
-
-// Two values as a byte of E2M1 codes, `lo` in the low nibble, rounded to nearest with ties to the even code (sm_89 has no
-// conversion to E2M1: the same rounding spelled out).
-__device__ __forceinline__ uint32_t e2m1_pair(float lo, float hi) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    unsigned short c;
-    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-        : "=h"(c) : "f"(lo), "f"(hi));   // the first source is the high nibble
-    return (uint32_t) (c & 0xff);
-#else
-    const auto code = [](float v) -> uint32_t {
-        const float a = fabsf(v);
-        const uint32_t m = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
-        return m | (v < 0.0f && m ? 8u : 0u);
-    };
-    return code(lo) | (code(hi) << 4);
-#endif
-}
 
 // One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
 // a UE4M3 scale of block amax / (6 g); codes round to nearest even on x / (scale * g), value 2b in byte b's low nibble.
@@ -816,7 +783,7 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     if (threads_1p >= 128 && threads_1p <= 768 && (threads_1p & 31) == 0) {
         detail::launch_quantize_1pass(x, codes, scales, gs, rows, cols, ld, stream);
     } else {
-        const RereadShape b = reread_shape(rows, cols);
+        const detail::RereadShape b = detail::reread_shape(rows, cols);
         quantize_kernel<false><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
             x, codes, scales, gs, (int) cols, ld, rows);
         ck(cudaGetLastError(), "quantize");
