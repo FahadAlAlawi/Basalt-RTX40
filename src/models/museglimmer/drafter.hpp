@@ -112,10 +112,15 @@ struct DraftState {
         tree_offered = 0;
     }
 
+    void clear_drafts() {   // rewind/note_reset: an offered tree or sampled chain belongs to the old context
+        clear_offer();
+        drawn_ready = false;
+    }
+
     void rewind(int64_t pos) {
         end = std::min(end, pos);
         from = std::min(from, end);
-        clear_offer();
+        clear_drafts();
     }
 };
 
@@ -236,7 +241,7 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
 
 inline void note_reset(DraftState& ds, int64_t pos) {
     ds.from = ds.end = pos;
-    ds.clear_offer();
+    ds.clear_drafts();
 }
 
 // Rows were written up to `to`, a draft block's own or rejected ones included. A row at p takes the cell of p - cells, so
