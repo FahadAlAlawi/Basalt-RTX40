@@ -371,7 +371,8 @@ int64_t ExpertCache::elastic_bytes() const {
 }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
-                       std::string& err, void* zero_stream) {
+                       std::string& err, void* zero_stream, bool* malloc_oom) {
+    if (malloc_oom) *malloc_oom = false;
     close();
     if (n_slots <= 0) {
         err = "ExpertCache: n_slots must be positive";
@@ -407,11 +408,13 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
-    } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
+    } else if (const auto rc = cudaMalloc((void**) &base_, (size_t) want); rc != cudaSuccess) {
+        if (malloc_oom) *malloc_oom = rc == cudaErrorMemoryAllocation;
+        (void) cudaGetLastError();
         base_ = nullptr;
         char buf[256];
         std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
-                      (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+                      (double) want / 1073741824.0, cudaGetErrorString(rc));
         err = buf;
         return false;
     }
@@ -449,7 +452,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 }
 
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
-                             std::string& err, void* zero_stream) {
+                             std::string& err, void* zero_stream, bool* malloc_oom) {
+    if (malloc_oom) *malloc_oom = false;
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
@@ -461,7 +465,7 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     // one allocation of the summed size and kReadPast more, through the uniform path's checks: n "slots" of 1 byte. open()
     // zeroes all of it: a kernel's last loads read past a blob into the next slot (or past the last one) and multiply what
     // they find by zero activations, so an empty slot must hold finite values
-    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err, zero_stream)) return false;
+    if (!open((int64_t) (off.back() + kReadPast), n_layers, n_expert, 1, err, zero_stream, malloc_oom)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
     blob_ = mx;

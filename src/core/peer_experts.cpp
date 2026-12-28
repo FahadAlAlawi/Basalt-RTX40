@@ -4,6 +4,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -319,7 +320,16 @@ uint64_t PeerExperts::room() const {
 
 bool PeerExperts::open_slots(const std::vector<int64_t>& slot_bytes, std::string& err) {
     On on(device_);
-    if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) return false;
+    bool malloc_oom = false;
+    if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err, nullptr, &malloc_oom)) {
+        // A peer-visible allocation can fail even after the free-memory check.
+        // These weights are consumed on their owning device, as in fill().
+        if (!malloc_oom || !vmm::supported()) return false;
+        basalt::log::warn("basalt", "peer %d: %s; retrying with device-local VMM", device_, err.c_str());
+        err.clear();
+        cache_.set_segment_bytes(512ll << 20);
+        if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) return false;
+    }
     return ck(cudaDeviceSynchronize(), "slots", err);
 }
 
