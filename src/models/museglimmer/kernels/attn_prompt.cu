@@ -818,6 +818,10 @@ bool try_launch_raw_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, c
     return true;
 }
 
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+#include "attn_prompt_sm89.cuh"   // port of antoinewakim/Basalt-4090 ba9ca0568 + ca8184e4f (MIT, Jesus Gulfo)
+#endif
+
 }  // namespace
 
 void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
@@ -832,6 +836,26 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    // short prompts keep the inline path: the streaming kernel's staged bits differ from the inline ones there
+    // (museglimmer_kv_nvfp4_parity "short ring / short global" cases), long prompts match the staged reference.
+    const int64_t ada_cells = std::min<int64_t>(a.kv.cap, a.pos0 + rows);
+    const size_t ada_wide = (size_t) a.sh.n_kv * HD * 2;
+    const bool ada_slabs = p.stage_state != nullptr && (size_t) ada_cells * ada_wide > p.stage_bytes;
+    const bool ada_stream = !p.host_vmm && p.kv_type != KvType::F8 && rows >= 128 && (int64_t) p.pos0 + rows >= 4096 && !ada_slabs;
+    if (ada_stream) {
+        const auto run = [&](auto kf, auto keys) {
+            if (!launch_ada_stream<kf()>(a, rows, G, p.stage_k, p.stage_v, p.stage_bytes, st)) launch_ada<kf(), keys()>(a, rows, G, st);
+        };
+        if (p.kv_type == KvType::F16) run(std::integral_constant<int, F16>{}, std::integral_constant<int, 48>{});
+        else if (p.kv_type == KvType::I8) run(std::integral_constant<int, I8>{}, std::integral_constant<int, 32>{});
+        else if (p.kv_type == KvType::N4) run(std::integral_constant<int, N4>{}, std::integral_constant<int, 32>{});
+        else run(std::integral_constant<int, F8>{}, std::integral_constant<int, 48>{});
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+            throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
+        return;
+    }
+#endif
     const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
     if (p.kv_type == KvType::F16) {
         if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
