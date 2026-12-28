@@ -246,7 +246,7 @@ target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
 # The dense W4A4 product has an Ada kernel (e4m3 mma on the codes, a scale group at a time), so it builds for every architecture; the MoE
 # experts' FP4 kernels are sm_120a's alone (Flash-Next reads its prompt experts through MMQ on 8.9).
-add_library(prefill_fp4_dense STATIC src/prefill/fp4_dense.cu)
+add_library(prefill_fp4_dense STATIC src/prefill/fp4_dense.cu src/prefill/fp4_dense_quant.cu)
 set_target_properties(prefill_fp4_dense PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4_dense PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4_dense PUBLIC ${_gpu_runtime_target})

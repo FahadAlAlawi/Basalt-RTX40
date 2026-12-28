@@ -12,6 +12,7 @@
 // stores write it out, so no thread waits on a load or a store of its own; the tile's token scales are copied into
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
+#include "fp4_dense_quant.hpp"
 
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/silu.cuh"
@@ -46,6 +47,23 @@ void ck(cudaError_t e, const char* what) {
 }
 
 int64_t padded(int64_t tokens) { return (tokens + kBT - 1) / kBT * kBT; }
+
+// The blocks of a quantizer that reads a row once per reduction (its RMS, its largest value) and once more for its codes.
+// When the chunk outgrows a small L2 and all its rows are in flight, the rereads go to memory again: there, smaller blocks
+// that ask for unused shared memory bound the blocks resident on an SM, and so the rows in flight, until a reread hits.
+struct RereadShape {
+    unsigned grid, threads;
+    size_t smem;
+};
+RereadShape reread_shape(int64_t rows, int64_t cols) {
+#if BASALT_CUDA_CC == 121
+    constexpr int64_t kL2Bytes = 20 << 20;
+    if (rows * cols * (int64_t) sizeof(float) > kL2Bytes)
+        return {(unsigned) (padded(rows) / 2), 64, 48 << 10};
+#endif
+    return {(unsigned) (padded(rows) / 8), 256, 0};
+}
+
 
 // Two values as a byte of E2M1 codes, `lo` in the low nibble, rounded to nearest with ties to the even code (sm_89 has no
 // conversion to E2M1: the same rounding spelled out).
@@ -794,9 +812,15 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, ld, rows);
-    ck(cudaGetLastError(), "quantize");
+    const int threads_1p = (int) (cols / 16);
+    if (threads_1p >= 128 && threads_1p <= 768 && (threads_1p & 31) == 0) {
+        detail::launch_quantize_1pass(x, codes, scales, gs, rows, cols, ld, stream);
+    } else {
+        const RereadShape b = reread_shape(rows, cols);
+        quantize_kernel<false><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
+            x, codes, scales, gs, (int) cols, ld, rows);
+        ck(cudaGetLastError(), "quantize");
+    }
 }
 
 void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
