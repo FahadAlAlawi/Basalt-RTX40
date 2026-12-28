@@ -552,7 +552,14 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
                 fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
             }
             if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
-            add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+            const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
+            const bool nvfp4_mlp = !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
+            if (nvfp4_mlp) {   // the residual's norm and sum and the MLP's FP4 input in one launch
+                fp4d::add_norm_rms_quantize_static(x_, out, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up,
+                                                   a4_, gs_, st);
+            } else {
+                add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+            }
             if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
                 stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
                 mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
@@ -566,10 +573,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
                 stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                     g.rms_eps, mlp_, E, rows, stq_, st);
-            } else if (has(l, {At::MlpGate, At::MlpUp, At::Down})) {
+            } else if (mlp_adapted) {
                 adapted_mlp(l, rows, adapter, st);
-            } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
-                fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+            } else if (nvfp4_mlp) {
                 fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
                 fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
             } else {
