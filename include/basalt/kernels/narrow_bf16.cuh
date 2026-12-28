@@ -41,20 +41,6 @@ __device__ __forceinline__ unsigned mul_bf16x2(unsigned a, unsigned b) {
     return d;
 }
 
-#if BASALT_E2M1_PERMUTE
-/// byte i of w (two E2M1 codes, the low nibble the lower half) as a pair of 16-bit patterns: hi_* and lo_* are the high
-/// and low bytes of the eight magnitudes' patterns (codes 0..7) as prmt's eight-byte tables; the sign bits OR'd in
-__device__ __forceinline__ unsigned e2m1x2_permute(unsigned w, int i, unsigned hi_0, unsigned hi_1, unsigned lo_0,
-                                                   unsigned lo_1) {
-    const unsigned b = (w >> (8 * i)) & 0xffu;
-    const unsigned sel = (b & 0x7u) | ((b & 0x70u) << 4);   // the low half's magnitude in nibble 0, the high half's in 2
-    unsigned h, l;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(hi_0), "r"(hi_1), "r"(sel << 4));   // bytes 1, 3 (0, 2: code 0's 0x00)
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(l) : "r"(lo_0), "r"(lo_1), "r"(sel));        // bytes 0, 2 (1, 3: code 0's 0x00)
-    return h | l | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
-}
-#endif
-
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
 __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     unsigned h;
@@ -83,11 +69,6 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     unsigned f[4];
-#if BASALT_E2M1_PERMUTE
-    // f16 patterns of 0, 0.5, 1, 1.5, 2, 3, 4, 6: 0x0000 0x3800 0x3c00 0x3e00 0x4000 0x4200 0x4400 0x4600 (low bytes zero)
-#pragma unroll
-    for (int i = 0; i < 4; ++i) f[i] = e2m1x2_permute(w, i, 0x3e3c3800u, 0x46444240u, 0u, 0u);
-#else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -98,7 +79,6 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         "}\n"
         : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
         : "r"(w));
-#endif
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
 #else
@@ -150,9 +130,17 @@ __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
 #if BASALT_E2M1_PERMUTE
     // bf16 patterns of 0, 0.5, 1, 1.5, 2, 3, 4, 6: 0x0000 0x3f00 0x3f80 0x3fc0 0x4000 0x4040 0x4080 0x40c0
+    // Four magnitude indices select all high and low bytes before interleaving.
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        h[i] = mul_bf16x2(e2m1x2_permute(w, i, 0x3f3f3f00u, 0x40404040u, 0xc0800000u, 0xc0804000u), sc);
+    for (int i = 0; i < 2; ++i) {
+        const unsigned v = w >> (16 * i);
+        const unsigned sel = v & 0x7777u;
+        const unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, sel);
+        const unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, sel);
+        const unsigned signs = __byte_perm(v << 4, v, 0x5140) & 0x80808080u;
+        h[2 * i] = mul_bf16x2(__byte_perm(lo, hi | signs, 0x5140), sc);
+        h[2 * i + 1] = mul_bf16x2(__byte_perm(lo, hi | signs, 0x7362), sc);
+    }
 #elif BASALT_CVT_BF16X2_NARROW
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
