@@ -164,7 +164,7 @@ __device__ __forceinline__ uint4 fp4p8_to_bf16x8(uint32_t codes, uint32_t scale_
     return make_uint4(h[0], h[1], h[2], h[3]);
 }
 
-template <int kTok>
+template <int kTok, bool cached = false>
 __global__ void __launch_bounds__(kTok * 64, kTok == 2 ? 3 : kTok == 4 ? 2 : 1)
 idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
                     const int32_t* __restrict__ pos, int n_tokens,
@@ -174,7 +174,7 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
     constexpr int kM = kTok * kIdxHeads;
     extern __shared__ __align__(128) unsigned char tc_smem[];
     uint16_t* As = reinterpret_cast<uint16_t*>(tc_smem);
-    uint16_t* Bs = As + (size_t) kM * kIdxDim;
+    uint16_t* Bs = As + (cached ? 0 : (size_t) kM * kIdxDim);
     float* part = reinterpret_cast<float*>(Bs + (size_t) kTcRows * kIdxDim);
 
     const int tid = threadIdx.x;
@@ -190,8 +190,23 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
     const int n_eff = eff_rows(pos, n_tokens, ratio, n_comp);
     if (blockIdx.x * kTcRows >= n_eff) return;
 
-    // Load queries [kM][128] into XOR-swizzled BF16 smem (8 floats -> 1 uint4 per iter).
-    for (int i = tid; i < kM * (kIdxDim / 8); i += kThreads) {
+    // A warp reuses the same 16 query heads at every tile. Store its m16n8k16
+    // A fragments directly, retaining both FP32->BF16 rounding and k order.
+    uint32_t query[kIdxDim / 16][4];
+    if constexpr (cached) {
+        if (tok < nt) {
+            const float* q = iq + ((size_t) (t0 + tok) * kIdxHeads + half * 16 + (lane >> 2)) * kIdxDim + (lane & 3) * 2;
+#pragma unroll
+            for (int k = 0; k < kIdxDim / 16; ++k) {
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    const float2 p = *reinterpret_cast<const float2*>(q + k * 16 + (r & 1) * 8 * kIdxDim + (r >> 1) * 8);
+                    const __nv_bfloat162 v = __floats2bfloat162_rn(p.x, p.y);
+                    query[k][r] = *reinterpret_cast<const uint32_t*>(&v);
+                }
+            }
+        }
+    } else for (int i = tid; i < kM * (kIdxDim / 8); i += kThreads) {
         const int r = i >> 4, col8 = i & 15, t = r >> 5;
         uint4 v = make_uint4(0, 0, 0, 0);
         if (t < nt) {
@@ -232,7 +247,12 @@ idx_score_tc_kernel(const float* __restrict__ iq, const float* __restrict__ iw,
 #pragma unroll
             for (int k0 = 0; k0 < kIdxDim; k0 += 16) {
                 uint32_t a[4];
-                ldsm4_u16(a, As + swiz_idx128(m_base + (id & 1) * 8 + r8, (k0 >> 3) + (id >> 1)));
+                if constexpr (cached) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) a[j] = query[k0 / 16][j];
+                } else {
+                    ldsm4_u16(a, As + swiz_idx128(m_base + (id & 1) * 8 + r8, (k0 >> 3) + (id >> 1)));
+                }
 #pragma unroll
                 for (int nb = 0; nb < 4; ++nb) {
                     uint32_t b[4];

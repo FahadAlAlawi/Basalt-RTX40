@@ -278,6 +278,24 @@ template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out, bool dep = false, bool mxfp4_cpasync = false) {
+    // DS4.1's alternating 4/5-block shards. Each subwarp represents the
+    // four sets of eight lanes in the original FP32 addition tree.
+    if constexpr (TD == 11 || TD == 21 || TD == 39) {
+        static const bool columns = [] {
+            const char* value = std::getenv("BASALT_DS41_TP_COLUMNS");
+            return value && value[0] == '1' && !value[1];
+        }();
+        if (columns && !dep && !g_old_kernels && !g_grouped_v1 && L.n_embd == 5120 &&
+            (L.n_ff == 1024 || L.n_ff == 1280)) {
+            const dim3 g8(5120 / kDownSub8Rows, grid.y);
+            constexpr int calls = 256 / Fmt<TD>::qk * Fmt<TD>::ipb;
+            if (L.n_ff == 1024)
+                native_down_sub8_kernel<TD, false, 4 * calls><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else
+                native_down_sub8_kernel<TD, false, 5 * calls><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+    }
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {

@@ -30,6 +30,9 @@
 #include "models/deepseek41/prefill_ffn.hpp"
 #include "models/deepseek41/session.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "models/deepseek41/tp_pair.hpp"
+#include "models/deepseek41/tp_heads.hpp"
+#include "models/deepseek41/tp_routes.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -126,6 +129,9 @@ void DsModel::clear_shared_prefill() const {
 
 DsModel::~DsModel() {
     clear_shared_prefill();
+    routes_.reset();
+    heads_.reset();
+    tp_.reset();
     if (vhead_proxy_ || vhead_ws_) {
         core::OnDevice here(card_device(head_card()));
         if (vhead_proxy_) cudaFree(vhead_proxy_);
@@ -140,10 +146,27 @@ DsModel::~DsModel() {
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
 
+bool DsModel::tp_project(int layer, bool shared, bool prompt, const float* x, float* out, int rows, void* stream,
+                         std::string& err) const {
+    return tp_->project(layer, shared, prompt, x, out, rows, (cudaStream_t) stream, err);
+}
+
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
     const int dense_file = plan.file_fd(embd_fd_);
+    if (gpus_.mode == program::GpuMode::Tensor) {
+        tp_ = std::make_shared<TpPair>();
+        if (!tp_->plan(pack_, gpus_, device_, dense_file, plan, err)) return false;
+        if (const char* h=std::getenv("BASALT_DS41_TP_HEADS"); h && std::atoi(h)==1) {
+            heads_=std::make_shared<TpHeads>(*tp_);
+            if (!heads_->plan(pack_,dense_file,plan,err)) return false;
+        }
+        if (const char* r=std::getenv("BASALT_DS41_TP_ROUTES"); r && std::atoi(r)==1) {
+            routes_=std::make_shared<TpRoutes>();
+            if (!routes_->init(pack_,device_,tensor_peer_device(),err)) return false;
+        }
+    }
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
         DevTensor d;
@@ -158,6 +181,11 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         }
         // the card of a split runs the tensor's layer (the global tensors and the head ride with the head card)
         const int tl = model::pack_json::tensor_layer(name);
+        if (tp_ && tp_->owns(name)) {
+            // Keep the logical format/shape for the format checks. Only TpPair may address these shards.
+            dev_.emplace(name, std::move(d));
+            continue;
+        }
         d.device = card_device(tl >= 0 ? card_of(tl) : head_card());
         core::OnDevice here(d.device);
         if (cudaMalloc(&d.ptr, d.bytes) != cudaSuccess) {
@@ -266,6 +294,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.range = pack_.experts_range;
     if (cards() == 1) {
         s.gpus = gpus_;
+        // As in Mistral, route whole experts. The dense TP ranks share a single router and CPU pool.
+        if (tp_ && !routes_) s.gpus.mode = program::GpuMode::Peer;
     } else {   // the card of a split runs its own tier alone: no peers, its homes on its own device
         s.gpus.mode = program::GpuMode::One;
         s.gpus.cards.push_back({});
@@ -274,6 +304,13 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.diag_tier_ram = diag_tier_ram_;
     s.diag_tier_vram = diag_tier_vram_;
     s.diag_tier_frozen = tiers_.diag_tier_frozen;
+    if (routes_) {
+        // Keep both mappings for host VMM. Tensor mode has no whole-expert peer.
+        // Retain the native tier's minimum staging capacity and its CPU pool.
+        s.diag_tier_ram=g.n_expert;
+        s.diag_tier_vram=g.n_used;
+        s.diag_tier_frozen=true;
+    }
     s.route_tail_skip = tiers_.route.tail_skip;
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
@@ -281,6 +318,13 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.kv_floor_one_conv = kv_pool_[(size_t) card].floor_one_conv;
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
     s.peer_reserves_mib = tiers_.peer_reserves_mib;
+    // Leave room for the long-read indexer on rank 1 before dealing expert
+    // homes. Its scratch, FP8 keys and projections live beside PeerShare.
+    const char* dual = std::getenv("BASALT_DS41_DUAL_INDEX");
+    if (tp_ && dual && std::atoi(dual) == 1) {
+        s.peer_reserve_mib = std::max(s.peer_reserve_mib, 1280);
+        for (auto& mib : s.peer_reserves_mib) mib = std::max(mib, 1280);
+    }
     s.expert_cache = tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
     if (cards() == 1) {
@@ -413,6 +457,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         d.stq_dq_bytes = 2ull * (3ull * (uint64_t) g.n_embd * (uint64_t) g.n_ff_exp * 2ull) + (32ull << 20);
     }
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
+    d.paired_routes = routes_ != nullptr;
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
     return d;
@@ -723,12 +768,16 @@ std::string DsModel::gpu_report(int card) const {
         return "layers " + std::to_string(lo) + "-" + std::to_string(hi) + (part.empty() ? "" : ", " + part);
     }
     auto* p = peer();
+    if (tp_) return std::string(card ? "TP rank 1, shared FF 1024, " : "TP rank 0, shared FF 1280, KV, head, ") +
+                    "output B 4096, " + (p ? p->peer_report((size_t) card) : "");
     return p ? p->peer_report((size_t) card) : std::string();
 }
 
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
+    if (req.gpus.mode == program::GpuMode::Tensor && !req.adapters.empty())
+        return {model::Status::Error, "deepseek41: tensor mode does not support adapters"};
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
     if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)
@@ -906,12 +955,28 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
+    if (tp_ && !tp_->attach(err)) return {model::Status::Error, err};
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
     }
-    if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
+    if (routes_) {
+        if (shared_tier_.empty() || !shared_tier_[0].tier)
+            return {model::Status::Error,"deepseek41 TP routes: RAM tier missing"};
+        // All prompt and decode products use TpRoutes or the CPU. Its pinned
+        // sources stay owned by the tier, including through live reserve changes.
+        const char* retire=std::getenv("BASALT_DS41_TP_RETIRE");
+        if (retire && std::strcmp(retire,"1")==0) {
+            core::OnDevice here(card_device(0));
+            auto& tier=*shared_tier_[0].tier;
+            const auto old=tier.slots();
+            if (!tier.retire_frozen_copies())
+                return {model::Status::Error,"deepseek41 TP routes: cannot release frozen copies"};
+            basalt::log::info("basalt pilot","TP retired %lld duplicate slots",(long long)old);
+        }
+        if (!routes_->attach(*shared_tier_[0].tier,prompt_dims(),err)) return {model::Status::Error,err};
+    } else if (cards() == 1 && !shared_tier_.empty() && shared_tier_[0].tier)
         warm_cpu_prefill_rates(*this, *shared_tier_[0].tier, card_device(0), tier_lo(0), tier_layers(0));
     // Allocate and pack the optional 2-bit Q6_K verify-head proxy strictly after expert-tier attachment so zero
     // expert slots are ever displaced and tight or partially GPU-resident cards pay 0 bytes.

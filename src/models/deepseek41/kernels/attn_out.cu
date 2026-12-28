@@ -38,8 +38,7 @@ size_t attn_out_scratch_bytes(int n_tokens) {
 
 size_t attn_out_scratch_floats(int n_tokens) { return (size_t) n_tokens * kAttnOutWidth; }
 
-void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
-                 float* out, void* stream) {
+void attn_groups_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, float* oa_scratch, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("attn_out: n_tokens");
     // the grouped kernel takes up to kAttnMaxTokens tokens for GGUF types, or any token count for MXFP8
     bool grouped = true;
@@ -60,6 +59,11 @@ void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, voi
             }
         }
     }
+}
+
+void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
+                 float* out, void* stream) {
+    attn_groups_q8(attn_q8, w, n_tokens, oa_scratch, stream);
     kernels::native_quantize_q8_1(oa_scratch, xq_scratch, kAttnOutWidth, n_tokens, stream);
     kernels::native_mmvq(w.wo_b_type, w.wo_b, xq_scratch, out, kAttnOutWidth, kAttnEmbd, n_tokens, stream);
 }

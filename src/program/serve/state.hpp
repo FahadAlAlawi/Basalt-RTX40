@@ -134,6 +134,9 @@ public:
     virtual ~Runtime();
     int execute();
     Flow dispatch();
+    // Stdio experiments only. With no override, use the configured policy.
+    enum class ProposalMode { automatic, target_only, drafted };
+    ProposalMode proposal_mode = ProposalMode::automatic;
     int run_requests();
     int shutdown();
     int init_protocol();

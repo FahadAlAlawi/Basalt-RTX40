@@ -1,6 +1,7 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/trial_plan.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
@@ -797,7 +798,7 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fet
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
-    if (s_.diag_tier_frozen) return 0;
+    if (s_.diag_tier_frozen || trial::frozen()) return 0;
     if (direct_vram_ssd_) return fetch_direct_ssd(layer, lk, use, start);
     const bool spilling = reads_.is_open();
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_banks_ > 0 && fetch_scratch_bank_bytes_ > 0;
@@ -966,7 +967,7 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 }
 
 void ExpertTier::promote(int layer, const Lookup& lk) {
-    if (s_.diag_tier_frozen) return;
+    if (s_.diag_tier_frozen || trial::frozen()) return;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
         promote_pinned(layer, lk, i);

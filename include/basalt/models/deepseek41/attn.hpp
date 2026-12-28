@@ -113,6 +113,7 @@ struct MqaArgs {
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
     float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied (may be null if xq_out set)
     void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
+    int prompt_heads = kAttnHeads;                     ///< compact per-rank Q and output of sparse_mqa_tc
 };
 
 /// Floats of workspace sparse_mqa needs.
@@ -149,6 +150,7 @@ struct MqaBatchArgs {
     MqaBatchSeg seg[kAttnMaxRows];
     uint8_t row_seg[kAttnMaxRows] = {};
     uint8_t row_local[kAttnMaxRows] = {};
+    int heads = kAttnHeads;                            ///< compact packed-cache tensor-core path
 };
 static_assert(sizeof(MqaBatchArgs) <= 4096, "MqaBatchArgs must fit comfortably in CUDA kernel parameter space");
 
@@ -172,6 +174,7 @@ size_t attn_out_scratch_floats(int n_tokens);
 void attn_out(const float* attn, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
               float* out, void* stream);
 /// Same as attn_out when `attn_q8` already holds the Q8_1 rows of `attn` (may alias `xq_scratch`).
+void attn_groups_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, float* oa_scratch, void* stream);
 void attn_out_q8(const void* attn_q8, const AttnOutWeights& w, int n_tokens, void* xq_scratch, float* oa_scratch,
                  float* out, void* stream);
 

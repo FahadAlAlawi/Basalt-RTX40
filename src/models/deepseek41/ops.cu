@@ -12,6 +12,43 @@
 #include <cstring>
 
 namespace basalt::models::deepseek41 {
+
+// Coalesced reads from registered host weights, with one CTA band per expert.
+// Copy packed blocks verbatim. Never dequantize or manufacture a scale at the cut.
+__global__ void k_tp_gather(const __grid_constant__ TpGather p) {
+    const auto* src=p.src[blockIdx.y];
+    auto* dst=p.dst[blockIdx.y];
+    const int stride=blockDim.x*gridDim.x;
+    const int t=blockIdx.x*blockDim.x+threadIdx.x;
+    for (int i=t;i<p.half/16;i+=stride) {
+        reinterpret_cast<uint4*>(dst)[i]=reinterpret_cast<const uint4*>(src+p.offset)[i];
+        reinterpret_cast<uint4*>(dst+p.half)[i]=reinterpret_cast<const uint4*>(src+p.up+p.offset)[i];
+    }
+    for (int i=t;i<5120*(p.width/2);i+=stride) {
+        const int row=i/(p.width/2);
+        reinterpret_cast<uint16_t*>(dst+2*p.half)[i]=
+            reinterpret_cast<const uint16_t*>(src+p.down+p.col+row*p.pitch)[i-row*(p.width/2)];
+    }
+}
+
+void tp_gather(const TpGather& p,int n,void* stream) {
+    if (n) k_tp_gather<<<dim3(96,n),256,0,(cudaStream_t)stream>>>(p);
+}
+
+// A few dozen blocks can keep many PCIe reads outstanding. Leave the rest
+// of the SMs for the products that consume the other bank.
+void tp_gather_small(const TpGather& p,int n,void* stream) {
+    if (n) k_tp_gather<<<dim3((32+n-1)/n,n),256,0,(cudaStream_t)stream>>>(p);
+}
+
+__global__ void k_tp_reduce(float* left,const float* right,const int* dst) {
+    const int i=dst[blockIdx.y]*5120+blockIdx.x*blockDim.x+threadIdx.x;
+    left[i]+=right[i];
+}
+
+void tp_reduce_rows(float* left,const float* right,const int* dst,int n,void* stream) {
+    if (n) k_tp_reduce<<<dim3(20,n),256,0,(cudaStream_t)stream>>>(left,right,dst);
+}
 namespace {
 
 struct Q81Block {

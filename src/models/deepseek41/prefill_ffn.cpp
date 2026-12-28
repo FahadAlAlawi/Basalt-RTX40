@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "models/deepseek41/tp_routes.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -83,6 +84,30 @@ bool PrefillFfnImpl::init(std::string& err) {
     // For STQ/EXL3 packs xq1_/xq2_ also double as the FP16 activation buffers for kStqChunkRows rows.
     const size_t xq1_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_embd),
                                               has_stq_ ? (size_t) kStqChunkRows * n * 2 : 0);
+    if (m_.tp_routes()) {
+        // Only the rank-0 result rows are per chunk. The paired experts own
+        // their two staging banks, maps, activations and products on each rank.
+        // Keep the asynchronous router download and the dense Engram path.
+        static_assert(kSharedRows == prefillp::kShortChunk);
+        if (!m_.tensor_pair() || has_stq_) {
+            err = "deepseek41: paired routes require native experts and a tensor pair";
+            return false;
+        }
+        if (!dev(rows_, E * n * 4) || !dev(xq1_, xq1_bytes) || !dev(ident_, kSharedRows * 4) ||
+            !dev(sbnd_, 8 * 4) || !pin(h_ids_, E * 4) ||
+            cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ids_ev_out_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "out of memory for the paired prompt results, Engram or router IDs";
+            return false;
+        }
+        mmq::iota(ident_, kSharedRows, ids_st_);
+        if (cudaStreamSynchronize(ids_st_) != cudaSuccess) {
+            err = "deepseek41: cannot initialize paired prompt indices";
+            return false;
+        }
+        return true;
+    }
     const size_t xq2_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) R, g_.n_ff_exp),
                                               has_stq_ ? (size_t) kStqChunkRows * ff * 2 : 0);
     bool ok = dev(xq1_, xq1_bytes) && dev(xq2_, xq2_bytes) &&
@@ -260,6 +285,9 @@ void PrefillFfnImpl::detach() {
     ids_x_f16_ready_ = false;
     early_layer_ = -1;
     for (auto& s : early_.slots) s = {};
+    previous_counts_.clear();
+    peer_percent_ = 0;
+    sample_ = false;
 }
 
 bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
@@ -284,6 +312,14 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     }
     run_layers_ = (int) tokens.size();
     layer_tokens_ = tokens;
+    static const bool pilot = std::getenv("BASALT_DS41_BLOCKS") && std::atoi(std::getenv("BASALT_DS41_BLOCKS")) == 1;
+    static const int fixed = std::getenv("BASALT_DS41_BALANCE") ? std::atoi(std::getenv("BASALT_DS41_BALANCE")) : 0;
+    sample_ = (pilot || fixed) && split_share_ && tier_ && !tier_->peer() && !has_stq_ &&
+              !tokens.empty() && tokens[0] >= 512 && !m_.tiers().reproducible;
+    if (sample_) {
+        peer_percent_ = prefillp::peer_percent(prefillp::sample_position, tokens[0], fixed, pilot);
+        previous_counts_.resize(tokens.size());
+    } else peer_percent_ = 0;
     early_layer_ = -1;
     if (!has_stq_) recent_.resize(tokens.size());
 }
@@ -294,7 +330,8 @@ static bool stage_ok(cudaError_t rc, std::string& err) {
     return false;
 }
 
-bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) {
+bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x,
+                                    const float* weights, std::string& err) {
     core::OnDevice here(device_);
     cudaStream_t st = (cudaStream_t) stream;
     if (ids_staged_layer_ >= 0 && !stage_ok(cudaEventSynchronize(ids_ev_out_), err)) return false;
@@ -307,6 +344,8 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         !stage_ok(cudaEventRecord(ids_ev_out_, ids_st_), err)) return false;
     ids_staged_layer_ = il;
     ids_staged_tokens_ = T;
+    if (auto* routes=m_.tp_routes())
+        return !routes->ahead(T) || routes->exchange(il,T,x,weights,st,err);
     if (x && has_stq_ && x_f16_ && T >= 64 && layer_is_exl3(m_.pack().experts[(size_t) il]) &&
         stq_peer_for(il - tier_lo_) != nullptr) {
         cast_f32_to_f16(x, x_f16_, (int64_t) T * (int64_t) g_.n_embd, st);
@@ -317,7 +356,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
         ahead_primed_ = true;
-        if (!has_stq_ && tier_ && (int64_t) T * g_.n_used >= prefillp::kAheadPairs) {
+        if (!has_stq_ && tier_ && prefillp::ahead_enabled((int64_t) T * g_.n_used)) {
             ahead_ = start_ahead();
             if (ahead_) {
                 const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
@@ -386,6 +425,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         if (!stage_ok(core::device_copy(h_ids_, ids, (size_t) T * K * sizeof(*ids), cudaMemcpyDeviceToHost), err))
             return false;
     }
+    if (auto* routes=m_.tp_routes())
+        return routes->prompt(il,T,h_ids_,x,w,rows_,out,st,err,staged && routes->ahead(T));
     const int buf = il & 1;
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
     if (layer_is_exl3(el)) {
@@ -402,7 +443,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
         if (!stage_ok(stop_prefetch(), err)) return false;
         ahead_ = false;
-        if (!has_stq_ && tier_ && (int64_t) T * K >= prefillp::kAheadPairs) ahead_ = start_ahead();
+        if (!has_stq_ && tier_ && prefillp::ahead_enabled((int64_t) T * K)) ahead_ = start_ahead();
     }
     ahead_primed_ = false;
     const cudaEvent_t input_ready = staged ? ids_ev_in_ : nullptr;
@@ -593,11 +634,15 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
         err = "deepseek41: the prompt MMQ path does not cover a shared expert format of this pack";
         return false;
     }
-    float* sg = gu_;
-    float* su = gu_ + (size_t) kSharedRows * nf;
     // the three dense products over sub-chunks of kSharedRows tokens
     for (int t0 = 0; t0 < T; t0 += kSharedRows) {
         const int nc = std::min(kSharedRows, T - t0);
+        if (m_.tensor_pair()) {
+            if (!m_.tp_project(il, true, true, x + (size_t) t0 * n, out + (size_t) t0 * n, nc, stream, err)) return false;
+            continue;
+        }
+        float* sg = gu_;
+        float* su = gu_ + (size_t) kSharedRows * nf;
         const int32_t b[2] = {0, nc};
         put_words(b, sbnd_, 2, stream);
         mmq::quantize(x + (size_t) t0 * n, nullptr, xq1_, gt->type, n, n, nc, stream);

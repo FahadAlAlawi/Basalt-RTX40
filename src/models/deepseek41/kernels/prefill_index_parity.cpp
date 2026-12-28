@@ -285,6 +285,82 @@ void test_indexer(Verdict& v) {
     }
 }
 
+// Measure the same 509 token rows, including the odd final tile, through every
+// plan. Check *ordered* lists, counts and the end guard of the 160 MiB arena.
+void bench_long(Verdict& v) {
+    constexpr int T = 509;
+    constexpr size_t budget = 160u << 20;
+    Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 51, 0.03f));
+    Dev<uint16_t> wp(rand_bf16((size_t) kIdxHeads * D, 55, 0.03f));
+    Dev<float> qr(randn((size_t) T * 1280, 53, 1.f)), x(randn((size_t) T * D, 54, 1.f)), dfreq(make_table());
+    Dev<uint8_t> keys(packed_rows(524288, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 56));
+    Dev<int32_t> ids((size_t) T * kTopK), count(T);
+    Dev<uint8_t> ws(budget + 4096);
+    const std::vector<uint8_t> guard(4096, 0x5a);
+    check(cudaMemset(ws.p + budget, 0x5a, guard.size()), "guard");
+    IndexPeer* peer = nullptr;
+    if (std::getenv("BASALT_DS41_DUAL_INDEX")) {
+        for (int d : {1,0}) {
+            check(cudaSetDevice(d), "peer test device");
+            check(cudaDeviceEnablePeerAccess(1-d, 0), "peer access");
+        }
+        peer = open_index_peer(0, 1);
+        v.expect(peer != nullptr, "peer scratch");
+    }
+    for (int rows : {16384, 65536, 131072, 262144, 524288}) {
+        std::vector<int32_t> pos(T), expected, sizes;
+        for (int i = 0; i < T; ++i) pos[i] = 2 * rows - T + i;
+        Dev<int32_t> dpos(pos);
+        for (int plan : {0, 1, 8, 2, 4, 5, 6, 7, 12, 14, 0}) {
+            const int step = index_batch_rows(budget, rows + 1, 1024, plan, IndexMode::Full);
+            auto run = [&](void* stream) {
+                for (int t = 0; t < T; t += step) {
+                    const int n = std::min(step, T - t);
+                    IndexerArgs a;
+                    a.mode = IndexMode::Full; a.format = CacheFormat::Fp8;
+                    a.ratio = 2; a.n_comp = (pos[t + n - 1] + 1) / 2;
+                    a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
+                    a.comp_ik = keys.p; a.out_ids = ids.p + t * kTopK; a.out_n = count.p + t;
+                    indexer_select_batch(a, qr.p + t * 1280, x.p + t * D, dpos.p + t, n, ws.p, stream, plan);
+                }
+            };
+            run(nullptr);
+            check(cudaDeviceSynchronize(), "long prefill");
+            const auto got = ids.down(), n = count.down();
+            if (expected.empty()) { expected = got; sizes = n; }
+            std::vector<uint8_t> pad(guard.size());
+            check(cudaMemcpy(pad.data(), ws.p + budget, pad.size(), cudaMemcpyDeviceToHost), "guard check");
+            const bool ok = got == expected && n == sizes && pad == guard;
+            v.expect(ok, "same ordered long index lists, sizes, workspace guard");
+            const double us = bench_stream_us(run, 8);
+            std::printf("LONG_INDEX rows=%d plan=%d step=%d match=%d us=%.3f\n", rows, plan, step, (int) ok, us);
+            if (peer) {
+                auto pair = [&](void* stream) {
+                    // Include an odd subchunk boundary and the incremental copy
+                    // of the next prefix, then restart with the same addresses.
+                    for (int offset : {0, 251}) {
+                        IndexerArgs a;
+                        a.w_q = wq.p; a.w_proj = wp.p; a.rope_freq = dfreq.p;
+                        a.comp_ik = keys.p; a.out_ids = ids.p + offset * kTopK; a.out_n = count.p + offset;
+                        indexer_select_pair(*peer, a, qr.p + offset * 1280, x.p + offset * D, dpos.p + offset,
+                                            pos[offset], offset ? T - offset : 251, step, ws.p, stream, plan, !offset);
+                    }
+                };
+                check(cudaMemset(ids.p, 0xcd, ids.n * sizeof(int32_t)), "clear ids");
+                check(cudaMemset(count.p, 0xcd, count.n * sizeof(int32_t)), "clear counts");
+                pair(nullptr);
+                check(cudaDeviceSynchronize(), "peer index");
+                check(cudaMemcpy(pad.data(), ws.p + budget, pad.size(), cudaMemcpyDeviceToHost), "guard check");
+                const bool match = ids.down() == expected && count.down() == sizes && pad == guard;
+                v.expect(match, "peer index ordered lists, sizes, workspace guard");
+                std::printf("PAIR_INDEX rows=%d plan=%d step=%d match=%d us=%.3f\n", rows, plan, step, (int) match,
+                            bench_stream_us(pair, 3));
+            }
+        }
+    }
+    close_index_peer(peer);
+}
+
 void bench() {
     const int T = 1024, n_comp = 3000;
     Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 51, 0.03f)), wkv(rand_bf16((size_t) kLatent * D, 52, 0.02f));
@@ -314,6 +390,7 @@ void bench() {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     Verdict v;
     test_gemm(v);
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
@@ -324,6 +401,7 @@ int main() {
     }
     g_fmt = CacheFormat::Fp8;
     bench();
+    bench_long(v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

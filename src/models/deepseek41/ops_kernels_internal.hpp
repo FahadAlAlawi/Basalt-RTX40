@@ -289,7 +289,7 @@ public:
                                   void* stream, std::string& err) override;
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
-                              std::string& err) override;
+                              std::string& err, void* rows_ready = nullptr, int segments = 1) override;
     void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
         overlap_fn_ = fn;
         overlap_ctx_ = ctx;

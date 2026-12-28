@@ -41,10 +41,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.tokens = w.win.data();
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
-        w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
+        if (w.T > 1 && s.prompt_fold_row_picks()) w.d.row_tokens = w.out.data();
+        else w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
         return;
     }
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    if (proposal_mode == ProposalMode::target_only) limit = 1;
     const int own_limit = s.window_limit(sl.p);
     const int room = (int) std::min<int64_t>({slot_context(b) - sl.p, limit, own_limit > 0 ? own_limit : INT64_MAX});
     const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
@@ -296,7 +298,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.a = a;
     w.line = line;
     w.fin = fin;
-    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    w.want = fin == nullptr && s.max_window() > 1 && proposal_mode != ProposalMode::target_only
+        ? drafts_ahead(T, s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more than
     // max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)

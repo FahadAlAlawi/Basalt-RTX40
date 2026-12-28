@@ -24,11 +24,13 @@
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
+#include "basalt/core/trial_plan.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_internal.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
+#include "models/deepseek41/tp_routes.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include <cuda_runtime.h>
@@ -36,6 +38,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -70,6 +74,13 @@ public:
     }
     ~PrefillImpl() override {
         detach();
+        close_split_shares();
+        if (shared_st_) {
+            core::OnDevice here(dev_[0]);
+            if (shared_in_) cudaEventDestroy(shared_in_);
+            if (shared_out_) cudaEventDestroy(shared_out_);
+            cudaStreamDestroy(shared_st_);
+        }
         for (int il = 0; il < g_.n_layers && (size_t) il * 3 + 2 < ev_.size(); ++il) {
             core::OnDevice here(dev_[(size_t) m_.card_of(il)]);
             for (int q = 0; q < 3; ++q)
@@ -111,6 +122,16 @@ public:
         }
         const size_t q8 = std::max<size_t>(kernels::native_q8_1_bytes((int) std::max<size_t>(cols, n), 8), 1 << 16);
         host_ = &m_.prompt_host();
+        const char* overlap = std::getenv("BASALT_DS41_TP_OVERLAP");
+        if (m_.tensor_pair() && cap_ >= prefillp::kHomeChunk && overlap && std::atoi(overlap) == 1) {
+            core::OnDevice here(dev_[0]);
+            if (cudaStreamCreateWithFlags(&shared_st_, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&shared_in_, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&shared_out_, cudaEventDisableTiming) != cudaSuccess) {
+                err = "deepseek41: cannot create the tensor shared expert stream";
+                return false;
+            }
+        }
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(dev_[c]);
             Card& cd = cd_[c];
@@ -126,7 +147,7 @@ public:
                 p = (std::remove_reference_t<decltype(p)>) v;
                 return true;
             };
-            // Alias buffers with strictly disjoint single-stream layer lifetimes (19*C*n -> 11*C*n):
+            // Alias buffers with disjoint lifetimes (19*C*n -> 11*C*n):
             // - kv_dev [5*C*n] is live only in Engram (before attention); x2 [4*C*n] and attn/moe [C*n] live strictly after it.
             // - attn dies at attention hc_post before moe is written by routed FFN.
             // - cur holds only the first attention input, consumed before the shared FFN writes sh.
@@ -224,9 +245,24 @@ public:
     }
 
     void open_split_shares(int total_tokens, bool allow_skip = true) override {
-        if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
+        static const bool small = std::getenv("BASALT_DS41_SMALL_SHARE") &&
+                                  std::atoi(std::getenv("BASALT_DS41_SMALL_SHARE")) == 1;
+        const int test = core::trial::helpers();
+        if (test >= 0 && test != 2 && cap_ <= prefillp::kShortChunk && (split_share_[0] || split_share_[1]))
+            close_split_shares();
+        const int minimum = (test < 0 ? small : test > 0) && !m_.prompt_dims().stq_dq_bytes ? 48 : kMinSplitShareTokens;
+        if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < minimum) return;
         if (split_share_[0] || split_share_[1] || split_stq_[0] || split_stq_[1]) {
-            if (!split_share_skip_ || allow_skip) return;
+            if (!split_share_skip_ || allow_skip) {
+                if (retain_helpers()) {
+                    for (int c = 0; c < nc_; ++c)
+                        if (cd_[c].ffn && split_share_[c])
+                            cd_[c].ffn->set_split_share(split_share_[c].get(), helper_rates_[c]);
+                    if (std::getenv("BASALT_DS41_TRACE"))
+                        basalt::log::info("basalt pilot", "rebound split helpers cap %d", cap_);
+                }
+                return;
+            }
             close_split_shares();
         }
         const size_t slot = m_.prompt_host().slot;
@@ -250,7 +286,31 @@ public:
             }
         }
         const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
-        const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
+        // NVML initialization can dominate a short read, even when neither
+        // helper fits. Cache only fixed hardware rates for this loaded model.
+        // Free memory, headroom, and the cost of this chunk are always live.
+        static const bool cache_rates = std::getenv("BASALT_DS41_CACHE_RATES") &&
+                                         std::atoi(std::getenv("BASALT_DS41_CACHE_RATES")) == 1;
+        const bool trace_rates = cache_rates && std::getenv("BASALT_DS41_TRACE");
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = trace_rates ? Clock::now() : Clock::time_point{};
+        auto& host = m_.prompt_host();
+        core::DeviceRates r[2]{};
+        int hits = 0;
+        for (int c = 0; c < 2; ++c) {
+            if (cache_rates && !core::trial::refresh_rates() && host.split_device[c] == dev_[c]) {
+                r[c] = host.split_rates[c];
+                ++hits;
+            } else {
+                r[c] = core::device_rates(dev_[c]);
+                if (cache_rates && r[c].link_bytes > 0 && r[c].sm_hz > 0) {
+                    host.split_rates[c] = r[c];
+                    host.split_device[c] = dev_[c];
+                }
+            }
+        }
+        if (trace_rates)
+            basalt::log::info("basalt pilot", "split hardware hits %d ms %.4f", hits, ms_since(t0, Clock::now()));
         prefill::ShareRates rates[2]{};
         for (int c = 0; c < 2; ++c) {
             const core::DeviceRates &rm = r[c], &rp = r[1 - c];
@@ -306,7 +366,7 @@ public:
         for (int c = 0; c < 2; ++c) {
             if (yl > 0 && m_.tier_lo(c) >= yl)
                 max_t_c[c] = std::min<int>(max_t, (int) std::min<int64_t>(cap_, past_yl));
-            if ((int64_t) max_t_c[c] * (int64_t) g_.n_used >= prefillp::kAheadPairs)
+            if (prefillp::ahead_enabled((int64_t) max_t_c[c] * g_.n_used))
                 ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
         }
         const auto make_dims = [&](int lexp, int lrows, int bufs, int stage_bufs) {
@@ -327,7 +387,7 @@ public:
         const auto try_open = [&](int c, int lexp, int lrows, int bufs) -> bool {
             const int p = 1 - c;
             const uint64_t base_peer_keep = ahead_need[p] + std::max(kSplitShareHeadroom, floor_c[p]);
-            const uint64_t need_main = basalt::prefill::mmq::q8_bytes(2048, g_.n_embd) + ahead_need[c] +
+            const uint64_t need_main = prefill::PeerShare::main_bytes(make_dims(lexp, lrows, bufs, 0)) + ahead_need[c] +
                                        std::max(kSplitShareHeadroom, floor_c[c]);
             uint64_t free_p = 0, free_m = 0, tot = 0;
             std::string why;
@@ -354,14 +414,22 @@ public:
             if (free_p < prefill::PeerShare::peer_bytes(d) + base_peer_keep) return false;
             auto sh = std::make_unique<prefill::PeerShare>();
             std::string ignore;
-            if (!sh->open(dev_[c], dev_[p], d, ignore)) return false;
+            if (!sh->open(dev_[c], dev_[p], d, ignore, m_.prompt_host().split_arena[c])) return false;
+            if (sh->using_arena() && std::getenv("BASALT_DS41_TRACE"))
+                basalt::log::info("basalt pilot", "reused host arena %d->%d bytes %llu", c, p,
+                                  (unsigned long long) prefill::PeerShare::arena_bytes(d));
+            if (std::getenv("BASALT_DS41_TRACE"))
+                basalt::log::info("basalt pilot", "helper %d->%d buffers %d experts %d rows %d", c,p,sb,lexp,lrows);
             split_share_[c] = std::move(sh);
+            helper_rates_[c] = rates[c];
             if (cd_[c].ffn) cd_[c].ffn->set_split_share(split_share_[c].get(), rates[c]);
             return true;
         };
         for (int c = 0; c < 2; ++c) {
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr; t && t->peer_share()) continue;
+            static const bool large = std::getenv("BASALT_DS41_GROUP") && std::atoi(std::getenv("BASALT_DS41_GROUP")) == 1;
+            if (large && cap_ >= prefillp::kHomeChunk && try_open(c, 12, 4096, 3)) continue;
             if (!try_open(c, 6, 2048, 3)) (void) try_open(c, 6, 1024, 2);
         }
         split_share_skip_ = allow_skip;
@@ -370,8 +438,16 @@ public:
                               split_share_[0] ? "active" : "off", split_share_[1] ? "active" : "off", cap_);
     }
 
-    void close_split_shares() override {
+    bool retain_helpers() const {
+        static const bool cache = std::getenv("BASALT_DS41_KEEP_HELPERS") &&
+                                  std::atoi(std::getenv("BASALT_DS41_KEEP_HELPERS")) == 1;
+        const int test = core::trial::helpers();
+        return (test < 0 ? cache : test == 2) && nc_ == 2 && cap_ <= prefillp::kShortChunk && !m_.prompt_dims().stq_dq_bytes;
+    }
+
+    void close_split_shares(bool idle = false) override {
         if (!split_share_[0] && !split_share_[1] && !split_stq_[0] && !split_stq_[1]) return;
+        if (idle && retain_helpers()) return;
         sync_streams();
         for (int c = 0; c < nc_; ++c) {
             if (cd_[c].ffn) {
@@ -390,7 +466,11 @@ public:
 
     void detach() override {
         sync_streams();
-        close_split_shares();
+        if (auto* routes=m_.tp_routes()) {
+            std::string error;
+            if (!routes->restore_cache(error)) basalt::log::error("basalt deepseek41","prompt cache restore failed: %s",error.c_str());
+        }
+        close_split_shares(/*idle=*/true);
         cancel_ahead();
         layer_tap = {};
         chunk_done = {};
@@ -490,6 +570,8 @@ public:
             if (callbacks.stop && callbacks.stop()) {
                 finish_reads(ahead_);
                 ahead_ = EngramReads{};
+                if (auto* routes=m_.tp_routes())
+                    if (!routes->restore_cache(err)) return false;
                 break;
             }
         }
@@ -522,11 +604,25 @@ private:
             const int64_t q = pos0 - np + j;
             prev[j] = q >= 0 ? hist[(size_t) q] : 0;
         }
+        unsigned readers = 0;
+        if (en.type == kEngramMxfp8 && en.row_bytes == 264 && m_.engram_reader().ram_bytes()) {
+            const char* value = std::getenv("BASALT_DS41_ENGRAM_READERS");
+            if (value && value[0] >= '1' && value[0] <= '8' && !value[1]) readers = unsigned(value[0] - '0');
+        }
         for (size_t k = 0; k < en.layers.size(); ++k) {
             std::vector<int32_t> ids((size_t) T * n_cols);
+            const auto start = std::chrono::steady_clock::now();
             engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
             std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
+            const auto ready = std::chrono::steady_clock::now();
+            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k), readers);
+            if (readers && std::getenv("BASALT_DS41_TRACE")) {
+                const auto done = std::chrono::steady_clock::now();
+                basalt::log::info("basalt pilot", "Engram RAM layer %d tokens %d readers %u hash_us %lld issue_us %lld",
+                                  en.layers[k], T, rows.size() < 49152 ? 0u : readers,
+                                  (long long) std::chrono::duration_cast<std::chrono::microseconds>(ready-start).count(),
+                                  (long long) std::chrono::duration_cast<std::chrono::microseconds>(done-ready).count());
+            }
         }
     }
 
@@ -538,7 +634,7 @@ private:
     }
 
     // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
-    // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32`)
+    // H2D and the dequant land under the layers that run before it. A raw format the card expands (IQ or MXFP8)
     // crosses as its own bytes and is dequantized there; any other expands on the CPU into two pinned pieces, a piece's
     // slot refilled only once its own copy is done. The layer's stream waits on stage_ready where it reads the rows;
     // the work waits on stage_free, the previous user of rows_all.
@@ -554,6 +650,22 @@ private:
         t.io += ms_since(io0, std::chrono::steady_clock::now());
         const size_t raw_bytes = nr * en.row_bytes;
         DS_CUDA(cudaStreamWaitEvent(cd.stage_st, cd.stage_free, 0));
+        // Keep the same reader, device staging buffers and stream dependencies.
+        // MXFP8 table rows use a different block layout from the packed matrices.
+        const char* gpu_rows = std::getenv("BASALT_DS41_ENGRAM_GPU");
+        if (gpu_rows && std::strcmp(gpu_rows, "1") == 0 && en.type == kEngramMxfp8 &&
+            nr > 0 && en.row_values == 256 && en.row_bytes == 264 && raw_bytes <= cd.stage_raw_bytes) {
+            const auto upload = std::chrono::steady_clock::now();
+            DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
+            t.host += ms_since(upload, std::chrono::steady_clock::now());
+            engram_mxfp8_expand(cd.stage_raw, nr, cd.rows_all, cd.stage_st);
+            DS_CUDA(cudaPeekAtLastError());
+            DS_CUDA(cudaEventRecord(cd.stage_ready, cd.stage_st));
+            if (std::getenv("BASALT_DS41_TRACE"))
+                basalt::log::info("basalt pilot", "Engram GPU layer %d tokens %d rows %zu bytes %zu",
+                                  en.layers[k], T, nr, raw_bytes);
+            return true;
+        }
         if (nr > 0 && en.row_values == 256 && en.row_bytes == kernels::iq_row_bytes(en.type, 256) &&
             kernels::embed_type_supported(en.type) && raw_bytes <= cd.stage_raw_bytes) {
             DS_CUDA(cudaMemcpyAsync(cd.stage_raw, raw(cur, k), raw_bytes, cudaMemcpyHostToDevice, cd.stage_st));
@@ -607,6 +719,10 @@ private:
         return t ? (const float*) t->ptr : nullptr;
     }
     void sync_streams() {
+        if (shared_st_) {
+            core::OnDevice here(dev_[0]);
+            cudaStreamSynchronize(shared_st_);
+        }
         for (int c = 0; c < nc_; ++c) {
             if (!st_[c]) continue;
             core::OnDevice here(dev_[c]);
@@ -726,6 +842,9 @@ private:
         // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
         // attention has written the cache, the chunk is done. A dump still gets all of it.
         const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
+        if (auto* routes=m_.tp_routes())
+            if (!routes->prompt_cache(n_ffn,T,cut_-pos0,err)) return fail(err);
+        prefillp::sample_position = pos0;
         {
             std::vector<int> layer_tokens((size_t) n_ffn);
             for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
@@ -786,6 +905,7 @@ private:
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
         ticks_.resize((size_t) n_run);
+        int shared_layers = 0;
         for (int il = 0; il < n_run; ++il) {
             core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
@@ -863,9 +983,22 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
-                    if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, cd.rw, err)) return fail(err);
+                    // TpPair has its own MMQ contexts and scratch. Both branches only read nx,
+                    // and write disjoint outputs. Join before cd.sum overwrites nx or the next
+                    // attention projection reuses rank scratch. Only prompt work runs here.
+                    const bool fork = shared_st_ && Tf >= 2048;
+                    if (fork) {
+                        DS_CUDA(cudaEventRecord(shared_in_, st));
+                        DS_CUDA(cudaStreamWaitEvent(shared_st_, shared_in_, 0));
+                    }
+                    if (!cd.ffn->shared(il, Tf, nx, cd.sh, fork ? shared_st_ : st, err)) return fail(err);
+                    if (fork) DS_CUDA(cudaEventRecord(shared_out_, shared_st_));
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
+                    if (fork) {
+                        DS_CUDA(cudaStreamWaitEvent(st, shared_out_, 0));
+                        ++shared_layers;
+                    }
                 } else {
                     if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
                     if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
@@ -905,9 +1038,15 @@ private:
         if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
+            static const bool traced = std::getenv("BASALT_DS41_TRACE") != nullptr;
+            if (traced && shared_layers)
+                basalt::log::info("basalt pilot", "TP shared stream %d layers %d tokens", shared_layers, T);
             for (int il = 0; il < n_run; ++il) {
-                attn_ms += elapsed_ms(ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
-                ffn_ms += elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
+                const float a = elapsed_ms(ev_[(size_t) il * 3], ev_[(size_t) il * 3 + 1]);
+                const float f = elapsed_ms(ev_[(size_t) il * 3 + 1], ev_[(size_t) il * 3 + 2]);
+                attn_ms += a;
+                ffn_ms += f;
+                if (traced) basalt::log::info("basalt pilot", "timing %lld %d %d %.3f %.3f", (long long) pos0, T, il, a, f);
             }
             // the whole is each card's span, end to end; events only time across one card's timeline
             const int last0 = std::min(n_run, nc_ > 1 ? xcut_ : n_run) - 1;
@@ -950,10 +1089,13 @@ private:
     bool peer_ = false;   // the cards can copy to each other's memory directly
     LayerOps* op_[2] = {nullptr, nullptr};
     cudaStream_t st_[2] = {nullptr, nullptr};
+    cudaStream_t shared_st_ = nullptr;
+    cudaEvent_t shared_in_ = nullptr, shared_out_ = nullptr;
     int dev_[2] = {0, 0};
     Card cd_[2];
     std::unique_ptr<prefill::PeerShare> split_share_[2];   // [0]: card 0->1, [1]: card 1->0 temporary prompt helpers
     bool split_share_skip_ = false;
+    prefill::ShareRates helper_rates_[2]{};
     std::unique_ptr<StqPeerPrefill> split_stq_[2];         // [0]: card 0->1, [1]: card 1->0 temporary STQ prompt helpers
     std::vector<cudaEvent_t> ev_;
     cudaEvent_t ev_link_ = nullptr;   // card 0's part, queued to the hand-off (recorded on card 0)

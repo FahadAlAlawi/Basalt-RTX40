@@ -11,6 +11,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -54,6 +55,9 @@ struct EngramArgs {
 /// `keep` ([T], 1 for text tokens, 0 for embedding tokens) may be null.
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream);
+
+/// Expand the standalone MXFP8 Engram table: eight [scale, 32 codes] blocks per 256-value row.
+void engram_mxfp8_expand(const uint8_t* raw, std::size_t rows, float* out, void* stream);
 
 /// Hash constants of the Engram row lookup (the pack's meta.engram and the GGUF's token map).
 struct EngramHashParams {

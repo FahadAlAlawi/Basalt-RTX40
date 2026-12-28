@@ -2,6 +2,7 @@
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "basalt/kernels/pdl.hpp"
 
+#include "models/deepseek41/tp_heads.hpp"
 namespace basalt::models::deepseek41 {
 
 CompressArgs KernelOps::compress_args(int il) {
@@ -173,7 +174,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    if (touched(il, At::Qb)) {   // and before the heads' rotation
+    if (m_.tp_heads()) {
+        // The two Q-B matrices consume the same normalized latent after the branch join.
+    } else if (touched(il, At::Qb)) {   // and before the heads' rotation
         kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
         adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
         rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
@@ -183,7 +186,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
-    if (n_segs == 1) {
+    if (n_segs == 1 && !m_.tp_heads()) {
         const int32_t* dp = dpos(0);
         MqaArgs a;
         a.n_tokens = nr[0];
@@ -230,10 +233,25 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 ba.row_local[row0[i] + t] = (uint8_t) t;
             }
         }
+        if (auto* heads=m_.tp_heads()) {
+            // A two-session TP window runs layers 0..39 in order. Until
+            // either source changes, the same segment rows see exactly the
+            // preceding layer's selected IDs, KV and visibility limits.
+            // Always reload at a source layer, including the first in a
+            // new window. The sliding ring itself changes at every layer.
+            const bool same=n_segs==2 && m_.tp_routes() && il>0 && ratio && !indexing && !compressing &&
+                index_source(il)>=0 && index_source(il)==index_source(il-1) && ks>=0 && kv_source(il-1)==ks &&
+                g_.compress_ratio[(size_t)il-1]==ratio;
+            return heads->decode(il,ba,xq2_,out,stream,err,same);
+        }
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+    if (m_.tensor_pair()) {
+        attn_groups_q8(xq_, ow, R, oa_, stream);
+        return m_.tp_project(il, false, false, oa_, out, R, stream, err);
+    }
     attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);

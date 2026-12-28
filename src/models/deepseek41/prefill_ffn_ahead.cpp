@@ -4,6 +4,18 @@
 
 namespace basalt::models::deepseek41 {
 
+void PrefillFfnImpl::rebalance(int tl, const std::vector<int>& counts, const std::vector<int>& ram, int take,
+                               std::vector<uint8_t>& away) const {
+    if (!peer_percent_ || counts.size() != (size_t) g_.n_expert || !take) return;
+    std::vector<int> copies;
+    for (int e = 0; e < g_.n_expert; ++e) {
+        const auto src = tier_->locate(tl, e);
+        if (src.peer || (!src.dev && !src.pinned)) return;
+        if (src.dev && counts[e] > 0 && tier_->pinned_blob(tl, e)) copies.push_back(e);
+    }
+    prefillp::balance_rows(counts, ram, std::move(copies), take, peer_percent_, away);
+}
+
 // The second card that computes layer `tl`'s peer experts in --gpu-mode peer or --gpu-mode split, or null without one.
 StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl) const {
     if (!stq_peers_.empty() && tier_) {
@@ -75,6 +87,8 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
         }
         prefill::PeerShare::Expert x1;
         x1.blob = src.peer ? src.peer : src.pinned;
+        if (!x1.blob && sample_ && src.dev) x1.blob = tier_->pinned_blob(tl, e);
+        if (!x1.blob) { err = "deepseek41: peer source went away"; return false; }
         x1.on_peer = src.peer != nullptr;
         x1.tok = tok[i].data();
         x1.pair = pair_idx[i].data();
@@ -87,6 +101,13 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
     if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr, input_ready_event)) return false;
+    if (sample_) {
+        int copies = 0;
+        for (int e : peer) copies += tier_->locate(tl, e).dev != nullptr;
+        basalt::log::info("basalt pilot", "pos %lld layer %d tokens %d ahead %d target %d experts %zu copies %d rows %lld reduce %d",
+                          (long long) prefillp::sample_position, il, T, (int) ahead_, peer_percent_, peer.size(), copies,
+                          (long long) (end - at), (int) red.active);
+    }
     if (red.active) {
         peer_acc = dst;
         for (size_t i = 0; i < peer.size(); ++i)
@@ -140,6 +161,8 @@ void PrefillFfnImpl::prepare_peer(int il) {
         const core::ExpertTier::Source src = tier_->locate(tl, e);
         prefill::PeerShare::Expert x1;
         x1.blob = src.peer ? src.peer : src.pinned;
+        if (!x1.blob && sample_ && src.dev) x1.blob = tier_->pinned_blob(tl, e);
+        if (!x1.blob) return; // run() checks sources before submitting the layer.
         x1.on_peer = src.peer != nullptr;
         ex.push_back(x1);
     }
@@ -200,7 +223,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                 std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err, void* input_ready_event) {
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
-    if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
+    if (prefillp::ahead_enabled((int64_t) T * K)) return true;
     int pinned = 0;
     for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
     if (pinned == 0 && !tier_->peer()) return true;
@@ -310,6 +333,13 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows, T, /*use_lead=*/false);
         peer.insert(peer.end(), ram.begin(), ram.begin() + take);
         for (int e : peer) stays[(size_t) e] = 1;
+        if (peer_percent_ && cpu.pair.empty() && T >= 512) {
+            std::vector<int> counts(g_.n_expert);
+            for (int e : used) counts[e] = (int) by[e].size();
+            rebalance(tl, counts, ram, take, stays);
+            peer.clear();
+            for (auto i = used.rbegin(); i != used.rend(); ++i) if (stays[*i]) peer.push_back(*i);
+        }
     }
     if (cpu.pair.empty() && peer.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
@@ -397,6 +427,7 @@ void PrefillFfnImpl::plan_peer() {
         const int take = peer_count(l, std::vector<int64_t>(ram.size(), each), main_rows, main_bytes, peer_rows,
                                     layer_tokens_[(size_t) l], /*use_lead=*/true);
         for (int i = 0; i < take; ++i) on_peer_[(size_t) l][(size_t) ram[(size_t) i]] = 1;
+        if (sample_) rebalance(l, previous_counts_[l], ram, take, on_peer_[l]);
     }
 }
 
@@ -593,6 +624,11 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
     // after them
     const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
+    if (sample_) {
+        auto& previous = previous_counts_[il - tier_lo_];
+        previous.resize(NE);
+        for (int e = 0; e < NE; ++e) previous[e] = (int) by[e].size();
+    }
     auto here = [&](int e) { return away[(size_t) e] ? (int64_t) 0 : (int64_t) by[(size_t) e].size(); };
     int32_t tok_n = 0;
     std::vector<int64_t> start((size_t) NE + 1, 0);

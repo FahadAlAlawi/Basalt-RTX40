@@ -39,13 +39,20 @@ public:
     static uint64_t main_bytes(const Dims& d);
     static uint64_t peer_bytes(const Dims& d);
     static uint64_t host_bytes(const Dims& d);
+    // A model may reserve one mapped block per direction before the RAM tier opens.
+    // Share owners borrow it exclusively through the last copy on either card.
+    struct HostArena;
+    static std::shared_ptr<HostArena> reserve_host(size_t bytes);
+    static uint64_t arena_bytes(const Dims& d);
+    bool using_arena() const;
 
     PeerShare();
     ~PeerShare();
     PeerShare(const PeerShare&) = delete;
     PeerShare& operator=(const PeerShare&) = delete;
 
-    bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+    bool open(int main_device, int peer_device, const Dims& d, std::string& err,
+              const std::shared_ptr<HostArena>& arena = {});
 
     /// One launch as the caller's steps see it (second card).
     struct Launch {

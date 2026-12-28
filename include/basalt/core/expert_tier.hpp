@@ -278,6 +278,17 @@ public:
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
     /// copied before it returns. Homes stay.
     void lend_all();
+    /// A separate tensor-parallel cache owns all device products. Keep the
+    /// complete, frozen RAM tier and its CPU pool, retire only duplicate copies.
+    bool retire_frozen_copies() {
+        if (!s_.diag_tier_frozen || tier_failed_ || !peers_.empty() || homes_.main || homes_.file ||
+            homes_.ram!=n_expert_ || exact_per_layer_>0 || lent_per_layer_ || lent_bytes_) return false;
+        lend_all();
+        if (cache_.valid() || slots()!=0 || tier_failed_) return false;
+        lent_per_layer_=planned_per_layer_=ext_n_=0;
+        for (auto& layer:recall_) layer.clear();
+        return true;
+    }
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).

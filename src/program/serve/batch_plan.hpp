@@ -429,6 +429,9 @@ public:
 /// Adapted from NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp and controller.cpp.
 class DraftCost {
 public:
+    // Private TP2 runs only. Require actual observations at several widths
+    // before using a preliminary fit. Continue updating it on every round.
+    void early_fit(bool enabled) { early_ = enabled; }
     void set_experts(int n_expert, int k) {
         e_ = (n_expert > 0 && k > 0) ? n_expert : 0;
         k_ = (n_expert > 0 && k > 0) ? std::min(k, n_expert) : 0;
@@ -449,6 +452,8 @@ public:
             v_[i] = kKeep * v_[i] + f[i];
         }
         w_ = kKeep * w_ + 1.0;
+        lo_ = std::min(lo_, rows);
+        hi_ = std::max(hi_, rows);
         ++n_;
         fit();
     }
@@ -465,7 +470,7 @@ public:
     /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
     std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap,
-                            const std::function<int(int)>& trim_rows = {}) {
+                            const std::function<int(int)>& trim_rows = {}, double marginal = 1.0) {
         const int n = (int) joint.size();
         if (n == 0) return {};
         std::vector<int> out((size_t) n, 1);
@@ -484,6 +489,7 @@ public:
         int take = room;
         if (!ok_) {
             if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+            if (early_ && n == 2) take = std::min(take, rounds_ % 3 == 0 ? 6 : 4);
             if (trim_rows && !exec_ok(n + take)) {
                 int best_c = 0, best_d = (std::numeric_limits<int>::max)();
                 for (int cand = 0; cand <= room; ++cand) {
@@ -494,12 +500,17 @@ public:
                 take = best_c;
             }
         } else {
-            double tok = n, best = n / (predict(n) + draft_ms_);
+            const double base = predict(n);
+            double tok = n, best = n / (base + draft_ms_);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
                 if (!exec_ok(n + m)) continue;
-                const double v = tok / (predict(n + m) + draft_ms_);
+                const double measured = predict(n + m);
+                // A private trial can rescale the extra verification cost.
+                // Fit and acceptance continue to use actual observations.
+                const double cost = marginal == 1.0 ? measured : base + marginal * (measured - base);
+                const double v = tok / (cost + draft_ms_);
                 if (v > best) {
                     best = v;
                     take = m;
@@ -521,7 +532,7 @@ private:
     // Non-negative least squares by coordinate descent on the columns scaled to unit RMS, a small ridge on the scaled
     // coefficients (NInfer's SpeculativeCostModel::fit)
     void fit() {
-        if (n_ < kMinWindows || w_ <= 0.0) return;
+        if (w_ <= 0.0 || (n_ < kMinWindows && !(early_ && n_ >= 8 && hi_ - lo_ >= 2))) return;
         double norm[3], g[3][3], r[3], x[3] = {0.0, 0.0, 0.0};
         for (int i = 0; i < 3; ++i) norm[i] = std::sqrt(m_[i][i] / w_);
         for (int i = 0; i < 3; ++i) {
@@ -549,6 +560,8 @@ private:
         ok_ = true;
     }
     static constexpr int64_t kMinWindows = 24;
+    bool early_ = false;
+    int lo_ = (std::numeric_limits<int>::max)(), hi_ = 0;
     int e_ = 0, k_ = 0;
     double m_[3][3] = {}, v_[3] = {}, p_[3] = {}, w_ = 0.0;
     double draft_ms_ = 0.0;

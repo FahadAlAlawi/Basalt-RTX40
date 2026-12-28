@@ -6,6 +6,7 @@
 #include "logprobs.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"
+#include "basalt/core/trial_plan.hpp"
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/trace.hpp"
@@ -30,6 +31,15 @@ static bool draft_cost_on() {
 
 namespace {
 
+bool split_timing() {
+    static const bool on = std::getenv("BASALT_DS41_TRACE") != nullptr;
+    return on;
+}
+
+double split_ms(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
 // One microbatch in flight across a 2-card split pipeline: card 0 has finished decode_batch_stage0, and the
 // background worker runs decode_batch_stage1 on card 1 concurrently with the other microbatch's card-0 work.
 struct SplitPipeJob {
@@ -38,6 +48,7 @@ struct SplitPipeJob {
     std::vector<basalt::model::ModelSession*> ss;
     std::vector<basalt::model::DecodeRequest> rq;
     Clock::time_point t0{};
+    double stage1_ms = 0.;
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
@@ -48,7 +59,7 @@ struct SplitPipeJob {
 
 void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
-    if (w.reading) {
+    if (w.reading && !w.d.row_tokens) {
         w.d.row_tokens = nullptr;
         w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];
     } else if (w.T > 1) {
@@ -94,7 +105,9 @@ struct Runtime::SplitPipe {
                     pending = false;
                     job = cur.get();
                 }
+                const auto begin = split_timing() ? Clock::now() : Clock::time_point{};
                 job->res = job->ss[0]->decode_batch_stage1(job->ss.data(), job->rq.data(), (int) job->ss.size());
+                if (split_timing()) job->stage1_ms = split_ms(begin);
                 {
                     std::lock_guard<std::mutex> lk(mu);
                     done = true;
@@ -259,6 +272,33 @@ bool Runtime::batch_round() {
         rows.resize(slots_in.size());
         confident = false;
         const BSlot& s0 = bs[(size_t) slots_in[0]];
+        const int tensor_rows=core::trial::tensor_rows();
+        if (tensor_rows && use_dcost && n_local==2 && total_act==2 && cap>=2) {
+            per_slot_cap=std::min(tensor_rows,cap/2);
+            for (int i=0;i<n_local;++i) {
+                wins[i].cost_planned=true;
+                wins[i].confident=true;
+                slot_window_begin(slots_in[i],wins[i],per_slot_cap);
+                rows[i]=wins[i].T;
+            }
+            return;
+        }
+        // Limit only proposal length. Always advance the target and keep its
+        // committed draft features current so drafting resumes on the next
+        // smaller round, even when another group is still on the second card.
+        static const int limit_at = std::getenv("BASALT_DS41_LIMIT_AT") ? std::atoi(std::getenv("BASALT_DS41_LIMIT_AT")) : 0;
+        static const int max_rows = std::getenv("BASALT_DS41_LIMIT_ROWS") ?
+            std::clamp(std::atoi(std::getenv("BASALT_DS41_LIMIT_ROWS")), 1, 3) : 1;
+        if (proposal_mode == ProposalMode::automatic && limit_at >= 2 && total_act >= limit_at &&
+            slot_session(slots_in[0]).split_pipeline_capable()) {
+            const int trial_rows = core::trial::rows();
+            per_slot_cap = std::min(trial_rows ? trial_rows : max_rows, std::max(1, cap / n_local));
+            for (int i = 0; i < n_local; ++i) {
+                slot_window_begin(slots_in[i], wins[i], per_slot_cap);
+                rows[i] = wins[i].T;
+            }
+            return;
+        }
         if (use_dcost && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
@@ -275,7 +315,9 @@ bool Runtime::batch_round() {
                 for (int k = 0; k < lim; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
-            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows);
+            const unsigned trial = total_act == 2 && n_local == 2 ? (core::trial::tensor_plan() >> 28) & 3 : 0;
+            const double marginal = (trial & 2) ? 0.8 : 1.0;
+            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows, marginal);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -464,9 +506,12 @@ bool Runtime::batch_round() {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
+                const auto t0 = split_timing() ? Clock::now() : Clock::time_point{};
                 const basalt::model::Result r0 =
                     next_job->ss[0]->decode_batch_stage0(next_job->ss.data(), next_job->rq.data(), (int) next_job->ss.size());
+                const double stage0 = split_timing() ? split_ms(t0) : 0.;
                 std::unique_ptr<SplitPipeJob> prev = split_pipe_->wait_stage1();
+                const double join = split_timing() ? split_ms(t0) : 0.;
                 if (!r0.ok()) return failed(r0.message);
                 DraftPlan dp;
                 if (!accept_job(*prev, dp)) return false;
@@ -478,7 +523,15 @@ bool Runtime::batch_round() {
                 }
                 stats_lookups_begin();
                 split_pipe_->launch(std::move(next_job));
-                return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
+                if (!split_timing()) return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
+                const double ready = split_ms(t0);
+                const bool ok = draft_and_end_job(*prev, dp, /*card1_busy=*/true);
+                const double done = split_ms(t0);
+                int sum = 0;
+                for (int r : rows) sum += r;
+                basalt::log::info("basalt pilot", "split %d %zu %d %zu stage0 %.3f stage1 %.3f wait %.3f accept %.3f draft_end %.3f",
+                                  total_act, avail.size(), sum, dp.ds.size(), stage0, prev->stage1_ms, join-stage0, ready-join, done-ready);
+                return ok;
             }
         }
         // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
@@ -589,6 +642,11 @@ bool Runtime::batch_round() {
     const bool dcost_on = !any_reading && use_draft_cost(slot_session(act[0]), n_act);
     if (dcost_on) {
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
+        static const bool early=[] {
+            const auto* v=std::getenv("BASALT_DS41_TP_CALIBRATE");
+            return v && *v=='1' && !v[1];
+        }();
+        dcost.early_fit(early && n_act==2 && ex.first==384 && ex.second==6);
         dcost.set_experts(ex.first, ex.second);
     }
     // DraftCost prices each draft row against a single-window t(R) = a + b R + c U(R) model (pruning down to 1 row/slot
@@ -816,6 +874,10 @@ bool Runtime::batch_round() {
     // (a round that reads prompt rows is not the steady state the group means follow: they stay out of them)
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+    if (split_timing() && n_act==2 && !any_reading && dcost_on)
+        std::fprintf(stderr,"basalt pilot: TP verify %d tokens %d target_us %lld draft_us %lld round_us %lld\n",
+                     round_win_rows,round_tokens,(long long)(round_win_ms*1000),(long long)(round_draft_ms*1000),
+                     (long long)(round_ms*1000));
     if (bandits) spolicy.observe(round_tokens, round_ms);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;

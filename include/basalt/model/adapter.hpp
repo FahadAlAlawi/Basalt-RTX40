@@ -413,6 +413,9 @@ public:
     virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
     /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
     virtual bool prompt_fold_headless() const { return false; }
+    /// Some verifiers require a pick buffer for each row of a multi-token segment.
+    /// The server discards those picks and commits all forced tokens.
+    virtual bool prompt_fold_row_picks() const { return false; }
     /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
     /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
     virtual int first_window_rows() const { return 1; }

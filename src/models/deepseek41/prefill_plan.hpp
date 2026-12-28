@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,18 @@ constexpr int kStepPrompt = 12;                    // a prompt this short reads 
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 
+// A tensor pair owns one layer range and two projection ranks. Never treat the
+// second rank as a second KV owner, or the owner of a second layer range.
+inline int index_partner(int owner, int primary, int split_other, int tensor_other) {
+    if (owner != primary) return -1;
+    const int peer = tensor_other >= 0 ? tensor_other : split_other;
+    return peer != owner ? peer : -1;
+}
+
+inline int idle_grid(bool wide, bool split, bool tensor) {
+    return wide && (split || tensor) ? kMaxChunk : kHomeChunk;
+}
+
 /// Whether a cached short-prompt workspace of capacity `cached_cap` satisfies a new short prompt of `tokens`
 /// without reallocating (short prompts cap their reusable chunk at `kShortChunk` even for prompts up to `kShortPrompt`).
 inline bool short_prefill_reusable(bool short_prompt, int cached_cap, int tokens) {
@@ -45,6 +58,62 @@ inline bool attn_batch_cacheable(int max_tokens) { return max_tokens > 0 && max_
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (MMQ dense)
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+
+inline bool ahead_enabled(int64_t pairs) {
+    static const char* mode = std::getenv("BASALT_DS41_AHEAD");
+    if (mode && mode[0] == '0' && !mode[1]) return false;
+    if (mode && mode[0] == '1' && !mode[1]) return pairs >= 49152;
+    return pairs >= kAheadPairs;
+}
+
+// Pilot only: for long, full chunks, run mirrored groups to remove a linear
+// position trend. No change to cache contents or admissible context lengths.
+inline thread_local int64_t sample_position = 0;
+inline int peer_percent(int64_t pos, int count, int fixed, bool blocks) {
+    if (blocks && count >= kHomeChunk && pos >= count) {
+        constexpr int table[] = {0, 32, 41, 48, 48, 41, 32, 0};
+        return table[(pos / count - 1) % 8];
+    }
+    return fixed >= 10 && fixed <= 55 ? fixed : 0;
+}
+
+// Change who evaluates each expert, never the selected experts or their
+// weights. Keep the number of RAM transfers on each bus fixed. If those
+// experts are too cold, let the peer also fetch up to 12 hot replicas from
+// their guaranteed pinned backing. The caller excludes file-backed rows.
+inline void balance_rows(const std::vector<int>& hits, const std::vector<int>& ram,
+                         std::vector<int> replicas, int take, int percent, std::vector<uint8_t>& away) {
+    int64_t total = 0, current = 0;
+    for (size_t e = 0; e < hits.size(); ++e) {
+        total += hits[e];
+        if (away[e]) current += hits[e];
+    }
+    const int64_t target = (total * percent + 50) / 100;
+    if (!total || current >= target || take < 1) return;
+    auto hotter = [&](int a, int b) { return hits[a] != hits[b] ? hits[a] > hits[b] : a > b; };
+    std::vector<int> cold(ram.begin(), ram.begin() + take), hot(ram.begin() + take, ram.end());
+    std::sort(cold.rbegin(), cold.rend(), hotter);
+    std::sort(hot.begin(), hot.end(), hotter);
+    size_t i = 0;
+    for (int e : hot) {
+        if (i == cold.size() || current >= target) break;
+        const int gain = hits[e] - hits[cold[i]];
+        if (gain <= 0) break;
+        if (gain >= 2 * (target - current)) continue;
+        away[cold[i++]] = 0;
+        away[e] = 1;
+        current += gain;
+    }
+    int added = 0;
+    std::sort(replicas.begin(), replicas.end(), hotter);
+    for (int e : replicas) {
+        if (added == 12 || current >= target || !hits[e]) break;
+        if (hits[e] >= 2 * (target - current)) continue;
+        away[e] = 1;
+        current += hits[e];
+        ++added;
+    }
+}
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -147,6 +216,7 @@ struct Dims {
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
     uint64_t stq_dq_bytes = 0;        // double-buffered FP16 dequant weights + cuBLAS room for STQ/EXL3 packs (0 otherwise)
     bool native_experts = true;       // some layer's experts run the MMQ products; false: every layer's are STQ/EXL3
+    bool paired_routes = false;       // both rank-local product and staging buffers already exist at model attach
 };
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
@@ -155,9 +225,11 @@ inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
     // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     // STQ/EXL3 layers take x as FP16 (2*n), MMQ ones as q8_1 (n*36/32); a pack with both kinds holds both buffers.
-    const uint64_t tok_act = (d.stq_dq_bytes > 0 ? 2 * n : 0) + (d.native_experts ? n * 36 / 32 : 0);
+    const uint64_t tok_act = (d.stq_dq_bytes > 0 ? 2 * n : 0) + (d.native_experts && !d.paired_routes ? n * 36 / 32 : 0);
+    // The owner still stores its full set of output rows; TpRoutes owns the two row maps.
+    const uint64_t expert = (uint64_t) d.n_used * (n + (d.paired_routes ? 0 : 2));
     return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
-                (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
+                expert + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
@@ -174,6 +246,11 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
 inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t R = (uint64_t) stage_rows(d.n_used, chunk, d.n_expert);
+    // Only dense_rows (Engram) uses generic Q8 scratch in this mode. Include
+    // the 128-block MMQ tail, the identity vector and the two dense bounds.
+    if (d.paired_routes)
+        return d.attn_fixed_bytes + R * ((d.n_embd + 511) / 512 * 512) * 36 / 32 +
+               128 * 144 + kShortChunk * 4 + 8 * 4;
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
     const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
@@ -186,7 +263,7 @@ inline uint64_t workspace_bytes(const Dims& d, int chunk) { return fixed_bytes(d
 /// Device bytes of the long chunks' staged groups of experts, ahead of their products. A pack with STQ/EXL3 layers does
 /// not run the MMQ read-ahead ring, so it takes none.
 inline uint64_t ahead_bytes(const Dims& d) {
-    return d.stq_dq_bytes > 0 ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts;
+    return d.paired_routes || d.stq_dq_bytes > 0 ? 0 : kAheadSlots * d.expert_blob_bytes * kStageExperts;
 }
 
 struct Fit {
@@ -197,13 +274,20 @@ struct Fit {
 /// What a chunk of `chunk` tokens takes on the device for a prompt of `tokens`: its workspaces and, in a long one, the staged groups.
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
-    return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+    return workspace_bytes(d, chunk) + (ahead_enabled(pairs) ? ahead_bytes(d) : 0);
 }
 
 /// Startup floor for a card's prompt workspaces: the least chunk's workspaces and the margin. The prompt path plans
 /// a chunk from the free memory at prompt time (plan_chunk, down to kMinChunk), so a startup keep sized for
 /// kGridChunk refuses tight cards whose free memory carries a smaller chunk.
 inline uint64_t start_keep_bytes(const Dims& d) { return chunk_bytes(d, kMinChunk, kMinChunk) + kMargin; }
+
+// Paired expert pages are allocated after the two ranks' staging areas.
+// Keep a full 16K prompt on the owner plus private space for KV growth,
+// the dual indexer and allocator rounding. The user's floor is additional.
+inline uint64_t paired_owner_keep(const Dims& d, uint64_t floor) {
+    return std::max(floor, kMargin) + chunk_bytes(d, kMaxChunk, kMaxChunk) + (1536ull << 20);
+}
 
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {

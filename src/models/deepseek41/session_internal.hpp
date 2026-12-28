@@ -72,6 +72,22 @@ constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 // its end, so the layers' rows, the router's and the head's live once a card, sized for a batch window, and a session
 // keeps only what lives with its conversation (its logits and drafter rows: fixed regions of the pool).
 struct WindowRows {
+    // Bounded, shared across leaders. A participant clears every graph
+    // referencing its fixed KV and compression addresses before teardown.
+    struct PairHeads {
+        const void* session[2]{};
+        int size[2]{};
+        unsigned visits=0;
+        cudaGraphExec_t layer[40]{};
+        void clear() {
+            for (auto e:layer) if (e) cudaGraphExecDestroy(e);
+            *this=PairHeads{};
+        }
+    } pairs[9];
+    unsigned pair_seen[5][5]{};
+    void forget(const void* s) {
+        for (auto& p:pairs) if (p.session[0]==s || p.session[1]==s) p.clear();
+    }
     int dev = 0;
     std::vector<void*> dev_allocs, host_allocs;
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
@@ -89,6 +105,7 @@ struct WindowRows {
     int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
+        for (auto& p:pairs) p.clear();
         for (void* p : dev_allocs) cudaFree(p);
         for (void* p : host_allocs) cudaFreeHost(p);
     }
@@ -194,7 +211,7 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     size_t cells_bytes(int64_t positions) const override;
-    bool copies_cells() const override { return m_.single_gpu() && m_.sessions() > 1; }
+    bool copies_cells() const override;
     bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
     model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     void cells_restored(int64_t positions);
@@ -224,11 +241,36 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
     // A slot's prompt reads in chunks of the canonical grid. The prompt path shares the expert tier, the CPU pool and the
     // second cards' shares with the windows, so every chunk reads on the serving thread and the windows run between chunks.
-    // While no other slot is decoding, keep the wider kHomeChunk grid (8192) so solo reads on slots >= 1 do not stream
-    // RAM experts twice as often while still honouring BYIELD boundaries.
-    int prefill_window_rows() const override { return prefillp::kGridChunk; }
-    int prefill_alone_rows() const override { return prefillp::kHomeChunk; }
+    // Optional wider idle grid. The allocator can still subdivide it; live writers keep the 4K grid.
+    int prefill_window_rows() const override {
+        static const int rows = [] {
+            const char* v = std::getenv("BASALT_DS41_BUSY_ROWS");
+            const int n = v ? std::atoi(v) : 0;
+            return n == 1024 || n == 2048 ? n : prefillp::kGridChunk;
+        }();
+        return split_ && !m_.tiers().reproducible ? rows : prefillp::kGridChunk;
+    }
+    int prefill_alone_rows() const override {
+        static const bool wide = std::getenv("BASALT_DS41_WIDE") && std::atoi(std::getenv("BASALT_DS41_WIDE")) == 1;
+        return prefillp::idle_grid(wide, split_, m_.tensor_pair());
+    }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
+    // A burst of short text requests can share verifier windows instead of
+    // setting up a separate prompt path (and lending experts) for each reader.
+    int64_t prompt_fold_read_limit() const override {
+        static const int rows = [] {
+            const char* value = std::getenv("BASALT_DS41_FOLD_ROWS");
+            return value ? std::clamp(std::atoi(value), 0, 128) : 0;
+        }();
+        return rows;
+    }
+    int prompt_fold_window() const override {
+        const auto& route = m_.tiers().route;
+        return split_ && prompt_fold_read_limit() > 0 && !route.tail_skip && !route.prior ? max_window() : 1;
+    }
+    int64_t prompt_fold_turn_limit() const override { return prompt_fold_read_limit(); }
+    bool prompt_fold_with_company() const override { return true; }
+    bool prompt_fold_row_picks() const override { return true; }
 
     // ---- batch windows (docs/architecture/batching.md): several sessions' windows in one pass through the weights, on this
     // session's scratch and stream. Each conversation keeps its caches, window ring and compressor state (its layer ops),
