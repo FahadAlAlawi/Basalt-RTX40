@@ -2,7 +2,7 @@
 // reference over the same quantized codes and scales: the plain product, the Add epilogue and the SwiGLU product; a
 // token's row is the same bits at 1, 1000 and 1100 tokens, and the rereading quantizers' at 256 and 2000.  --bench:
 // TFLOP/s at the Qwen3.8-27B MLP shapes against the cp.async path of prefill::fp4::run (12.0 only; on 8.9 the product
-// is the FP8-tensor-core kernel).  Exit 77 without a GPU.
+// uses the INT8 tensor cores).  Exit 77 without a GPU.
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -48,7 +48,8 @@ Planes make_planes(int64_t rows, int64_t K, std::mt19937& rng) {
     p.dec.resize((size_t) rows * K);
     for (int64_t r = 0; r < rows; ++r)
         for (int64_t g = 0; g < K / 16; ++g) {
-            const int sb = (5 << 3 | (rng() & 7)) + 8 * (int) (rng() % 5);   // exponents 5 .. 9
+            const int sample = (5 << 3 | (rng() & 7)) + 8 * (int) (rng() % 5);
+            const int sb = g == 0 ? (int) (r % 127) : sample;   // cover every finite UE4M3 scale across rows
             p.bytes[np::scale_offset(rows, K) + np::scale_index(r, g, K)] = (uint8_t) sb;
             for (int j = 0; j < 16; ++j) {
                 const int c = (int) (rng() & 15);
