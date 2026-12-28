@@ -540,51 +540,49 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             prefill::mmq::swiglu_clamped_quantize(gate_, up_, q8_, w.down.type, rows, F, 0.f, st, nullptr, true);
             quant_product(w.down, nullptr, mlp_, E, rows, st);
         } else {
-            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+            if (mx8) {
+                mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
+                mx::Product p = one(w.o, mxa_);
+                p.dst = out, p.ld_dst = E;
+                mx::run(p, st);
+            } else if (w.stq_o.blob) {
+                stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
+            } else {
+                fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+                fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
+            }
+            if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
+            add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
+            if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
+                stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
+                mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
+                mx::Product gu = one(w.gate_up, mxa_);
+                gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
+                mx::run(gu, st);
+                mx::quantize_f16(h16_, rows, F, F, mxh_, st);
+                mx::Product dn = one(w.down, mxh_);
+                dn.dst = mlp_, dn.ld_dst = E;
+                mx::run(dn, st);
+            } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+                stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
+                                    g.rms_eps, mlp_, E, rows, stq_, st);
+            } else if (has(l, {At::MlpGate, At::MlpUp, At::Down})) {
+                adapted_mlp(l, rows, adapter, st);
+            } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {
+                fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+                fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+                fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+            } else {
+                throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
+            }
         }
-        if (has(l, {At::O})) adapt(l, {{At::O, out}}, E, att_);
-        const bool mlp_adapted = has(l, {At::MlpGate, At::MlpUp, At::Down});
-        const bool nvfp4_mlp = !mx8 && !mlp_adapted && !w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob;
-        if (!nvfp4_mlp) add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
-        if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
-            stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
-            mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
-            mx::Product gu = one(w.gate_up, mxa_);
-            gu.dst_f16 = h16_, gu.ld_dst = F, gu.swiglu = true;
-            mx::run(gu, st);
-            mx::quantize_f16(h16_, rows, F, F, mxh_, st);
-            mx::Product dn = one(w.down, mxh_);
-            dn.dst = mlp_, dn.ld_dst = E;
-            mx::run(dn, st);
-        } else if (mlp_adapted) {
-            adapted_mlp(l, rows, adapter, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
-                                g.rms_eps, mlp_, E, rows, stq_, st);
-        } else if (nvfp4_mlp) {   // the residual's norm and sum and the MLP's FP4 input in one launch
-            fp4d::add_norm_rms_quantize_static(x_, out, w.post_attn, g.post_eps, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up,
-                                               a4_, gs_, st);
-            fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
-            fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
-        } else {
-            throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
-        }
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
         const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
-        const bool moved = has(l, {At::Stream});
-        if (mx8 || next_stq) {
-            FfnEnd fe;
-            fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-            if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
-            ffn_end(fe, rows, E, st);
-        } else {   // with the next layer's FP4 input in the same launch
-            const float* next_w = l + 1 < g.n_layers && !moved ? m.layer(l + 1).attn_norm : nullptr;
-            fp4d::add_norm_rms_quantize(x_, mlp_, w.post_ffw, g.post_eps, next_w, g.rms_eps, rows, E, a4_, gs_, st);
-        }
-        if (moved) {   // a residual step moves x_ after its norm: the next layer's input is made from what it leaves
-            adapt(l, {{At::Stream, x_}}, E, x_);
-            if (l + 1 < g.n_layers) attn_input(l + 1);
-        }
+        if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
+        ffn_end(fe, rows, E, st);
+        if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);
+        if (l + 1 < g.n_layers && !next_stq) attn_input(l + 1);
         for (int j = 0; j < kTaps; ++j)
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
