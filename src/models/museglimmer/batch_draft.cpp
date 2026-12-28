@@ -139,9 +139,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             bk::CandidateDraw draw{};
             if (sampled) {
                 draw.temperature = x.draft_temperature_;
-                draw.pos0 = pos[si];
-                ds.drawn_seed = ds.drawn_seed * 6364136223846793005ull + 1442695040888963407ull;
-                draw.seed = ds.drawn_seed;
+                draw.pos0 = pos[si] * kRows;   // counters of its own: a rejected draft's draw has steered the window policy
+                draw.seed = x.sampling_.seed;
                 draw.q_ids = ds.q_ids;
                 draw.q_p = ds.q_p;
             }

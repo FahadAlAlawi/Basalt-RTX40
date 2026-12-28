@@ -105,7 +105,6 @@ struct DraftState {
     int drawn_n = 0;
     int64_t drawn_pos = -1;
     int32_t drawn_anchor = -1;
-    uint64_t drawn_seed = 0x9E3779B97F4A7C15ull;
 };
 
 

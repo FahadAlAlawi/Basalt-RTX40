@@ -56,7 +56,9 @@ int main() {
         check(rows() == kRows, "MXFP8 stays narrow");
         pack.mx8 = false, pack.has_stq = true;
         check(rows() == kRows, "STQ stays narrow");
-        pack.has_stq = false;
+        pack.has_stq = false, pack.geo.native = true;
+        check(verify_rows(pack, req, false) == kRows, "a native pack stays narrow on one card");
+        pack.geo.native = false;
         req.gpus.cards.resize(3);
         check(rows() == kRows, "a longer split stays narrow");
 
