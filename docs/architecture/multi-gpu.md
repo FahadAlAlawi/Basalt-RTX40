@@ -14,15 +14,14 @@ server config (`serve/config.py` `MODEL_OPTIONS`), so each model in a config set
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `gpu` | `0`, `0,1`, `1,0,2`, ..., `all` | GPU 0 alone, with one warning that names the other visible cards | The cards, numbered as `nvidia-smi` numbers them. The first card listed is the main card. `all` is every visible card in order, so GPU 0 is the main card. |
-| `gpu-mode` | `peer`, `split` (`tensor` parses, but no model runs it) | none | Required when `gpu` names two or more cards; an error with one card. |
+| `gpu-mode` | `peer`, `split`, `tensor` | none | Required when `gpu` names two or more cards; an error with one card. |
 | `gpu-share` | positive numbers, one per card, such as `3,1` | see [shares](#shares) | Relative shares in the order of `gpu`; an error with one card. |
 
 - **peer:** the main card runs every layer and the others help: experts and prompt stages in a mixture-of-experts model, prompt
   stages in a dense one.
 - **split:** the layers are divided between the cards in order; each layer's KV and state stay on its card; the cuts follow the
   shares.
-- **tensor:** every layer sharded across the cards. Reserved: the name parses and `GpuModes::tensor` exists, but no model runs it
-  and there is no hook contract for it yet.
+- **tensor:** work within layers is sharded across cards. The model controls the shard boundaries and reductions.
 
 One mode per run: a split with a peer on a third card does not exist. Inside peer mode the models keep their per-operation splits
 (Flash-Next's head and GDN splits, which follow the cards' bandwidth) and overlapped split windows; those are mechanics of the
@@ -60,7 +59,7 @@ given `gpu-share` is used for every use; otherwise the default depends on what i
 | peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | the peers' measured host links when the model gives one for every peer, otherwise their free VRAM |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
-| tensor | heads per card (reserved) | equal |
+| tensor | model-specific partitions | default shares for DeepSeek 1214 |
 
 ## The shared layer
 
@@ -142,10 +141,11 @@ card with room. `gpu-share` and `--diag-gpu-cut` stay as given, and a part that 
 does not record the layer placement. Restoring one after the cut has moved reads each card's GDN state and the drafter rings
 at the old sizes, so those bytes are swapped.
 
-### Tensor (reserved)
+### Tensor
 
-No model runs tensor and no hook class exists. The intended shape is the same as the others: the shared layer parses `tensor`,
-checks `GpuModes::tensor`, and a model-side hook states why it cannot run (or opens it).
+The shared layer parses `tensor` and checks `GpuModes::tensor`. DeepSeek 1214 validates peer access and
+projection geometry in `TpPair::plan`. `TpHeads` and `TpRoutes` implement the optional head and expert
+partitions. See [DeepSeek tensor mode](../models/deepseek41.md#experimental-tensor-mode).
 
 ## Which model runs what
 
@@ -154,7 +154,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | Qwen3.8-Flash-Next | 4 cards: experts dealt one by one, and prompt stages | 8 cards | refused |
-| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | refused |
+| DeepSeek-V4.1-Flash | 5 cards: experts by layer block | 2 cards | 2 cards, experimental |
 | Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
 | ERNIE-5.5-Flash | 6 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
@@ -196,7 +196,7 @@ compares: bitwise steps, greedy identity, KLD (mean, worst), top-1; exit 0 only 
 | peer, experts, whole model | the same mode with the tier frozen; a single card is not bitwise, its spill runs on the CPU | greedy identical; decode-path KLD against the BF16 base and top-1 the same or better |
 | peer, Inkling | one card (CPU experts) | KLD and top-1 the same or better; a peer's rows equal the main card's for the same experts; every spilled expert copied back: bitwise |
 | split | one card where the model fits at the check's context; otherwise the same split with every part on one GPU (`--diag-gpu-same`) | bitwise: KLD 0, greedy identical |
-| tensor (reserved) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
+| tensor | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
 
 KLD is [wikitext KLD](../precision/quality.md#wikitext-kld) through the decode path; the preferred quality check is the
 [quality suite](../precision/quality-suite.md). A peer's expert sum can reorder against one card's, which shows as rounding-level

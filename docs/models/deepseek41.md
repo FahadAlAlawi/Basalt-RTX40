@@ -126,8 +126,8 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two; `tensor` is refused with the
-modes it runs.
+"all"`. The model runs `peer` on up to five cards (the main card and four peers) and `split` on two. There is also an
+[experimental tensor mode](#experimental-tensor-mode) for two cards.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
@@ -143,6 +143,33 @@ modes it runs.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
 - **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 and `-DPEER_AMPERE=ON` for sm_86 / sm_80 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
+
+### Experimental tensor mode
+
+`--gpu 0,1 --gpu-mode tensor` selects two ranks. The loader checks the 40-layer 1214 geometry, Q8_0 dense
+projections and peer access in **both** directions. Use default shares, no adapters, FP8 KV and at most
+1,048,576 tokens. The paired expert path also needs device-local virtual memory support and a compatible
+native expert layout. The tested pack uses IQ3_XXS with MXFP8 Engram. Use split mode for STQ or a pair
+without peer access. Planning alone does not check all the load-time requirements.
+
+The base tensor path partitions attention output B and the shared feed-forward projections, with whole
+routed experts. The following experimental settings enable the additional head and routed-expert splits
+in a native test process:
+
+```sh
+BASALT_DS41_TP_HEADS=1 BASALT_DS41_TP_ROUTES=1 BASALT_DS41_TP_CHECK=1 \
+  bin/basalt --serve --model "$PACK" --gpu 0,1 --gpu-mode tensor --kv fp8 --ple-io ram
+```
+
+`TP_CHECK` checks both slices of each column-split matrix against the pack during loading. With both splits
+enabled, each device processes 32 attention heads and a block-aligned part of each paired expert.
+Rank 0 owns KV, residuals, the output head, sampling and drafting, and sums FP32 partials. A CPU miss
+uses a whole expert. An additional shard on one card does not give another complete pair.
+
+The tuned experimental policy can keep the two shared FFN slices on rank 0, resize the expert mappings
+between requests, and let decode borrow unused prompt space. Adaptive placement changes which jobs
+run on the CPU. Rounding may change the next token, even with greedy sampling. See
+[the precision checks](../precision/deepseek41-tensor.md) before comparing results.
 
 ## Long prompts
 
