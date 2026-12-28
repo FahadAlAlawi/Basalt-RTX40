@@ -2,6 +2,7 @@
 // pack's fill verifies the dealt expert against its own blob size.
 #include "basalt/core/loader.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
@@ -15,6 +16,18 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef BASALT_WRAP_PEER_MALLOC
+// Inject exactly one allocation error after the peer, source and streams are ready.
+static cudaError_t next_malloc = cudaSuccess;
+extern "C" cudaError_t __real_cudaMalloc(void**, size_t);
+extern "C" cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
+    if (next_malloc == cudaSuccess) return __real_cudaMalloc(p, n);
+    const auto code = next_malloc;
+    next_malloc = cudaSuccess;
+    return code;
+}
+#endif
 
 namespace {
 using namespace basalt::core;
@@ -44,7 +57,23 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
     }
     PeerExperts peer;
     check(peer.prepare(1, src, layers, experts, dim, dim, err), err);
-    check(peer.open_slots(std::vector<int64_t>(2, (int64_t) bytes), err), err);
+    const std::vector<int64_t> sizes(2, (int64_t) bytes);
+#ifdef BASALT_WRAP_PEER_MALLOC
+    if (exclusive) {
+        next_malloc = cudaErrorInvalidValue;
+        check(!peer.open_slots(sizes, err) && next_malloc == cudaSuccess && !err.empty(), "unexpected retry");
+        err.clear();
+        int saved = -1;
+        check(cudaGetDevice(&saved) == cudaSuccess && cudaSetDevice(1) == cudaSuccess, "select peer");
+        const bool can_map = vmm::supported();
+        check(cudaSetDevice(saved) == cudaSuccess, "restore device");
+        if (can_map) next_malloc = cudaErrorMemoryAllocation;
+    }
+#endif
+    check(peer.open_slots(sizes, err), err);
+#ifdef BASALT_WRAP_PEER_MALLOC
+    check(next_malloc == cudaSuccess && err.empty(), "peer allocation retry");
+#endif
     if (!exclusive) {
         check(peer.open_scratch(1, bytes, err), err);
         const int available = peer.scratch_free();
