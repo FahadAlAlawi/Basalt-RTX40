@@ -23,6 +23,10 @@ from datetime import date, datetime
 from serve import frontend
 from serve.frontend import Event, ToolCall
 from serve.models import Dialect
+from serve.models.museglimmer_values import (CALLS, CALLS_END, INVOKE_END, INVOKE_HEAD as _INVOKE_HEAD, PARAM_END,
+                                             PARAM_HEAD as _PARAM_HEAD, PARAM_START as _PARAM_START, Close, ValueEnd,
+                                             decode, properties,
+                                             partial_tag as _partial_tag, unescape)
 
 BOS = "<|begin_of_text|>"
 START = "<|start|>"
@@ -31,10 +35,6 @@ EOM = "<|eom|>"
 EOT = "<|eot|>"
 END_TEXT = "<|end_of_text|>"
 ROLE = "assistant"
-CALLS = "<atem:function_calls>"
-CALLS_END = "</atem:function_calls>"
-INVOKE_END = "</atem:invoke>"
-PARAM_END = "</atem:parameter>"
 IMAGE_PAD = "<|patch|>"
 VIDEO_PAD = "<|video|>"
 IMAGE_START, IMAGE_END = "<|image_start|>", "<|image_end|>"
@@ -50,11 +50,10 @@ M_START, M_MESSAGE, M_EOM, M_EOT = (MARK[tag] for tag in FRAMING)
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 _PARAM = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:parameter>', re.S)
 _ATEM_TAG = re.compile(r"</?atem:[A-Za-z_][^>]*>")
-_INVOKE_HEAD = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
-_PARAM_HEAD = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>')
-_CALL_TAG = re.compile(_INVOKE_HEAD.pattern + "|" + _PARAM_HEAD.pattern + "|" + INVOKE_END)
+_CALL_TAG = re.compile(_INVOKE_HEAD.pattern + "|" + _PARAM_HEAD.pattern + "|" + INVOKE_END + "|" + CALLS_END)
+_OPENING = re.compile(f"{CALLS}|{_INVOKE_HEAD.pattern}|{_PARAM_HEAD.pattern}")
+_CALL_CLOSE = re.compile(rf"\s*(?:{INVOKE_END}\s*(?:{CALLS_END}\s*)?|{CALLS_END}\s*)")
 _INVOKE_START = "<atem:invoke"
-_PARAM_START = "<atem:parameter"
 _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
 _RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
 _IDENT = r"[A-Za-z0-9_\-]+"
@@ -137,10 +136,6 @@ def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _partial_tag(s: str, tag: str) -> bool:
-    return tag.startswith(s) or (s.startswith(tag) and ">" not in s)
-
-
 def _unmark(s: str) -> str:
     return s if s.isascii() else s.translate(_UNMARK)
 
@@ -197,38 +192,61 @@ def _allows_empty_object(schema) -> bool:
 
 def _unattr(s: str) -> str:
     """A name as the template's esc_attr wrote it, back to its text."""
-    return (_unmark(s).replace("&quot;", '"').replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&amp;", "&"))
+    return unescape(_unmark(s))
 
 
-def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
-    """The calls of a tool message's body: [(name, arguments)], or None when it holds no whole invoke."""
+def _read_calls(body: str, at: int, tools: dict, stop_at: str = "",
+                prose: bool = False, final: bool = True) -> tuple[list[tuple[str, dict]] | None, int]:
+    """The calls of `body` from `at`: ([(name, arguments)], where the reading ended). None in place of the list for a body
+    without a call, -1 in place of the end for one whose last call is broken. `stop_at`: the tag to end after. `prose`: `body`
+    is answer text. `final`: `body` ends where the message does, not where a cap cut it."""
     calls = []
     name, args = None, {}
-    at = 0
     while tag := _CALL_TAG.search(body, at):
-        at = tag.end()
         invoke, param = tag.groups()
+        # After a value only another parameter or the invoke close can follow. Never skip
+        # stray text and present a truncated argument as a complete call.
+        stray = name is not None and body[at:tag.start()].strip()
+        if stray or args and (invoke is not None or tag.group() == CALLS_END):
+            return calls, -1
+        at = tag.end()
         if invoke is not None:
             # A fresh invoke can replace an unfinished header until the first argument starts.
-            if not args:
-                name = _unattr(invoke)
-                props = frontend._tool_properties(tools.get(name))
+            name = _unattr(invoke)
+        elif tag.group() == CALLS_END:
+            name = None
+            if stop_at == CALLS_END:
+                return calls or None, at
         elif name is None:
             continue
         elif param is None:
             calls.append((name, args))
             name, args = None, {}
+            if stop_at == INVOKE_END:
+                return calls, at
         else:
-            # Only the parameter close ends a value. Invoke tags in it are text.
-            end = body.find(PARAM_END, at)
-            if end < 0:
-                break
             key = _unattr(param)
-            args[key] = frontend._decode_param(body[at:end], props.get(key))
-            at = end + len(PARAM_END)
-    return calls or None
+            value = ValueEnd(tools.get(name), key, args, stop_at if prose else "")
+            start = seen = at
+            while True:
+                end = body.find(PARAM_END, seen)
+                if end < 0:
+                    return calls, -1
+                value.text(body[seen:end])
+                seen = end + len(PARAM_END)
+                found = value.judge(body, seen, len(body), final)
+                if found in (Close.BROKEN, Close.WAIT):
+                    return calls, -1
+                if found is Close.END:
+                    break
+            args[key] = decode(_unmark(body[start:end]), value.schema)
+            at = seen
+    return (calls, -1) if args else (calls or None, at)
 
+
+def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
+    """The calls of a tool message's body: [(name, arguments)], or None for a body without a call."""
+    return _read_calls(body, 0, tools)[0]
 
 
 def _trail_space_end(text: str, end: int) -> int:
@@ -241,21 +259,28 @@ def _trail_space_end(text: str, end: int) -> int:
 
 def recover_call(body: str, tools: dict) -> list[tuple[str, dict]] | None:
     """A tool call from an orphaned call tail (parameters without the opening tags), when one declared tool
-    unambiguously owns every parameter written there; None otherwise."""
-    params = list(_PARAM.finditer(body))
-    if not params:
+    unambiguously owns every parameter written there; None otherwise. The tail must run to the call's closing tag."""
+    params, at = [], len(body) - len(body.lstrip())
+    while param := _PARAM.match(body, at):
+        params.append(param)
+        at = param.end() + len(body[param.end():]) - len(body[param.end():].lstrip())
+    # Anything else before the close means that a call was opened, or a value cut at a `</atem:parameter>` of its own.
+    # So does an opening tag inside a value: the close can be that of a call the value quotes.
+    if not params or not _CALL_CLOSE.fullmatch(body, at) or any(_OPENING.search(p.group(2)) for p in params):
         return None
     keys = {_unattr(p.group(1)) for p in params}
+    if len(keys) < len(params):
+        return None
     matches = []
     for name, tool in tools.items():
-        props = frontend._tool_properties(tool)
+        props = properties(tool)
         if not keys <= set(props):
             continue
         schema = tool.get("parameters") if isinstance(tool, dict) else None
         required = schema.get("required") if isinstance(schema, dict) else None
         if isinstance(required, list) and not set(required) <= keys:
             continue
-        args = {_unattr(p.group(1)): frontend._decode_param(p.group(2), props.get(_unattr(p.group(1))))
+        args = {_unattr(p.group(1)): decode(_unmark(p.group(2)), props.get(_unattr(p.group(1))))
                 for p in params}
         matches.append((name, args))
     return matches if len(matches) == 1 else None
@@ -278,6 +303,8 @@ class GlimmerParser:
         self._explicit_to = False
         self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
+        self.ended = False                  # no more of the reply comes
+        self.capped = False                 # a cap cut it, so its last message has no end
         self.header_prefix = ""   # the initial prompt already ends in <|start|>assistant
         self._reset_call()
 
@@ -297,9 +324,12 @@ class GlimmerParser:
         self.args = {}
         self.first = True
         self.key = ""
-        self.schema = None
         self.text_value = False
         self.raw = ""
+        self.value_end = None       # the open value's ValueEnd
+        self.seen = 0               # how much of `raw` it has read
+        self.value_calls_end = False    # it holds a block's closing tag
+        self.judged = False         # it has read the text up to the close at the start of `buf`
         self.block_called = False
         self.after_calls = False
         self.started = False
@@ -409,7 +439,7 @@ class GlimmerParser:
         if self.state == "call":
             # A bare header follows the block's end; once that end is consumed (after_calls), the next
             # CALLS_END in buf belongs to a later block, so the search must start at 0.
-            after = 0 if self.after_calls else self.buf.find(CALLS_END)
+            after = 0 if self.after_calls or self.value_calls_end else self.buf.find(CALLS_END)
         else:
             after = 1 if (self._prev_word and self.buf and not self.buf[0].isspace()) else 0
         if after >= 0 and (h := _find_bare_header(self.buf, after)) >= 0:
@@ -437,7 +467,7 @@ class GlimmerParser:
         return False
 
     def _emit_calls(self, out: list, body: str) -> None:
-        calls = parse_calls(body, self.tools)
+        calls, _ = _read_calls(body, 0, self.tools, CALLS_END, final=not self.capped)
         if calls is None:                   # a message to a tool with no call in it: bare call or text
             if body.strip():
                 out.append(Event("content", body))
@@ -456,11 +486,14 @@ class GlimmerParser:
 
     def _emit_call_list(self, out: list, calls) -> None:
         for name, args in calls:
+            if not self._can_emit_call():
+                break
             call = ToolCall(name=name, arguments=args)
             if self.stream_tools:
                 out.append(Event("tool_start", call=call))
                 out.append(Event("tool_args", _json(args), call=call))
             out.append(Event("tool_call", call=call))
+            self._calls_emitted += 1
 
     def _content_chunk(self, out: list, text: str) -> None:
         """Emit answer text, taking Muse tool markup out of it: a whole call block becomes its call, an orphaned
@@ -485,21 +518,21 @@ class GlimmerParser:
                 out.append(Event("content", text[pos:m.start()].replace(M_MESSAGE, MESSAGE)))
             start = m.start()
             if text.startswith(CALLS, start):
-                end = text.find(CALLS_END, start + len(CALLS))
-                if end >= 0:
-                    block = text[start:end + len(CALLS_END)]
-                    calls = parse_calls(block, self.tools)
-                    if calls is None:
-                        calls = recover_call(block, self.tools)
+                if text.find(CALLS_END, start + len(CALLS)) >= 0:
+                    calls, end = _read_calls(text, start, self.tools, CALLS_END, True, not self.capped)
+                    if end < 0:
+                        end = text.rfind(CALLS_END) + len(CALLS_END)
+                    if calls is None and not self.capped:
+                        calls = recover_call(text[start:end], self.tools)
                     if calls:
                         self._emit_call_list(out, calls)
-                    pos = _trail_space_end(text, end + len(CALLS_END))
+                    pos = _trail_space_end(text, end)
                     continue
             if text.startswith("<atem:invoke", start):
-                end = text.find(INVOKE_END, start)
-                if end >= 0:
-                    end += len(INVOKE_END)
-                    calls = parse_calls(text[start:end], self.tools)
+                if text.find(INVOKE_END, start) >= 0:
+                    calls, end = _read_calls(text, start, self.tools, INVOKE_END, True, not self.capped)
+                    if end < 0:
+                        end = max(text.rfind(tag) + len(tag) for tag in (INVOKE_END, CALLS_END) if tag in text)
                     if calls:
                         self._emit_call_list(out, calls)
                         tail = text[end:].lstrip()
@@ -511,8 +544,9 @@ class GlimmerParser:
             if last >= 0:
                 end = max(text.rfind(tag, start) + len(tag) for tag in (PARAM_END, INVOKE_END, CALLS_END)
                           if text.rfind(tag, start) >= 0)
-                body = text[start:end]
-                calls = recover_call(body, self.tools)
+                # Text right after the last value's close means that the close may be the value's own.
+                cut = self.capped or text.endswith(PARAM_END, start, end) and text[end:].strip()
+                calls = None if cut else recover_call(text[start:end], self.tools)
                 if calls:
                     self._emit_call_list(out, calls)
                 pos = _trail_space_end(text, end)
@@ -552,42 +586,53 @@ class GlimmerParser:
             self.buf = b[len(b) - keep:]
         return False
 
-    def _call(self, out: list) -> bool:
-        if not self.stream_tools:
-            i, n = self._end()
-            if i < 0:
-                return False
-            self._emit_calls(out, self.buf[:i].replace(M_MESSAGE, MESSAGE))
-            self.buf, self.state = self.buf[i + n:], "header"
-            self._reset_call()
-            self.header_prefix = START + ROLE
-            return True
-
-        if self.sub == "value":
-            end = self.buf.find(PARAM_END)
+    def _value(self, out: list) -> bool:
+        """The open argument's value. Its text goes out as it comes. A close waits until what follows shows what it is."""
+        stop, _ = self._end()
+        final = stop >= 0 or self.ended and not self.capped
+        if stop < 0:
+            stop = len(self.buf)
+        end = self.buf.find(PARAM_END, 0, stop)
+        if end:
             if end < 0:
+                if final:
+                    self._drop_call()
+                    self.sub = "discard"
+                    return True
                 keep = frontend.hold_back(self.buf, (PARAM_END,))
-                text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-                self.raw += text
-                if self.text_value:
-                    self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
-                return False
-            chunk = self.buf[:end]
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
-            if self.text_value:
-                self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
-            else:
-                self._args(out, _json(self.args[self.key]))
-            self.buf = self.buf[end + len(PARAM_END):]
-            self.sub = "invoke"
-            self.raw = ""
-            return True
-
-        if self.after_calls:
-            if self._end_message(out):
-                return True
+                if self.value_calls_end or CALLS_END in self.raw[-len(CALLS_END):] + self.buf:
+                    # a bare header can follow
+                    keep = max(keep, _bare_tail(self.buf, False))
+                end = stop - keep
+            self._value_text(out, end)
+            return self.buf.startswith(PARAM_END)
+        if not self.judged:
+            self.value_end.text(self.raw[self.seen:])
+            self.judged = True
+        found = self.value_end.judge(self.buf, len(PARAM_END), stop, final)
+        if found is Close.WAIT:
             return False
+        self.judged = False
+        if found is Close.TEXT:
+            self._value_text(out, len(PARAM_END))
+            self.seen = len(self.raw)
+        elif found is Close.BROKEN:
+            self._drop_call()
+            self.sub = "discard"
+        else:
+            self.args[self.key] = decode(self.raw, self.value_end.schema)
+            self._args(out, '"' if self.text_value else _json(self.args[self.key]))
+            self.buf = self.buf[len(PARAM_END):]
+            self.sub = "invoke"
+            self.raw, self.value_calls_end = "", False
+        return True
+
+    def _value_text(self, out: list, n: int) -> None:
+        text, self.buf = _unmark(self.buf[:n]), self.buf[n:]
+        self.raw += text
+        self.value_calls_end = self.value_calls_end or CALLS_END in self.raw[-len(text) - len(CALLS_END):]
+        if self.text_value:
+            self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
 
     def _call(self, out: list) -> bool:
         if not self.stream_tools or not self._can_emit_call():
@@ -602,32 +647,25 @@ class GlimmerParser:
             return True
 
         if self.sub == "value":
-            end = self.buf.find(PARAM_END)
-            if end < 0:
-                keep = frontend.hold_back(self.buf, (PARAM_END,))
-                text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
-                text = _unmark(text)
-                self.raw += text
-                if self.text_value:
-                    self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
-                return False
-            chunk = _unmark(self.buf[:end])
-            self.raw += chunk
-            self.args[self.key] = frontend._decode_param(self.raw, self.schema)
-            if self.text_value:
-                self._args(out, json.dumps(chunk, ensure_ascii=False)[1:-1] + '"')
-            else:
-                self._args(out, _json(self.args[self.key]))
-            self.buf = self.buf[end + len(PARAM_END):]
-            self.sub = "invoke"
-            self.raw = ""
-            return True
+            return self._value(out)
 
         if self.after_calls:
             if self._end_message(out):
                 return True
             return False
         s = self.buf.lstrip()
+        if self.sub == "discard":
+            # Stay inside the malformed block until its close or a message boundary.
+            if self._end_message(out):
+                return True
+            end = s.find(CALLS_END)
+            if end >= 0:
+                self.after_calls = True
+                self.buf = s[end + len(CALLS_END):]
+                return True
+            keep = frontend.hold_back(s, (CALLS_END,))
+            self.buf = s[-keep:] if keep else ""
+            return False
         if self.sub == "between":
             if s.startswith(CALLS_END) and self.block_called:
                 self.buf = s[len(CALLS_END):]
@@ -662,10 +700,10 @@ class GlimmerParser:
         m = _PARAM_HEAD.match(s)
         if m and self.call is not None:
             self.key = _unattr(m.group(1))
-            self.schema = frontend._tool_properties(self.tools.get(self.call.name)).get(self.key)
-            text, null = frontend._text_kinds(self.schema)
+            self.value_end = ValueEnd(self.tools.get(self.call.name), self.key, self.args)
+            text, null = frontend._text_kinds(self.value_end.schema)
             self.text_value = text and not null
-            self.raw = ""
+            self.raw, self.seen, self.judged, self.value_calls_end = "", 0, False, False
             if not self.started:
                 out.append(Event("tool_start", call=self.call))
                 self._args(out, "{")
@@ -682,25 +720,14 @@ class GlimmerParser:
                 return True
             return False
         if self.call is not None and not self.first:
-            marks = [(i, tag) for tag in (_PARAM_START, INVOKE_END, CALLS_END, M_EOM, M_EOT, M_START)
-                     if (i := self.buf.find(tag)) >= 0]
-            if marks:
-                i, tag = min(marks, key=lambda mark: mark[0])
-                if tag in (M_EOM, M_EOT, M_START):
-                    if self._end_message(out):
-                        return True
-                elif i > 0:
-                    self.buf = self.buf[i:]
-                    return True
-            keep = frontend.hold_back(self.buf, (_PARAM_START, INVOKE_END, CALLS_END, M_EOM, M_EOT, M_START))
-            old = self.buf
-            self.buf = self.buf[len(self.buf) - keep:] if keep else ""
-            return self.buf != old
+            self._drop_call()
+            self.sub = "discard"
+            return True
         self._drop_call()
         if _INVOKE_HEAD.match(s) or _partial_tag(s, _INVOKE_START):
             self.buf, self.sub = s, "between"
         else:
-            self.buf, self.sub = "", "between"
+            self.sub = "discard"
         return True
 
     def feed(self, delta: str) -> list[Event]:
@@ -722,10 +749,15 @@ class GlimmerParser:
         """An uncapped empty tool message can be a bare call. An incomplete invoke stays cut off,
         with its streamed arguments left open."""
         out: list[Event] = []
+        self.capped = capped
         if self.state == "call":
             if not self.block_called and not self.buf.strip():
                 if not capped:
                     self._bare_call(out)
+            elif self.stream_tools and self.sub == "value":
+                self.ended = True
+                while self.state == "call" and self._call(out):
+                    pass
             elif not self.stream_tools:
                 body = self.buf.replace(M_MESSAGE, MESSAGE)
                 if parse_calls(body, self.tools):

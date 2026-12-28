@@ -647,6 +647,7 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self.cut_call = False                        # a call item closed before its call was whole
         self._chunks: list[str] = []                 # buffered text deltas for the open item
         self._call_idx: int | None = None            # index of the open call item in self.calls
         self.lps: list[dict] = []                    # the answer tokens' logprobs not yet in a delta
@@ -736,9 +737,12 @@ class Assembler:
     def index(self) -> int:
         return len(self.response["output"]) - 1
 
-    def close(self, status="completed") -> list[dict]:
+    def close(self, status="completed", whole_call=False) -> list[dict]:
+        """Close the open item. A call item is complete only when its call arrived whole."""
         if self.item is None:
             return []
+        if not whole_call and self.item["type"] in ("function_call", "custom_tool_call", "tool_search_call"):
+            self.cut_call, status = True, "incomplete"
         self._flush_text()
         item, call_idx = self.item, self._call_idx
         self.item, self._call_idx = None, None
@@ -868,7 +872,8 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
-            out += self.close()
+            # A custom tool takes its input alone: another argument is a part of it that was split off.
+            out += self.close(whole_call=item["type"] != "custom_tool_call" or not ev.call.arguments.keys() - {"input"})
         return out
 
     def _call_item(self, ev: Event) -> dict:
@@ -890,10 +895,7 @@ class Assembler:
     def finish(self, done: dict) -> list[dict]:
         """Close open items, then complete the response or mark a cut-off reply incomplete."""
         length = done.get("finish") == "length"
-        # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call",
-                                                                     "tool_search_call")
-        out = self.close("incomplete" if length or unfinished else "completed")
+        out = self.close("incomplete" if length else "completed")
         if self.lps:                                         # held-back answer tokens after the message item closed
             msg = next((o for o in reversed(self.response["output"]) if o["type"] == "message"), None)
             if msg is not None:
@@ -917,7 +919,7 @@ class Assembler:
             "total_tokens": prompt + n}
         if done.get("reasoning_wrap_up"):
             self.response["usage"]["output_tokens_details"]["reasoning_wrap_up"] = done["reasoning_wrap_up"]
-        if length or unfinished:
+        if length or self.cut_call:         # a cut call: incomplete whatever the finish
             self.response["status"] = "incomplete"
             if length:
                 self.response["incomplete_details"] = {"reason": "max_output_tokens"}

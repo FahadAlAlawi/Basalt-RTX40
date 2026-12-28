@@ -336,10 +336,15 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
 request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
 lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
-without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
+without its call. The format does not escape a value, so a string can hold its tags: a `</atem:parameter>` ends the value only when
+the rest of the call follows it. The grammar and the parser share this rule, but the grammar
+refuses a string that holds the whole end of a call, which the parser reads. When the message leaves the end open, as after an
+opening tag that is quoted without its close, the call stays incomplete. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
 make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+A call whose end stays unclear is left incomplete. So is one that names an argument twice. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
 
 With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
 `</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the
