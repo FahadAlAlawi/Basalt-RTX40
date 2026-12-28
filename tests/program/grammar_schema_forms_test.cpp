@@ -916,6 +916,34 @@ void test_mixed_union_and_param_close_exclusion() {
             CHECK(!real.allows("<atem:invoke name=\"bogus\">\n"));
             CHECK(real.accept("<atem:invoke name=\"fact\">\n</atem:invoke>\n</atem:function_calls>") && real.accepting());
         }
+        // A form with text_never lets a string hold a literal closing tag, in every argument, and still asks for the
+        // required ones.
+        tf.text_never = {"</atemp", "</atemi", "</atemf"};
+        set_tool_form(tf);
+        for (const char* open : {"true", "false"}) {
+            err.clear();
+            auto edit = grammar_from_request(
+                std::string(R"({"kind":"tools","tools":[{"type":"function","function":{"name":"edit","parameters":{"type":"object",)") +
+                    R"("properties":{"old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":)" +
+                    open + "}}}]}", err);
+            CHECK(edit.grammar && err.empty());
+            if (!edit.grammar) continue;
+            const std::string close = "</atem:parameter>", tail = "</atem:invoke>\n</atem:function_calls>";
+            const auto param = [&](const char* name, const std::string& value) {
+                return std::string("<atem:parameter name=\"") + name + "\">" + value + close + "\n";
+            };
+            const auto whole = [&](const std::string& args) {
+                GrammarState g(edit.grammar, edit.triggers);
+                return g.accept(" to=edit<|message|>\n") && g.accept("<atem:function_calls>\n") && g.active() &&
+                       g.accept("<atem:invoke name=\"edit\">\n" + args + tail) && g.accepting();
+            };
+            const std::string line = "a = 1\n<atem:parameter name=\"path\">notes/a.txt" + close + "\nb = 2\n";
+            CHECK(whole(param("old", "x") + param("new", "y")) && whole(param("new", "y") + param("old", "x")));
+            CHECK(whole(param("old", "x") + param("new", line)) && whole(param("old", line) + param("new", "y")));
+            CHECK(whole(param("old", close) + param("new", close + "\n" + close)));
+            CHECK(whole(param("old", "x") + param("new", "a" + close + "</atem:invoke> b")));
+            CHECK(!whole(param("old", "x")) && !whole(param("old", line)) && !whole(""));
+        }
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }

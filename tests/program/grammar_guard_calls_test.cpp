@@ -153,6 +153,24 @@ void guard_calls_cases() {
     for (const char* t : {"<|message|>", "<|eom|>", "<|start|>", "<|eot|>"}) CHECK(refused(cat({value, {t}})) == (int) value.size());
     CHECK(refused(cat({value, kQuoted, {"<", "atem", ":", "invoke", ">"}, kDone, kEnd})) == -1);
 
+    // a closing tag is text in a value until the rest of the call follows it, whatever whitespace stands between
+    {
+        const Text close = {"</", "atem", ":", "parameter", ">"}, invoke_end = {"</", "atem", ":", "invoke", ">"},
+                   block_end = {"</", "atem", ":", "function", "_calls", ">"};
+        CHECK(refused(cat({value, close, {" ", "q"}, kDone, kEnd})) == -1);
+        CHECK(refused(cat({value, close, {"\n", "q"}, kDone, kEnd})) == -1);
+        CHECK(refused(cat({value, close, kDone, kEnd})) == -1);
+        CHECK(refused(cat({value, close, invoke_end, {"q"}, kDone, kEnd})) == -1);
+        for (const Text& gap : {Text{}, Text{" "}, Text{"\n", " "}}) {
+            const Text ends = cat({value, close, gap, invoke_end, gap, block_end});
+            CHECK(refused(ends) == (int) ends.size() - 1);
+            const Text next = cat({value, close, gap, {"<", "atem", ":", "parameter"}});
+            CHECK(refused(next) == (int) next.size() - 1);
+        }
+        const Text done = cat({value, kDone});
+        CHECK(refused(cat({done, {"q"}})) == (int) done.size() && refused(cat({done, kEnd})) == -1);
+    }
+
     // a closing tag that would lose its colon in a value: only the tag as it should be goes on, or text that is no tag
     const int in_value = (int) value.size();
     CHECK(refused(cat({value, {"</", "atem", "parameter", ">"}})) == in_value + 2);

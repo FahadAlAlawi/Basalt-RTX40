@@ -102,10 +102,11 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
 
 // Text that never contains any of `tags`: an Aho-Corasick automaton over the tags' characters, one rule per trie
 // node; the move that would complete a tag is the one refused. The text may not end in a state reached by one of
-// `no_end`. For the Qwen form the tags are the sequences that really end a value, so a value may hold a literal
-// closing tag (an XML file, code that prints the tag), the way the output parser reads it.
+// `no_end`. The tags are the sequences that really end a value, so a value may hold a literal closing tag (an XML file,
+// code that prints the tag), the way the output parser reads it. `gaps`: the starts of tags after which the parser looks
+// past whitespace. Each of them and it with a newline must begin one of the tags.
 std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>& tags, const std::string& prefix,
-                              const std::vector<std::string>& no_end, bool reserve_object, const std::string& close) {
+                              const std::vector<std::string>& no_end, bool reserve_object, const std::vector<std::string>& gaps) {
     std::vector<std::map<std::string, int>> go(1);
     std::vector<bool> term(1, false);
     std::set<std::string> alpha;
@@ -152,13 +153,13 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
         }
     }
     // The parser looks past whitespace following a close, even if the tag was inline. Its terminator therefore
-    // remains possible across that whitespace. Keep a distinct line-close state for the strict final-state check.
+    // remains possible across that whitespace. Qwen's line close keeps a state of its own for the strict final-state check.
     auto state_of = [&](const std::string& text) {
         int state = 0;
         for (const std::string& ch : utf8_chars(text)) state = go[(size_t) state].at(ch);
         return state;
     };
-    for (const std::string& tag : close.empty() ? std::vector<std::string>{} : std::vector<std::string>{close, "\n" + close}) {
+    for (const std::string& tag : gaps) {
         const int closed = state_of(tag), padded = state_of(tag + "\n");
         for (char ch : close_whitespace) {
             delta[(size_t) closed][std::string(1, ch)] = padded;
@@ -194,16 +195,37 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
     return prefix + (reserve_object ? "lead-0" : "0");
 }
 
+// The text rule of a form whose tags stand without a newline before them (Muse Glimmer). A close ends the value when another
+// parameter follows, or the function's close and then the call's close or another function. While required parameters
+// remain, no closing tag but a parameter's may follow a close, so that the model must write them.
+std::string add_tagged_free_text(SchemaConverter& c, const ToolForm& form, bool strict, bool reserve_object) {
+    const std::string& end = form.text_end;
+    const std::string param = form.param_open.substr(0, form.param_open.find(' ')), fn = form.fn_open.substr(0, form.fn_open.find(' '));
+    const std::string fn_end = form.fn_close.substr(0, form.fn_close.find_last_not_of(kWhitespace) + 1);
+    std::vector<std::string> tags = form.text_never, gaps = {end};
+    for (const std::string& close : {end, end + "\n"}) {
+        tags.push_back(close + param);
+        if (strict) {
+            for (const std::string& tag : {fn_end, form.call_close}) {
+                const size_t same = (size_t) (std::mismatch(tag.begin(), tag.end(), end.begin(), end.end()).first - tag.begin());
+                tags.push_back(close + tag.substr(0, same + 1));
+            }
+            continue;
+        }
+        gaps.push_back(close + fn_end);
+        for (const std::string& closed : {close + fn_end, close + fn_end + "\n"}) {
+            tags.push_back(closed + form.call_close);
+            tags.push_back(closed + fn);
+        }
+    }
+    return add_free_text_any(c, tags, strict ? "free-text-ns-" : "free-text-n-", {}, reserve_object, gaps);
+}
+
 }  // namespace
 
 std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict, bool reserve_object) {
     const std::string &text_end = form.text_end, &param_open = form.param_open, &fn_close = form.fn_close;
-    if (!form.text_never.empty() && !text_end.empty()) {
-        if (strict) return std::string();
-        std::vector<std::string> tags = form.text_never;
-        tags.push_back(text_end);
-        return add_free_text_any(c, tags, "free-text-n-", {}, reserve_object, std::string());
-    }
+    if (!form.text_never.empty() && !text_end.empty()) return add_tagged_free_text(c, form, strict, reserve_object);
     const std::string nl_close = "\n" + text_end + "\n";
     if (text_end.empty() || form.param_close != nl_close || param_open.empty() || fn_close.empty())
         return strict ? std::string() : add_free_text(c, text_end, reserve_object);
@@ -218,7 +240,8 @@ std::string free_text_rule(SchemaConverter& c, const ToolForm& form, bool strict
     }
     const std::vector<std::string> no_end = strict ? std::vector<std::string>{nl_close.substr(0, nl_close.size() - 1)} :
                                                     std::vector<std::string>{};
-    return add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object, text_end);
+    return add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object,
+                             {text_end, "\n" + text_end});
 }
 
 }  // namespace basalt::program::grammar
