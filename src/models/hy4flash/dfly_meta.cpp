@@ -197,10 +197,16 @@ void dfly_finish_flags(program::CommonOptions& o) {
     // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
     // prompt lookup (suffix_draft) can fill up to kDflyMaxWindow rows even when the pack carries no drafter
     if (!o.spec_given) {
-        o.spec = o.suffix_draft > 0 ? kDflyMaxWindow : 0;
-        if (drafter && o.suffix_draft <= 0) {
-            const Json* meta = file.load_meta(err) ? file.meta().get("dfly2") : nullptr;
-            o.spec = meta && meta->get("logit_correction_rank") ? kDflyMaxDrafts + 1 : kDflyBlock;
+        const Json* meta = drafter && file.load_meta(err) ? file.meta().get("dfly2") : nullptr;
+        if (meta && meta->get("logit_correction_rank")) {
+            // DFly2.1 rides a verify path this fork has not made row-equal yet: plain decode is the default
+            // (lookup windows off too) until docs/models/hy41-flash.md lifts the note. --spec 8 turns it back on.
+            basalt::log::info("basalt hy4flash", "DFly2.1 drafting is experimental, --spec 0 default (docs/models/hy41-flash.md)");
+            o.suffix_draft = 0;
+        } else if (drafter) {
+            o.spec = o.suffix_draft > 0 ? kDflyMaxWindow : kDflyBlock;
+        } else {
+            o.spec = o.suffix_draft > 0 ? kDflyMaxWindow : 0;
         }
         if (opened && !drafter)
             basalt::log::info("basalt hy4flash", "no dfly section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
