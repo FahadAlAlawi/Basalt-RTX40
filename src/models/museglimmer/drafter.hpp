@@ -4,8 +4,8 @@
 // Its context: the residual after each of the model's layers 1, 13, 25, 37 and 49 (the taps), per row, projected by that
 // layer's block of the feature projection as the layer ends (fc.J, NVFP4) and summed, then normed (hidden_norm) and, per
 // drafter layer, keyed (k, k_norm, RoPE) and valued (v) into the session's ring of that layer at the row's position. Every
-// row a window or a prompt chunk reads is committed: a rejected draft's row sits at a position the next block writes
-// before it attends.
+// row a window reads is committed (a rejected draft's row sits at a position the next block writes before it attends),
+// and every prompt chunk but those no block can reach (draft_reaches, note_skip).
 // A draft: one block of `block` rows at positions pos .. pos + block - 1, the anchor (the token at pos) then the mask
 // token, each the model's NVFP4 embedding row without the model's embedding norm (the drafter was trained on the plain
 // rows); the five layers (spec/dflash2_block.hpp: the shared passes, the products here on the window gemm, NVFP4 as
@@ -105,6 +105,23 @@ struct DraftState {
     int drawn_n = 0;
     int64_t drawn_pos = -1;
     int32_t drawn_anchor = -1;
+
+    void clear_offer() {
+        pending = 0;
+        tree_ready = false;
+        tree_offered = 0;
+    }
+
+    void clear_drafts() {   // rewind/note_reset: an offered tree or sampled chain belongs to the old context
+        clear_offer();
+        drawn_ready = false;
+    }
+
+    void rewind(int64_t pos) {
+        end = std::min(end, pos);
+        from = std::min(from, end);
+        clear_drafts();
+    }
 };
 
 
@@ -222,12 +239,35 @@ inline void upload_positions(int32_t* h, int32_t* d, int n, int64_t pos, cudaStr
     cudaMemcpyAsync(d, h, (size_t) n * 3 * 4, cudaMemcpyHostToDevice, s);
 }
 
-// What the rings hold once rows pos .. pos + n - 1 are committed: a jump past the last row, a rewind below the first or
-// a new conversation leave only these.
+inline void note_reset(DraftState& ds, int64_t pos) {
+    ds.from = ds.end = pos;
+    ds.clear_drafts();
+}
+
+// Rows were written up to `to`, a draft block's own or rejected ones included. A row at p takes the cell of p - cells, so
+// what they wrapped over is gone, after a rewind too.
+inline void note_written(DraftState& ds, int64_t to) { ds.from = std::max(ds.from, to - ds.cells); }
+
 inline void note_commit(DraftState& ds, int64_t pos, int n) {
     if (pos == 0 || pos > ds.end || pos < ds.from) ds.from = pos;
+    note_written(ds, pos + n);
     ds.end = pos + n;
+    ds.clear_offer();
 }
+
+// The conversation goes back to pos in place: the rows below it stay, unless none is left there.
+inline void note_rewind(DraftState& ds, int64_t pos) {
+    if (pos > ds.end) note_reset(ds, pos);
+    else ds.rewind(pos);
+}
+
+// Whether a block can reach rows pos .. pos + n - 1 of a read that goes on to `stop` before anything drafts: a block
+// reads the window below its anchor, so rows a ring's cells or more below the stop are out of every block's reach, and
+// the rows read after them take their cells.
+inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop) { return pos + n + ds.cells > stop; }
+
+// What the rings hold once rows pos .. pos + n - 1 have passed uncommitted: nothing below the row after them.
+inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>

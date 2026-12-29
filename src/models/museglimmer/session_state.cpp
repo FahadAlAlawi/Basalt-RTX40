@@ -75,8 +75,10 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     keep_before(pos);
     mirrored_ = 0;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    const bool was_stale = stale_;
     stale_ = false;
-    draft_reset(pos);   // the drafter's rings are not part of a checkpoint: its context starts again here
+    if (was_stale) draft_reset(pos);
+    else if (ds_) note_rewind(*ds_, pos);   // restore_cells already reset a parked or swapped slot
     return {};
 }
 
@@ -257,6 +259,8 @@ void Session::kv_trim(int64_t positions) {
         split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
+    } else if (ds_ && positions < ds_->end) {
+        ds_->rewind(positions);
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {
         const core::OnDevice on(m_.device_of(c));
