@@ -52,14 +52,14 @@ bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t ro
     return false;
 }
 
+}  // namespace
+
 uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) n += 2 * cell_bytes(g, kv, false) * (uint64_t) context;
     return n;
 }
-
-}  // namespace
 
 bool make_layer_slab(const Pack& pack, int l, LayerSlab& out) {
     if (pack.mx8) return false;

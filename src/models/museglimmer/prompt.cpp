@@ -67,6 +67,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     native_x_ = nullptr, gate_ = nullptr, up_ = nullptr, q8_ = nullptr;
     stq_ = StqPromptScratch{};
+    size_t qp_at = 0, attn_pool_bytes = 0;
     if (g.native) {
         qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
         native_x_ = c.take<float>(C * E);
@@ -77,12 +78,12 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
         // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
         // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
-        const size_t qp_at = (c.at + 255) & ~(size_t) 255;
+        qp_at = (c.at + 255) & ~(size_t) 255;
         qp_ = c.take<float>(C * qd);
         const size_t qp_bytes = c.at - qp_at;
         qg_ = c.take<float>(C * (2 * qd + 2 * kd));
         att_ = c.take<float>(C * qd);
-        const size_t attn_pool_bytes = c.at - qp_at;
+        attn_pool_bytes = c.at - qp_at;
         if (mx8) {
             mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
             mxh_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) F));

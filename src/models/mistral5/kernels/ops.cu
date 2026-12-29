@@ -376,14 +376,63 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __res
                                                                     const float* __restrict__ dt_bias, int heads, int n,
                                                                     int rows) {
     bk::pdl_wait();
-    __shared__ float v[kGdpK];
-    const int rg = blockIdx.y;
-    int k = 0;
-    while (k + 1 < nseg && rg >= segs[k + 1].row0) ++k;
-    const GdpSeg sg = segs[k];
-    conv_prep_row(proj + (size_t) sg.row0 * ld, ld, wt, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
-                  sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
-                  rg - sg.row0, blockIdx.x, v);
+    const int tid = threadIdx.x;
+    const int nvec = cols / kGdpK;
+    const int vec_blocks = (nvec + 3) >> 2;
+    const int r0 = blockIdx.y * GdpShape::kConvRows, r1 = min(r0 + GdpShape::kConvRows, rows);
+    if ((int) blockIdx.x == vec_blocks) {   // the decays and the betas
+        for (int r = r0; r < r1; ++r) {
+            float* abr = ab + (size_t) r * ld_ab;
+            for (int i = tid; i < heads * (1 + n); i += kGdpK) {
+                const float x = abr[i];
+                abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+            }
+        }
+        return;
+    }
+    const int wl = tid >> 5, lane = tid & 31;
+    const int vec = (int) blockIdx.x * 4 + wl;
+    if (vec >= nvec) return;
+    const int c0 = vec * kGdpK + lane;
+    float4 wt[4];
+    float xs[4][3];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = c0 + 32 * i;
+        wt[i] = *reinterpret_cast<const float4*>(w + (size_t) c * 4);
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            xs[i][j] = history[((size_t) blockIdx.y * 3 + j) * cols + c];
+    }
+    const bool norm = vec < heads * (1 + n);
+    for (int r = r0; r < r1; ++r) {
+        float* pr = proj + (size_t) r * ld;
+        float y[4];
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float cur = pr[c0 + 32 * i];
+            float acc = 0.f;
+            acc += wt[i].x * xs[i][0];
+            acc += wt[i].y * xs[i][1];
+            acc += wt[i].z * xs[i][2];
+            acc += wt[i].w * cur;
+            xs[i][0] = xs[i][1];
+            xs[i][1] = xs[i][2];
+            xs[i][2] = cur;
+            const float yi = acc / (1.0f + expf(-acc));
+            y[i] = yi;
+            if (norm) ss += yi * yi;
+        }
+        if (norm) {
+            ss = warp_sum(ss);
+            const float inv_s = __shfl_sync(0xffffffffu, 1.0f / sqrtf(ss + 1e-6f), 0);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] *= inv_s;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pr[c0 + 32 * i] = y[i];
+    }
 }
 
 // The inputs of one row for one (head, value row) warp, in registers.
@@ -679,6 +728,8 @@ unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) /
 
 }  // namespace
 
+#include "gdp_conv_segs.cuh"
+
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
     if (rows <= 0) return;
     embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);
@@ -898,7 +949,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
         case 2: plain(gdp_scan_prompt_plain<2>); break;
         case 3: plain(gdp_scan_prompt_plain<3>); break;
         case 4: plain(gdp_scan_prompt_plain<4>); break;
-        default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+        default: basalt::throw_runtime("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
         }
         check("gdp_scan_prompt");
         return;

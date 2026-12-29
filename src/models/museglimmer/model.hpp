@@ -229,6 +229,8 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows, bool kv_host_vmm = false);
 /// Whether an optional second staging buffer (counted in `need`) leaves room for the rest of the requested KV pool.
 bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor);
+/// One conversation's host-pinned KV cells at `context` positions.
+uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv);
 int global_layers(const Geometry& g);
 /// Whether the prompt path's staging planes hold two decode staging slots at `context` positions.
 bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);

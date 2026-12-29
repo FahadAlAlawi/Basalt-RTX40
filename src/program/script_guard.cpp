@@ -172,7 +172,6 @@ uint16_t target_script(std::string_view line) {
     if (word == "hindi") return kScriptDevanagari;
     return 0;
 }
-}
 
 }  // namespace
 

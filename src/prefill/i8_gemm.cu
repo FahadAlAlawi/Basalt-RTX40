@@ -19,6 +19,7 @@
 #include <cstring>
 #include <string>
 
+#include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::i8 {
@@ -80,6 +81,19 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
         v = make_float2(__fadd_rn(prev.x, v.x), __fadd_rn(prev.y, v.y));
     }
     *o = v;
+}
+// a quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q
+__device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
+#pragma unroll
+    for (int x = 2; x >= 1; x >>= 1)
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            if (a & x) continue;
+            const bool hi = (q & x) != 0;
+            const unsigned got = __shfl_xor_sync(0xffffffffu, hi ? w[a] : w[a | x], x);
+            if (hi) w[a] = got;
+            else w[a | x] = got;
+        }
 }
 
 // The schedule: a BT x BR output tile per CTA, WT x WR consumer warps, ST stages (NInfer's Fp8A8TmaMmaSchedule).
@@ -336,19 +350,25 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
 #endif
         }
         const Seg sg = p.seg[pc.si];
-        const int g = lane >> 2, c2 = 2 * (lane & 3);
+        const int g = lane >> 2, q = lane & 3, c2 = 2 * q;
+        // a token's 16-byte runs of columns: the quad transposes its pairs so a lane stores an 8-column group (BF16) or
+        // half of one (FP32) at once; every lane takes part, a token past the end stores nothing
+        const bool bf = p.epi == (int) Epilogue::StoreBF16;
+        const bool wide = !skc && p.part == nullptr && sg.wide;
 #pragma unroll
         for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
                 if (wide) {
-                    // a token or row past the end takes a defined scale: its copy was skipped
-                    const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
+                    // a token or row past the end takes a defined scale: the epilogue reads the tile's scales from
+                    // global memory, exactly as the narrow path below does
+                    const float sa = tk < p.ntok ? p.a_scale[tk] : 0.0f;
                     const int rw = pc.row0 + wrw * C::WROW;
                     auto scaled = [&](int mr) {
-                        const float2 swv = rw + mr * 8 < sg.rows
-                                               ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
+                        const int r = rw + mr * 8 + c2;
+                        const float2 swv = r < sg.rows
+                                               ? *reinterpret_cast<const float2*>(sg.scale + r)
                                                : make_float2(0.0f, 0.0f);
                         return make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
                     };

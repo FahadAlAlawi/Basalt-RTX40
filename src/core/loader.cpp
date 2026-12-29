@@ -297,38 +297,6 @@ struct Worker {
     Slot slot[2];
 };
 
-
-
-std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
-    std::map<std::pair<int, uint64_t>, size_t> gpu;
-    std::vector<Mirror> result(items.size());
-    if (std::none_of(items.begin(), items.end(), [](const LoadItem& it) { return it.host && !it.from; })) return result;
-    std::vector<size_t> run;
-    for (size_t i = 0; i < items.size(); ++i) {
-        const auto& it = items[i];
-        if (it.from || it.from_device >= 0 || it.conv != Conv::Copy || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
-        if (it.dev) {
-            gpu.emplace(std::make_pair(it.file, it.off), i);
-            continue;
-        }
-        if (it.count != it.bytes || it.span) continue;   // a span may not be backed yet when the device read lands
-        run.clear();
-        uint64_t offset = 0;
-        while (offset < it.bytes) {
-            const auto found = gpu.find({it.file, it.off + offset});
-            if (found == gpu.end() || result[found->second].dst) break;
-            const auto n = items[found->second].bytes;
-            if (n > it.bytes - offset) break;
-            run.push_back(found->second);
-            offset += n;
-        }
-        if (offset != it.bytes) continue;
-        result[i] = {it.host, i};
-        for (size_t j : run) result[j] = {it.host + (items[j].off - it.off), i};
-    }
-    return result;
-}
-
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
     cudaStream_t stream = nullptr;

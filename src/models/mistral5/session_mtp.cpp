@@ -2,7 +2,6 @@
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
 #include "models/mistral5/session_internal.hpp"
 
-#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"

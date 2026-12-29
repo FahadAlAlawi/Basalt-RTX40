@@ -49,7 +49,9 @@ __global__ void __launch_bounds__(32 * GP_S)
                                 const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
                                 int64_t T, int64_t K) {
     constexpr int GP_NF = 2 * GP_HV / 8;
-    __shared__ __align__(16) float part[GP_S][16][2 * GP_HV];   // 48 KiB
+    // gate and beta meet in the same buffer one half at a time, so the flat form's partial sums stay under sm_89's
+    // 48 KiB (the 64-head form's full 2 x GP_HV slice is 64 KiB, over the limit).
+    __shared__ __align__(16) float part[GP_S][16][GP_HV];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int rank = warp;
     const int64_t tile0 = (int64_t) blockIdx.x * 16, t0 = tile0;
@@ -126,21 +128,38 @@ __global__ void __launch_bounds__(32 * GP_S)
             }
         }
     }
+    // gate and beta in two passes: the gate half (heads 0 .. GP_HV - 1) writes, reduces and emits first, then the beta
+    // half reuses the same buffer. Each half sums its GP_S ranks in order, so the bits are the cluster form's.
 #pragma unroll
-    for (int j = 0; j < GP_NF; ++j) {
+    for (int j = 0; j < GP_NF / 2; ++j) {
         *reinterpret_cast<float2*>(&part[warp][g][8 * j + 2 * c]) = make_float2(acc[j][0], acc[j][1]);
         *reinterpret_cast<float2*>(&part[warp][g + 8][8 * j + 2 * c]) = make_float2(acc[j][2], acc[j][3]);
     }
     __syncthreads();
     for (int idx = tid; idx < 16 * GP_HV; idx += 32 * GP_S) {
         const int tl = idx / GP_HV, h = idx % GP_HV;
-        float a = 0.f, b = 0.f;
+        float a = 0.f;
 #pragma unroll
-        for (int q = 0; q < GP_S; ++q) { a += part[q][tl][h]; b += part[q][tl][GP_HV + h]; }
+        for (int q = 0; q < GP_S; ++q) a += part[q][tl][h];
         const int64_t t = tile0 + tl;
         if (t >= T) continue;
         const float v = a + dt[h];
         gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < GP_NF / 2; ++j) {
+        *reinterpret_cast<float2*>(&part[warp][g][8 * j + 2 * c]) = make_float2(acc[GP_NF / 2 + j][0], acc[GP_NF / 2 + j][1]);
+        *reinterpret_cast<float2*>(&part[warp][g + 8][8 * j + 2 * c]) = make_float2(acc[GP_NF / 2 + j][2], acc[GP_NF / 2 + j][3]);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 16 * GP_HV; idx += 32 * GP_S) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        float b = 0.f;
+#pragma unroll
+        for (int q = 0; q < GP_S; ++q) b += part[q][tl][h];
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
 }

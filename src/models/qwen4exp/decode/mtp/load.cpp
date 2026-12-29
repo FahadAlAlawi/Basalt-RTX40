@@ -231,7 +231,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 const uint64_t vbytes = (uint64_t) want_slots * blob;
                 if (cudaMalloc((void**) &experts_, vbytes) == cudaSuccess &&
                     cudaMalloc((void**) &expert_ptrs_, (size_t) mtp_n_expert_ * sizeof(unsigned long long)) == cudaSuccess &&
-                    mapped((size_t) mtp_n_expert_ * sizeof(uint32_t) + 64, (void**) &h_ehits_, (void**) &m_ehits_)) {
+                    alloc_mapped((size_t) mtp_n_expert_ * sizeof(uint32_t) + 64, (void**) &h_ehits_, (void**) &m_ehits_)) {
                     experts_host_ = (uint8_t*) h_ptr;
                     experts_host_dev_ = (uint64_t) (uintptr_t) d_ptr;
                     mtp_vram_slots_ = want_slots;

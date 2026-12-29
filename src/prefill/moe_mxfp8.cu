@@ -563,10 +563,8 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
         // the block's amax over those lanes, then each lane's codes transposed across the 4-lane group into one
         // coalesced 8B (uint2) store per lane (matching mx8_dense's RELU2 epilogue bit for bit).
         const float cap = a.relu2_cap;
-        const bool cap16 = (cap == 16.0f);
         const int64_t F = (int64_t) a.row_tiles * kBR;
         const int blk = rb * (kBR / 32) + warp_n;
-        const bool aligned8 = (reinterpret_cast<uintptr_t>(a.mx_codes) & 7u) == 0u;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
 
@@ -589,9 +587,11 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
                     }
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                if (!row_live) continue;
                 float inv;
                 const uint8_t sb = block_scale(amax, inv);
-                unsigned pp[4];
+                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
+                uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
                     *reinterpret_cast<uint16_t*>(row + r * 8) = code2(v[2 * r] * inv, v[2 * r + 1] * inv);

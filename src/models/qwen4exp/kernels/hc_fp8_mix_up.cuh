@@ -22,6 +22,27 @@ struct GroupedUpSchedule : Fp8A8MmaSchedule<Tokens, 128, Sg::kUpGroup, Tokens / 
     static constexpr int kSharedBytes = kNormalizedOffset + Tokens * 128 * 2;
 };
 
+#if BASALT_CUDA_CC < 90
+// A decode warp has sixteen weight rows and at most eight tokens. Make weights the M operand so both
+// halves of the MMA contribute, with the same K fragments and accumulation order as the wide route.
+template <class S>
+__device__ __forceinline__ void fp8_mma_compute_stage_compact_x(const std::uint8_t* x, const std::uint8_t* w,
+                                                                float (&acc)[4], int warp, int lane) {
+    constexpr int BK = S::kBlockK;
+    static_assert(S::kWarpRows == 16 && S::kWarpsTokens == 1);
+    const int row = warp * 16 + (lane & 15), token = lane & 7;
+#pragma unroll
+    for (int k = 0; k < BK; k += 32) {
+        const int wk = fp8_mma_shared_byte<S>(row, k + (lane >> 4) * 16);
+        const int xk = fp8_mma_shared_byte<S>(token, k + ((lane >> 3) & 1) * 16);
+        unsigned a0, a1, a2, a3, b0, b1;
+        ldmatrix_x4(a0, a1, a2, a3, smem_addr(w + row * BK + wk));
+        ldmatrix_x2(b0, b1, smem_addr(x + token * BK + xk));
+        mma_fp8_e4m3(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+    }
+}
+#endif
+
 // Each CTA owns 128 up rows (32 consecutive output features across 4 streams), matching one q8_1 block.
 // Constant weights and row scales stage before wait_for_dependencies().
 // Encoded route (`!Latent`): reads finish_small_down's E4M3 codes and scales via cp.async.

@@ -15,8 +15,6 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
-constexpr int kTypeMxfp4 = 39;
-
 uint64_t expert_blob_bytes(int gu, int dt, int n_in, int n_out) {
     if (gu == kTypeMxfp4 && dt == kTypeMxfp4)
         return (uint64_t) n_out * (n_in / 32) * 17 + (uint64_t) n_in * (n_out / 32) * 17;

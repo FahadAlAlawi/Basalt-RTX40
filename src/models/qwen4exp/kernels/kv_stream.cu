@@ -43,6 +43,19 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
     resolve_part(m, ids + (long long) sg.first * cap, steps + (long long) sg.first * kStepCount, sg.len, cap, page_size,
                  (int) blockIdx.x, (int) gridDim.x, (int) gridDim.x);
 }
+// The K8V4 pools' runs: the INT8 K codes and their scales, then the packed V blocks (host and device callers).
+__host__ __device__ Runs runs_hybrid(const QsaAttnPools& slots, const KvHostPools& host, const QsaShapes& s) {
+    const int rows = (int) (s.n_head_kv * s.page_size);
+    const int codes = rows * (int) s.head_dim;
+    const int scales = rows * (int) (s.head_dim / KV_Q8_GROUP) * 2;
+    const int q4 = rows * (int) (s.head_dim / QK4_0) * (int) sizeof(block_q4_0);   // kv_q4_bytes_per_head, device-safe form
+    Runs r{};
+    r.src[0] = (const uint8_t*) host.k_q;     r.dst[0] = (uint8_t*) slots.k_q;     r.len[0] = codes;
+    r.src[1] = (const uint8_t*) host.k_scale; r.dst[1] = (uint8_t*) slots.k_scale; r.len[1] = scales;
+    r.src[2] = (const uint8_t*) host.v_q4;    r.dst[2] = (uint8_t*) slots.v_q4;    r.len[2] = q4;
+    r.n = 3;
+    return r;
+}
 // Grid (copy blocks, segments): segment blockIdx.y's misses into its slot's pool.
 __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     pdl_launch_dependents();

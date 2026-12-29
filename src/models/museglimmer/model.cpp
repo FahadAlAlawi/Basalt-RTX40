@@ -50,17 +50,6 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     }
 }
 
-namespace {
-// Why this pack or this start takes no adapter; null: it does.
-const char* no_adapters(const Pack& pack, const model::LoadRequest& req) {
-    if (pack.mx8) return "--adapter: this pack's 8-bit projections take no adapter, the NVFP4 or STQ pack does";
-    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) return "--adapter: this model's layer split takes no adapter";
-    if (mlp_formats_mixed(pack))
-        return "--adapter: this pack mixes STQ and NVFP4 within one layer's MLP (ffn_gate, ffn_up, ffn_down), which takes no adapter";
-    return nullptr;
-}
-}  // namespace
-
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows) {
     return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
 }
@@ -477,7 +466,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             rope_swa_.push_back({dl, dh});
         }
     }
-    const LayerSlab ls = make_layer_slab(g);
+    LayerSlab ls;
+    make_layer_slab(pack_, 0, ls);
     if (g.native) native_slabs_ = native_slabs_for(pack_);
     const uint64_t native_layers_total = g.native ? native_slab_offset(0, g.n_layers) : 0;
     // Which layers stay on the card: a single-card start that cannot hold every slab beside the context streams the

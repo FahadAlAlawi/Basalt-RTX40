@@ -105,7 +105,7 @@ public:
     // front reserves 235 MiB (140 expert slots on a 16 GB card, measured on the RTX 4080): keep the default 1 KiB,
     // which the driver raises at the launch of k_mid_ada as it does for every larger frame.
     size_t kernel_stack_limit_bytes() const override {
-        return kKernelStackLimitBytes < 1024 ? kKernelStackLimitBytes : 1024;
+        return measured_kernel_stack_bytes() < 1024 ? measured_kernel_stack_bytes() : 1024;
     }
 #endif
 

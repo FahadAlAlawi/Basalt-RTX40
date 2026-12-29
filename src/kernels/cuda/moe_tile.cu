@@ -164,15 +164,15 @@ void ensure_smem(const void* kern, size_t smem) {
     set_kerns.emplace_back(kern, dev);
 }
 
-// Launches a kernel in the mode matching the PDL launch state: only the PDL instantiation emits griddepcontrol.wait /
-// launch_dependents, while the plain instantiation avoids wait overhead when PDL is off.
-template<typename KT, typename KF, typename... Args>
-void launch_kernel_mode(bool pdl, KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+// Launches a kernel in the mode matching the PDL launch state; the kernel's last argument is that mode: launched plain
+// it reaches neither the wait nor the trigger.
+template<auto Kernel, typename... Args>
+void launch_kernel_mode(bool pdl, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
     if (pdl)
-        launch_pdl(kt, grid, block, smem, s, args...);
+        launch_pdl(Kernel, grid, block, smem, s, args..., true);
     else {
         (void) pdl_consume_plain();   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
-        kf<<<grid, block, smem, s>>>(args...);
+        Kernel<<<grid, block, smem, s>>>(args..., false);
     }
 }
 
@@ -205,25 +205,25 @@ bool compact_sm() {
 
 #endif  // BASALT_CUDA_CC >= 90
 
-template<typename KT, typename KF, typename... Args>
-void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
-    const bool pdl = pdl_will_launch((const void*) kt);
-    ensure_smem(pdl ? (const void*) kt : (const void*) kf, smem);
-    launch_kernel_mode(pdl, kt, kf, grid, block, smem, s, args...);
+template<auto Kernel, typename... Args>
+void launch_tile(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+    const bool pdl = pdl_will_launch((const void*) Kernel);
+    ensure_smem((const void*) Kernel, smem);
+    launch_kernel_mode<Kernel>(pdl, grid, block, smem, s, args...);
 }
 
 template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
-    launch_tile(xt::gate_up_kernel<xt::kMxfp8, kHidden, C, true>, xt::gate_up_kernel<xt::kMxfp8, kHidden, C, false>,
-                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+    launch_tile<xt::gate_up_kernel<xt::kMxfp8, kHidden, C>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
 template<int K, class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_tile(xt::down_kernel<xt::kMxfp8, K, C, NoFinish, true>, xt::down_kernel<xt::kMxfp8, K, C, NoFinish, false>,
-                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
+    launch_tile<xt::down_kernel<xt::kMxfp8, K, C, NoFinish>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
 #if BASALT_CUDA_CC >= 90
@@ -548,14 +548,14 @@ template<int TY, int KH, int KF, class C>
 void layout_gate_up_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                         cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (2 * KF / C::ROWS);
-    launch_tile(xt::gate_up_kernel<TY, KH, C, true>, xt::gate_up_kernel<TY, KH, C, false>, dim3((unsigned) items),
+    launch_tile<xt::gate_up_kernel<TY, KH, C>>(dim3((unsigned) items),
                 dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
 }
 
 template<int TY, int KH, int KF, class C>
 void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (KH / C::ROWS);
-    launch_tile(xt::down_kernel<TY, KF, C, NoFinish, true>, xt::down_kernel<TY, KF, C, NoFinish, false>,
+    launch_tile<xt::down_kernel<TY, KF, C, NoFinish>>(
                 dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
 }
 

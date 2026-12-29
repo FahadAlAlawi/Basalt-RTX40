@@ -173,8 +173,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         need = shared + c.reserve + c.kv_full;
         for (int l = 0; l < g.n_layers; ++l)
             if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += 2 * cell_bytes(g, kv, false);
-        if (!pack.has_stq && c.weights + need > c.free) {   // layers that do not fit stream from pinned RAM through one staging slab
-            const LayerSlab ls = make_layer_slab(g);
+        if (!pack.has_stq && !pack.mx8 && c.weights + need > c.free) {   // layers that do not fit stream from pinned RAM through one staging slab
+            LayerSlab ls;
+            make_layer_slab(pack, 0, ls);
             const uint64_t layer_raw = ls.slab_bytes;
             const uint64_t layer_unit = core::cuda_malloc_bytes(layer_raw);
             const uint64_t layer_total = (uint64_t) g.n_layers * layer_unit;

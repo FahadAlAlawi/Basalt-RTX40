@@ -611,20 +611,4 @@ bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, co
     return n == 0;
 }
 
-void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
-    // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-    if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
-    if (move_to_peer(layer, lk.experts[i], lk.host[i])) return;
-    if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
-        uint64_t best = 0;
-        const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
-        const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, need);
-        if (vs < 0 || best == tick_) return;
-        const int32_t vo = owner_[(size_t) vs];
-        const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-        if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return;
-    }
-    claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
-}
-
 }  // namespace basalt::core

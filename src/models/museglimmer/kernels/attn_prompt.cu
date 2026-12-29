@@ -630,7 +630,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             stage_tile(tile + 1, st ^ 1);
             qk(keys_of(st ^ 1), sn);
         }
-        soft_pv(tile, sc, keys_of(st) + kKeys * HD);
+        soft_pv(tile, sc, keys_of(st) + kKeys * HD, nullptr);
         bar_active(acount);   // every warp's reads of the stage before the next tile's copies reuse it
 #pragma unroll
         for (int x = 0; x < NK; ++x)
@@ -944,7 +944,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         else if (p.kv_type == KvType::N4) run(std::integral_constant<int, N4>{}, std::integral_constant<int, 32>{});
         else run(std::integral_constant<int, F8>{}, std::integral_constant<int, 48>{});
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-            throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
+            throw_runtime("museglimmer attn_prompt: %s", cudaGetErrorString(e));
         return;
     }
 #endif
