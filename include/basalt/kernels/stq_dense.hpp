@@ -49,12 +49,13 @@ struct StqPromptScratch {
 
 /// Prompt precision mode for dense STQ-Trellis projections (decode T = 1..64 is always FP16).
 enum class StqPromptMode {
-    Hybrid = 0,     ///< Attention in FP16 (f16 block accum + f32 outer), MLP in MXFP8 (mxf8f6f4, f32 accum)
+    Hybrid = 0,     ///< Attention in FP16 (f16 block accum + f32 outer), MLP in MXFP8 (mxf8f6f4, f32 accum);
+                    ///< on builds without MXFP8 (sm_89) it is the FP16 f16-block-accum path for every matrix
     Fp16 = 1,       ///< Exact FP16->FP32 path for both Attention and MLP (reference baseline)
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
 };
 
-/// Active prompt mode (defaults to Mxfp8All).
+/// Active prompt mode (defaults to Mxfp8All; Hybrid on builds without MXFP8, i.e. sm_89).
 StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
