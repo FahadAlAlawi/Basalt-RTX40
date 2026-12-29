@@ -364,7 +364,31 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 
 }  // namespace
 
+namespace fp16 {
+void pack(const float*, void*, int);
+void gu(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int);
+void down(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int);
+}
+
+bool native_fp16_split(NativeFmt& f, int split, std::string& err) {
+    if (!cpu_avx2_ok() || f.n_embd != 5120 || f.n_ff != 2304 || f.n_ffk != 2304 || f.gu_type != f.up_type ||
+        f.tail || f.gelu || f.relu2_cap || f.gate_softcap || f.up_softcap || !(f.swiglu_limit > 0) ||
+        f.down_sectors || f.sparse_down || (split != 1024 && split != 1280) ||
+        !(f.gu_type == GGML_TYPE_Q3_K || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS ||
+          f.gu_type == GGML_TYPE_IQ3_XXS || f.gu_type == GGML_TYPE_IQ2_S) ||
+        !(f.d_type == GGML_TYPE_Q3_K || f.d_type == GGML_TYPE_IQ3_S || f.d_type == GGML_TYPE_MXFP4)) {
+        err = "unsupported FP16 split expert layout or missing AVX2/FMA/F16C";
+        return false;
+    }
+    f.fp16_split = split;
+    f.gu_act = f.d_act = kNativeActF16;
+    f.act_bytes = f.n_embd * sizeof(uint16_t);
+    f.h_bytes = f.n_ff * sizeof(uint16_t);
+    return true;
+}
+
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.fp16_split) return fp16::pack(x,dst,(int) f.n_embd);
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
         return;
@@ -373,6 +397,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.fp16_split) return fp16::pack(h,dst,(int) f.n_ff);
     if (f.d_act == kNativeActF32) {
         std::memcpy(dst, h, f.h_bytes);
         return;
@@ -389,6 +414,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.fp16_split) return fp16::gu(f,blob,act,nt,ff,r0,r1);
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
@@ -552,6 +578,7 @@ BASALT_NOINLINE static void sector_fallback(const NativeFmt& f, const uint8_t* p
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.fp16_split) return fp16::down(f,blob,hq,nt,out,r0,r1);
     if (f.down_sectors) {
         for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
         return;

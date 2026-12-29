@@ -125,8 +125,20 @@ bool TpRoutes::init(const Pack& pack,int left,int right,std::string& err,int cap
             return fail(err,"compact cache requires full adaptive TP2 and direct return");
         compact=true;
     }
-    if (!a[0].init(left,0,pack,cap,transfer==3,prefetch,weighted,spread,compact) ||
-        !a[1].init(right,1,pack,cap,transfer==3,prefetch,weighted,spread,compact) ||
+    if (const char* value=std::getenv("BASALT_DS41_TP_FP16")) {
+        if (std::strcmp(value,"1") || !compact) return fail(err,"FP16 experts require compact TP2");
+        for (int il=0;il<L;++il) {
+            const auto& e=pack.experts[il];
+            kernels::cpu::NativeFmt f;
+            if (e.has_per_expert()) return fail(err,"FP16 needs uniform expert types per layer");
+            if (!kernels::cpu::native_fmt(e.gu_type,e.d_type,D,F,f,err,clamp[il]) ||
+                !kernels::cpu::native_fp16_split(f,(il&1)?1024:1280,err)) return false;
+        }
+        fp16=true;
+        basalt::log::info("basalt deepseek41","experimental FP16 routed activations, FP32 shard sums");
+    }
+    if (!a[0].init(left,0,pack,cap,transfer==3,prefetch,weighted,spread,compact,fp16) ||
+        !a[1].init(right,1,pack,cap,transfer==3,prefetch,weighted,spread,compact,fp16) ||
         cudaHostAlloc(&order,sizeof(Order),cudaHostAllocPortable)!=cudaSuccess)
         return fail(err,"unsupported native layout, VMM or workspace allocation");
     if (const auto* value=std::getenv("BASALT_DS41_TP_HEAVY_FIRST")) heavy_first=!std::strcmp(value,"1");

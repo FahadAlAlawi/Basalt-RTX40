@@ -12,6 +12,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "models/deepseek41/tp_fp16.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
@@ -234,7 +235,7 @@ class TpRoutes {
             return cudaGetLastError()==cudaSuccess;
         }
         bool init(int device,int r,const Pack& pack,int cap,bool slab,bool prefetch=false,bool weighted=false,
-                  bool spread=false,bool compact=false) {
+                  bool spread=false,bool compact=false,bool half_input=false) {
             namespace mq=basalt::prefill::mmq;
             dev=device;
             core::OnDevice here(dev);
@@ -294,8 +295,9 @@ class TpRoutes {
             bank_bytes=B*largest;
             const size_t entries=(size_t)cap*K;
             const size_t row_bytes=compact?std::max(entries*D*4,ShortBytes+Overlay*stride):entries*D*4;
-            if (!alloc(order,sizeof(Order)) || !alloc(xq,mq::q8_bytes(cap,D)) ||
-                !alloc(input,mq::q8_bytes(cap,D)) || !alloc(mid,mq::q8_bytes(cap,1280)) ||
+            if (!alloc(order,sizeof(Order)) || !alloc(xq,half_input?(size_t)cap*D*2:mq::q8_bytes(cap,D)) ||
+                (!half_input && !alloc(input,mq::q8_bytes(cap,D))) ||
+                !alloc(mid,half_input?(size_t)cap*1280*2:mq::q8_bytes(cap,1280)) ||
                 !alloc(gu,(size_t)cap*2560*4) || !alloc(identity,entries*4) ||
                 !alloc(plan,3072*4) || !alloc(scratch,kernels::native_expert_scratch_bytes(64*K,1280)) ||
                 ((!r || !compact) && !alloc(partial,(size_t)cap*D*4)) || !alloc(weights,entries*4) ||
@@ -365,6 +367,7 @@ class TpRoutes {
     int64_t retained=0,seeded=0;
     unsigned last[L][N]{};
     bool seed_prompt=false;
+    bool fp16=false;
     bool spread=false,credit_prompt=false,compact=false,reported_full=false;
     unsigned recent[L][N]{},history[L][N]{};
     int64_t ranked_layers=0;
@@ -428,6 +431,7 @@ class TpRoutes {
     // failed allocations can't discard the previous mapping on either rank.
     bool pages(int left,int right,std::string& err,bool restoring=false,int detached=0);
 public:
+    bool uses_fp16() const { return fp16; }
     ~TpRoutes() {
         if (compact) basalt::log::info("basalt deepseek41","TP compact ranked %lld",(long long)ranked_layers);
         if (core::tp_busy::wide_options)

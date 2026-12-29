@@ -172,6 +172,7 @@ inline Staging expert_staging(const DsModel& m) {
     st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
     if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
     st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
+    if (m.fp16_experts()) st.xq = (size_t) g.n_embd * rows * sizeof(uint16_t);
     st.xf32 = st.exl3 ? (size_t) rows * (size_t) g.n_embd * sizeof(float) : 0;
     st.rows = (((size_t) routed * g.n_embd * 4 + 255) & ~(size_t) 255) + 64;
     return st;

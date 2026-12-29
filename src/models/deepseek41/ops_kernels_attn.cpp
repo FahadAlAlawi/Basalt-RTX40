@@ -4,6 +4,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/tp_busy.hpp"
 
+#include "models/deepseek41/tp_fp16.hpp"
 #include "models/deepseek41/tp_heads.hpp"
 namespace basalt::models::deepseek41 {
 
@@ -427,6 +428,10 @@ bool KernelOps::ensure_tier(std::string& err) {
 
 // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
+    if (m_.fp16_experts()) {
+        fp16_stage(x,d_x_host_,ex_xq_,T*g_.n_embd,stream);
+        return;
+    }
     if (ex_xq_ && !ex_xf32_) {
         stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
         return;

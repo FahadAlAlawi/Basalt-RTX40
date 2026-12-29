@@ -652,6 +652,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
         if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+        if (el.fp16_split) {
+            if (any_per_expert) { err = "FP16 split requires uniform experts"; return false; }
+            if (!kernels::cpu::native_fp16_split(f,el.fp16_split,err)) return false;
+        }
         fmt_.push_back(f);
     }
     // v8: a layer whose experts have types of their own gets one format per expert; a uniform model keeps this empty.

@@ -109,6 +109,7 @@ public:
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
     bool tensor_pair() const { return tp_ != nullptr; }
     TpHeads* tp_heads() const { return heads_.get(); }
+    bool fp16_experts() const;
     TpRoutes* tp_routes() const { return routes_.get(); }
     int tensor_peer_device() const { return tp_ ? gpus_.cards[1].device : -1; }
     // The projection's result is reduced onto the residual owner. One ordered forward stream, as for the

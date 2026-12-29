@@ -26,6 +26,8 @@ inline constexpr int kNativeMaxFF = 4096;
 inline constexpr size_t kNativeHBytes = 4 * (size_t) kNativeMaxFF;
 /// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
 inline constexpr int kNativeActF32 = 0;
+/// The FP16 activation uses GGUF type 1. Size these rows with NativeFmt::act_bytes.
+inline constexpr int kNativeActF16 = 1;
 
 /// One layer's native expert geometry.  Gate and up usually share a type; a layer whose up rows have their own type
 /// (Unsloth's UD-IQ1_S mixes IQ2_S gate with IQ2_XXS up on one layer) keeps it in `up_type` / `up_row`.
@@ -53,12 +55,16 @@ struct NativeFmt {
     /// mxfp4_512_sparse_down_rows from the FP32 h and not native_down_rows (which reads block rows); set by the owner of
     /// the blobs after permuting them (AVX-512 only).
     bool sparse_down = false;
+    int fp16_split = 0;  ///< nonzero: FP16 activations and two FP32 partial dots, split at this column
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
 /// gu_type's); false (with a reason) when there is no dot product for a type or gate and up need different activations.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
                 float swiglu_limit = 0.f, int up_type = -1);
+
+/// Request matched scalar-order FP16 activation products for the two indicated partial sums.
+bool native_fp16_split(NativeFmt& f, int split, std::string& err);
 
 /// `f` (from native_fmt) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h = relu(cap tanh(u /
 /// cap))^2.

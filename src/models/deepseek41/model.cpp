@@ -151,6 +151,8 @@ bool DsModel::tp_project(int layer, bool shared, bool prompt, const float* x, fl
     return tp_->project(layer, shared, prompt, x, out, rows, (cudaStream_t) stream, err);
 }
 
+bool DsModel::fp16_experts() const { return routes_ && routes_->uses_fp16(); }
+
 bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
@@ -166,6 +168,10 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             routes_=std::make_shared<TpRoutes>();
             if (!routes_->init(pack_,device_,tensor_peer_device(),err)) return false;
         }
+    }
+    if (std::getenv("BASALT_DS41_TP_FP16") && !fp16_experts()) {
+        err = "BASALT_DS41_TP_FP16=1 needs tensor mode and compact TP routes";
+        return false;
     }
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") continue;
@@ -278,6 +284,9 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         tl.d_type = e.d_type;
         tl.offset = e.offset;
         tl.blob_bytes = e.blob_bytes;
+        // The low shard is the even layer's 1280 or the odd layer's
+        // 1024 columns, independent of which rank owns it.
+        if (fp16_experts()) tl.fp16_split = (l & 1) ? 1024 : 1280;
         tl.clamp = g.clamp_exp[(size_t) l];
         if (e.has_per_expert()) {
             tl.expert_gu_type = e.expert_gu_type;

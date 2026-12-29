@@ -655,7 +655,8 @@ if(BUILD_TESTING)
   set_tests_properties(ds41_prefill_ffn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # Manual real-weight checks; these require a compatible pack and two peer-accessible devices.
   foreach(probe IN ITEMS ds41_tp_pair_parity ds41_tp_shard_parity ds41_tp_writers_parity ds41_tp_mixed_parity
-                         ds41_tp_index_parity ds41_tp_compact_parity ds41_tp_wide_parity ds41_tp_policy_parity)
+                         ds41_tp_index_parity ds41_tp_compact_parity ds41_tp_wide_parity ds41_tp_policy_parity
+                         ds41_tp_fp16_parity)
     add_executable(${probe} EXCLUDE_FROM_ALL tests/kernels/${probe}.cpp)
     target_include_directories(${probe} PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(${probe} PRIVATE model_deepseek41 ${_gpu_runtime_target})

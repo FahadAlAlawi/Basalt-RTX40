@@ -232,7 +232,7 @@ bool TpRoutes::decode(int il,int T,const Tier::Lookup& lk,const int* start,const
         cudaStream_t s=r?x.run:st;
         if (r) {
             if (cudaStreamWaitEvent(s,ready)!=cudaSuccess) return fail(err,"decode wait");
-            kernels::copy_from_mapped((float*)x.xq,(const float*)q8,kernels::native_q8_1_bytes(D,T)/4,s);
+            kernels::copy_from_mapped((float*)x.xq,(const float*)q8,fp16?(size_t)D*T/2:kernels::native_q8_1_bytes(D,T)/4,s);
         }
         auto g=x.shape[il].gather;
         const auto upload=overlap?x.copy:s;
@@ -292,8 +292,21 @@ bool TpRoutes::decode(int il,int T,const Tier::Lookup& lk,const int* start,const
             for (int j=resident;j<=ng;++j) plan[tail+1+j-resident]=bounds[j]-first;
         }
         put_words(plan,p,tail+(overlap?ng-resident+2:0),s);
-        kernels::native_expert_grouped_clamped(x.shape[il].shard,clamp[il],(const unsigned long long*)p,
-            p+b,p+n,p+d,p+t,plan[n],first,r?x.xq:q8,r?x.scratch:left_scratch,r?x.rows:left,s);
+        const auto launch=[&](int group,const int* starts,const int* count,int offset,int groups,int entries) {
+            const auto& layout=x.shape[il].shard;
+            const auto* blobs=(const unsigned long long*)p+group;
+            auto* scratch=static_cast<float*>(r?x.scratch:left_scratch);
+            if (fp16) {
+                // The native workspace has at least three float planes.
+                // Reuse the third for the half intermediate.
+                fp16_group(layout,clamp[il],blobs,starts,p+d+offset,p+t+offset,groups,entries,r?x.xq:q8,
+                           scratch,scratch+2*entries*layout.n_ff,r?x.rows:left,s);
+            } else {
+                kernels::native_expert_grouped_clamped(layout,clamp[il],blobs,starts,count,p+d+offset,p+t+offset,
+                    groups,entries,r?x.xq:q8,scratch,r?x.rows:left,s);
+            }
+        };
+        launch(0,p+b,p+n,0,plan[n],first);
         const bool partial=r && push && overlap && wide(core::tp_busy::SendHits);
         if (partial) {
             tp_send_rows(a[0].partial,x.rows,p+d,first,s);
@@ -301,9 +314,7 @@ bool TpRoutes::decode(int il,int T,const Tier::Lookup& lk,const int* start,const
         }
         if (overlap) {
             if (cudaStreamWaitEvent(s,x.filled[0])!=cudaSuccess) return fail(err,"admission join");
-            kernels::native_expert_grouped_clamped(x.shape[il].shard,clamp[il],(const unsigned long long*)p+resident,
-                p+tail+1,p+tail,p+d+first,p+t+first,ng-resident,ne-first,
-                r?x.xq:q8,r?x.scratch:left_scratch,r?x.rows:left,s);
+            launch(resident,p+tail+1,p+tail,first,ng-resident,ne-first);
         }
         // Send completed FP32 outputs in one contiguous transfer. CPU
         // positions are holes in this scratch copy; only the listed

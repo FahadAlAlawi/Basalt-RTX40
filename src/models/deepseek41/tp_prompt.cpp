@@ -51,12 +51,13 @@ bool TpRoutes::exchange(int il,int T,const float* x,const float* w,cudaStream_t 
         return fail(err,"invalid prompt exchange");
     const kernels::PdlScope scope(false);
     const auto& el=a[0].shape[il].whole;
-    mq::quantize(x,nullptr,a[0].xq,el.gu_type,D,D,T,st);
+    if (fp16) fp16_stage(x,nullptr,a[0].xq,T*D,st);
+    else mq::quantize(x,nullptr,a[0].xq,el.gu_type,D,D,T,st);
     if (cudaEventRecord(a[0].ready,st)!=cudaSuccess) return fail(err,"prompt fork");
     auto& z=a[1];
     core::OnDevice here(z.dev);
     if (cudaStreamWaitEvent(z.run,a[0].ready)!=cudaSuccess ||
-        cudaMemcpyPeerAsync(z.xq,z.dev,a[0].xq,a[0].dev,mq::q8_bytes(T,D),z.run)!=cudaSuccess ||
+        cudaMemcpyPeerAsync(z.xq,z.dev,a[0].xq,a[0].dev,fp16?(size_t)T*D*2:mq::q8_bytes(T,D),z.run)!=cudaSuccess ||
         cudaMemcpyPeerAsync(z.weights,z.dev,w,a[0].dev,T*K*4,z.run)!=cudaSuccess)
         return fail(err,"prompt exchange");
     return true;
@@ -280,23 +281,29 @@ bool TpRoutes::prompt(int il,int T,const int* ids,const float* x,const float* w,
             put_words(gu,z.plan,2*q,s);
             put_words(down,z.plan+2*q,2*q,s);
             put_words(bounds,z.plan+4*q,q+1,s);
-            mq::gather_q8(z.xq,T,z.order->tok+offset,z.input,n,D,s);
+            if (!fp16) mq::gather_q8(z.xq,T,z.order->tok+offset,z.input,n,D,s);
             if (use_prefetch && wait_prefetch) {
                 if (cudaStreamWaitEvent(s,z.prefetched)!=cudaSuccess) return fail(err,"prefetch wait");
                 wait_prefetch=false;
             }
             if (fetch && cudaStreamWaitEvent(s,z.filled[buf])!=cudaSuccess) return fail(err,"bank wait");
-            mq::Product p;
-            p.type=b.gu_type; p.n=q; p.w_rows=p.ld_dst=2*b.n_ff; p.w_cols=D;
-            p.w_ptrs=(const void* const*)z.plan; p.expert_bytes=b.bytes;
-            p.xq=z.input; p.ids=z.identity; p.bounds=z.plan+4*q;
-            p.total_rows=n; p.max_rows=peak; p.dst=z.gu;
-            z.mmq->run(p,s);
-            mq::swiglu_clamped_quantize(z.gu,nullptr,z.mid,b.d_type,n,b.n_ff,clamp[il],s);
-            p.type=b.d_type; p.w_rows=p.ld_dst=D; p.w_cols=b.n_ff;
-            p.w_ptrs=(const void* const*)(z.plan+2*q);
-            p.xq=z.mid; p.ids=z.order->dst+offset; p.dst=dst_rank?owner.rows:left;
-            z.mmq->run(p,s);
+            if (fp16) {
+                const auto product=n>=12*q?fp16_prompt:fp16_group;
+                product(b,clamp[il],(const unsigned long long*)z.plan,z.plan+4*q,
+                        z.order->dst+offset,z.order->tok+offset,q,n,z.xq,z.gu,z.mid,dst_rank?owner.rows:left,s);
+            } else {
+                mq::Product p;
+                p.type=b.gu_type; p.n=q; p.w_rows=p.ld_dst=2*b.n_ff; p.w_cols=D;
+                p.w_ptrs=(const void* const*)z.plan; p.expert_bytes=b.bytes;
+                p.xq=z.input; p.ids=z.identity; p.bounds=z.plan+4*q;
+                p.total_rows=n; p.max_rows=peak; p.dst=z.gu;
+                z.mmq->run(p,s);
+                mq::swiglu_clamped_quantize(z.gu,nullptr,z.mid,b.d_type,n,b.n_ff,clamp[il],s);
+                p.type=b.d_type; p.w_rows=p.ld_dst=D; p.w_cols=b.n_ff;
+                p.w_ptrs=(const void* const*)(z.plan+2*q);
+                p.xq=z.mid; p.ids=z.order->dst+offset; p.dst=dst_rank?owner.rows:left;
+                z.mmq->run(p,s);
+            }
             if (assist) {
                 if (cudaEventRecord(z.released,s)!=cudaSuccess) return fail(err,"lent shard ready");
                 lent_shards+=moved;

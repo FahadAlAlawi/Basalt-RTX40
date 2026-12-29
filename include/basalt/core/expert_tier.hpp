@@ -55,6 +55,7 @@ struct ExpertTierSpec {
         /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
+        int fp16_split = 0;  ///< model-supplied split of an FP16-activation down product; 0 keeps native dots
         bool has_per_expert() const { return !expert_bytes.empty(); }
     };
     std::string area;   ///< log area, "basalt <model>"
