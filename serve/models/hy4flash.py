@@ -324,8 +324,12 @@ class Hy4Flash(Dialect):
         return out
 
     def template(self, source):
-        self.tags = Tags(suffix_of(source))
-        self._tokens()
+        # a template that names HYTK says which tokens the model writes; one that writes them as literals keeps the
+        # suffix the pack's template named (upstream resets it to the official one)
+        found = SUFFIX.search(source)
+        if found is not None:
+            self.tags = Tags(found.group(2))
+            self._tokens()
         template = frontend.ChatTemplate(source)
         try:
             template.render([{"role": "user", "content": "x"}], reasoning_effort="max")

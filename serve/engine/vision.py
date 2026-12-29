@@ -698,7 +698,7 @@ class Vision:
     def _evict(self) -> None:
         limit = getattr(self, "cache_limit_bytes", None)
         if limit is None:
-            limit = VISION_CACHE_BYTES
+            limit = getattr(self, "cache_limit", VISION_CACHE_BYTES)
         for k in [k for k in self.cache if k not in self.pinned]:
             if self.cache_bytes <= limit:
                 break
