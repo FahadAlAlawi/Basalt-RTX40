@@ -13,6 +13,7 @@ Anthropic-compatible API is in `serve/`.
 - **Flag odd numbers.** Sanity-check every result before reporting it (size against speed, run-to-run spread, earlier numbers) and report anything odd with its suspected cause.
 - **Read before answering.** Check the code, docs and existing results before stating a fact about Basalt.
 - **Prevent duplicate PRs and require evidence.** Before proposing or opening a PR, check open issues and PRs for the same work. Don't claim ABBA or KLD validation is complete unless the underlying run evidence is available, verifiable, and tied to the candidate and baseline revisions.
+- **Every registry row has five synchronized lists.** A new `src/models/registry_table.cpp` entry (including one distinguished from another by an `hf_config` `config_key`/`config_value` when the geometry is identical, specific row before fallback) must also land in the positional `shapes[]` of `tests/program/model_registry_test.cpp` with an `hf_config` where needed, `MODELS` in `tools/check_benchmarks.py`, `docs/models/models.json`, and a column of `docs/models/index.md`; `tools/test_model_registry.py` and `tools/test_model_metadata.py` check these.
 - **No amends, no force-pushes.** Always make new commits.
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Keep changes public-ready.** Do not publish or push changes without maintainer approval.

@@ -30,17 +30,18 @@ basalt::core::Json parse(const std::string& text) {
 // A meta section with this architecture, key prefix and shape (experts < 0: no expert_count key), these tensors ({"type", bytes})
 // and this pack name (empty: no name key).
 std::string meta_text(const std::string& arch, const std::string& prefix, int layers, int width, int experts, const std::string& tensors = "{}",
-                      const std::string& name = "") {
+                      const std::string& name = "", const std::string& hf_config = "") {
     std::string kv = "{\"general.architecture\":\"" + arch + "\",\"" + prefix + ".block_count\":" + std::to_string(layers) + ",\"" + prefix +
                      ".embedding_length\":" + std::to_string(width);
     if (experts >= 0) kv += ",\"" + prefix + ".expert_count\":" + std::to_string(experts);
     std::string out = "{\"gguf_kv\":" + kv + "}";
+    if (!hf_config.empty()) out += ",\"hf_config\":" + hf_config;
     if (!name.empty()) out += ",\"name\":\"" + name + "\"";
     return out + ",\"tensors\":" + tensors + "}";
 }
 PackIdentity identify(const std::string& arch, const std::string& prefix, int layers, int width, int experts, const std::string& layout = "",
-                      const std::string& tensors = "{}", const std::string& name = "") {
-    return identify_pack_meta(parse(meta_text(arch, prefix, layers, width, experts, tensors, name)), layout);
+                      const std::string& tensors = "{}", const std::string& name = "", const std::string& hf_config = "") {
+    return identify_pack_meta(parse(meta_text(arch, prefix, layers, width, experts, tensors, name, hf_config)), layout);
 }
 const std::string kNvfp4Layout = "# experts v6: layer gu_type d_type offset blob_bytes\n0 40 40 0 100\n1 40 40 100 100\n";
 }  // namespace
@@ -62,15 +63,16 @@ int main(int argc, char** argv) {
     }
 
     // the shape of each model, by name
-    struct Shape { const char* model; const char* arch; const char* prefix; int layers, width, experts; const char* kv; };
+    struct Shape { const char* model; const char* arch; const char* prefix; int layers, width, experts; const char* kv; const char* hf_config; };
     const Shape shapes[] = {
-        {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, ""},      {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, ""},
-        {"Qwen3.6-35B-A3B", "qwen35moe", "qwen35moe", 40, 2048, 256, ""},   {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, -1, ""},
-        {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, ""},         {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, -1, ""},
-        {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, ""},              {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, ""},
-        {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8"}, {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, ""},
-        {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8"},       {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, ""},
-        {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, ""},       {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, ""},
+        {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, "", nullptr},             {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, "", nullptr},
+        {"Qwen3.6-35B-A3B", "qwen35moe", "qwen35moe", 40, 2048, 256, "", nullptr},          {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, -1, "", nullptr},
+        {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, "", nullptr},                {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, -1, "", nullptr},
+        {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, -1, "", nullptr},                     {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, "", nullptr},
+        {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8", nullptr}, {"Hy4.1-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, "int8", "{\"dfly_logit_correction_rank\":128}"},
+        {"Hy4-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, "", nullptr},               {"ERNIE-5.5-Flash", "ernie55", "ernie55", 43, 4096, 512, "fp8", nullptr},
+        {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, "", nullptr},             {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, "", nullptr},
+        {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, -1, "", nullptr},
     };
     basalt::models::register_model_table();
     size_t n = 0;
@@ -79,7 +81,7 @@ int main(int argc, char** argv) {
     check(n == n_shapes, "one test shape per table entry", std::to_string(n));
     for (size_t i = 0; i < std::min(n, n_shapes); ++i) {
         const Shape& s = shapes[i];
-        const PackIdentity id = identify(s.arch, s.prefix, s.layers, s.width, s.experts);
+        const PackIdentity id = identify(s.arch, s.prefix, s.layers, s.width, s.experts, "", "{}", "", s.hf_config ? s.hf_config : "");
         check(id.known && id.model == s.model && id.model == table[i].model && id.community_kv == s.kv, std::string("identifies ") + s.model, id.model);
     }
 
@@ -89,6 +91,9 @@ int main(int argc, char** argv) {
     check(identify("gemma4", "gemma4", 48, 3840, 128).model == "Unknown", "Gemma 4 12B with experts is Unknown");
     check(identify("glm5-next", "glm5-next", 46, 4096, 288).model == "GLM-5.3-Flash" && identify("glm5next", "glm5-next", 46, 4096, 288).known,
           "GLM-5.3-Flash under both architecture names");
+    check(identify("hy4flash", "hy_v4_flash", 42, 3072, 512, "", "{}", "", "{\"dfly_logit_correction_rank\":128}").model == "Hy4.1-flash" &&
+          identify("hy4flash", "hy_v4_flash", 42, 3072, 512, "", "{}", "", "{\"dfly_logit_correction_rank\":64}").model == "Hy4-flash",
+          "Hy4.1-flash split by the logit correction rank");
     check(identify("nonesuch", "nonesuch", 1, 1, 1).model == "Unknown" && identify_pack_meta(parse("{}"), "").model == "Unknown", "unknown architecture and empty meta");
     check(identify("qwen4exp", "qwen4exp", 41, 2048, 256).quant == "Unknown", "no format recorded is Unknown");
 

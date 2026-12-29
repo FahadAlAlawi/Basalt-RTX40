@@ -163,6 +163,20 @@
       }
     },
     {
+      "id": "Hy4.1-flash",
+      "name": "Hy4.1-flash",
+      "type": "moe",
+      "maxContext": 1048576,
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxGpus": 4,
+      "expertsInRam": true,
+      "pack": null,
+      "guide": "hy41-flash.md"
+    },
+    {
       "id": "Inkling-2-Mini",
       "name": "Inkling 2 Mini",
       "type": "moe",
