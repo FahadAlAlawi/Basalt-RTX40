@@ -38,6 +38,15 @@ rounded value exactly, so the caches hold what fp16 copies of the rounded values
 Logits equal a build that keeps those rounded values in fp16 caches, bit for bit (greedy, pinned placement, two cards and one,
 200 tokens of prose and of structured output, a 16,384-token prompt). `--kv fp16` keeps the values unrounded.
 
+## Small router scores
+
+The square-root softplus gate uses `sqrtf(log1pf(expf(x)))` through 20 and `sqrtf(x)` above it.
+Adding 1 to `expf(-20)` in fp32 rounds to exactly 1. With the old expression a bias could then
+select an expert whose normalized weight was zero. A 1214 IQ3 replay of 107,280 routing decisions
+found 480 such selected zeros, including two all-zero mixtures. The same logits gave no selected
+zeros with `log1pf`. This change can move ordinary scores by a few ulps too. The counts measure
+router arithmetic; they do not establish a change in answer quality.
+
 ## Experts and placement
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
