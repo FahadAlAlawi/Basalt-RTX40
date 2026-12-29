@@ -343,7 +343,10 @@ private:
     void draft_reset(int64_t pos);
     // A lone session's drafter passes replay from CUDA graphs: no other session's stream runs on the scratch they keep. A split's
     // passes are launched direct (its head's rows may lie in a plane of the prompt path).
-    bool graphs_drafts() const { return alone() && !m_.cut().split(); }
+    // Ada fork: off. On this sm_89 build the solo draft graph replays slower than the same launches direct - Muse-Glimmer
+    // 1.5 30B IQ3_S conv decode 40.2 tok/s with the graph against 45.1 direct (the pass is 181 nodes; bench_abba,
+    // 2026-12-29) - so the direct launches (and the host-baked positions, no pos_dev) are kept.
+    bool graphs_drafts() const { return false; }
     // drafter.cpp: a pass of `rows` rows (`n` through the head) on the scratch `d` from `gr`; `body` launches it, its position
     // read on the card
     void run_solo(SoloGraph& gr, const DraftScratch& d, int rows, int n, const std::function<void()>& body);
