@@ -70,6 +70,29 @@ int main(int argc, char** argv) {
     Verdict v;
     RouterArgs a;
 
+    // These logits all gave zero with logf(1 + expf(x)). Use a bias to
+    // select the last six and check the actual normalised mixture.
+    {
+        std::vector<float> logits(NE, -40.f), offset(NE, 0.f);
+        double sum = 0, score[K];
+        for (int i = 0; i < K; ++i) {
+            logits[NE - 1 - i] = -20.f - i;
+            offset[NE - 1 - i] = float(K - i);
+            score[i] = std::sqrt(std::log1p(std::exp(-20.0 - i)));
+            sum += score[i];
+        }
+        Dev<float> x(logits), b(offset), weights(K);
+        Dev<int32_t> ids(K);
+        router_select(x.p, b.p, 1, a, ids.p, weights.p, nullptr);
+        const auto got = ids.down();
+        const auto w = weights.down();
+        for (int i = 0; i < K; ++i) {
+            const double expected = a.weight_scale * score[i] / sum;
+            v.expect(got[i] == NE - 1 - i, "tiny score with bias");
+            v.expect(std::abs(w[i] - expected) < 1e-5 * expected, "tiny score lost before normalisation");
+        }
+    }
+
     // ---- random inputs vs the double reference
     auto gate_h = randn((size_t) NE * ND, 1, 0.02f);
     auto bias_h = randn(NE, 2, 0.05f);

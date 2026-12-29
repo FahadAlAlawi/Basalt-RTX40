@@ -316,7 +316,9 @@ router_logits_xreg_kernel(const float* __restrict__ x, const W* __restrict__ gat
 }
 
 __device__ __forceinline__ float sqrt_softplus(float x) {
-    const float sp = x > 20.f ? x : logf(1.f + expf(x));
+    // For x = -20, 1 + expf(x) already rounds to 1. A bias can still
+    // select this expert, so dropping the unbiased weight matters.
+    const float sp = x > 20.f ? x : log1pf(expf(x));
     return sqrtf(sp);
 }
 
