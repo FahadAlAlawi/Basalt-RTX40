@@ -192,6 +192,10 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     };
     if (!vis_) {
         release_short_prompt();
+        // The paired cache lends its own pages, outside ExpertTier. Return the decode extension
+        // before loading the projector; shrinking the ordinary tier alone cannot free those bytes.
+        if (auto* routes = m_.tp_routes(); routes && !routes->trim_decode(err))
+            return {model::Status::Error, err};
         cudaStreamSynchronize(stream_on(0));
         vis_borrowed_ = true;
         if (t0) t0->shrink();

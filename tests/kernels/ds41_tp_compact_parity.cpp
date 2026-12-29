@@ -102,6 +102,14 @@ struct RouteProbe {
         need(tp.prompt_cache(39,1024,0,err) && b.overlay==2,"short");
         need(tp.prompt_cache(39,1025,0,err) && !b.overlay,"trim");
         audit(1);
+        // Vision can interrupt a demand-filled extension before all owner shards are visible.
+        // Drop the temporary mapping and the overlay together, then grow again after the image.
+        for (int l=0;l<40;++l) a.visible[l]=a.width(l);
+        a.filling=true;
+        tp.active_windows=12;
+        need(a.grow() && tp.extend_peer(2),"partial extension");
+        need(tp.trim_decode(err) && !a.filling && !b.overlay && !tp.active_windows,"image trim");
+        audit(1);
         {
             core::OnDevice peer(b.dev);
             ck(cudaMemset(b.rows,0xa5,16384ull*6*5120*4));
@@ -170,7 +178,7 @@ struct RouteProbe {
             for (int i=0;i<q.n_rows;++i)
                 need(observed[i]==h[i] && !std::memcmp(observed+kAttnMaxRows+4*i,h+16+4*q.row_seg[i],16),"positions");
         }
-        std::puts("PASS compact layers 40 pairs 480 overlay 320 rollback 1 trim 2 rings 144");
+        std::puts("PASS compact layers 40 pairs 480 overlay 320 rollback 1 trim 3 rings 144");
     }
 };
 }

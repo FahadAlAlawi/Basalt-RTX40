@@ -31,3 +31,10 @@ All 27 single-segment controls matched exactly. The separate end-to-end attentio
 bytes, remapping, direct launches and captured execution. These tolerances apply to intermediate
 values. They cannot establish greedy identity, perplexity or whole-model quality. Adaptive placement
 can change CPU and GPU rounding between passes.
+
+For dynamic vision, check the transition from text generation to an image. With the paired cache,
+decode pages and compact layout enabled, generate a long enough text reply to grow the temporary
+pages. Then send two images with opposite left/right colors, one per request. Check both answers
+and a subsequent text continuation with the same VRAM reserve. At first encoder load the paired
+cache must return its decode pages, including any partially filled extension. The compact probe
+checks that the base shards survive this trim and that the cache can grow again.
