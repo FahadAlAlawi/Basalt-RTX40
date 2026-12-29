@@ -246,6 +246,13 @@ int run_argmax_case(int nv, int T, int pattern, std::mt19937& rng, bool verbose)
 
 // both cluster launches captured in one graph, replayed over new inputs written into the same buffers
 int run_graph_case(std::mt19937& rng) {
+    // The QSA cluster kernel is cluster-only: on a card without thread-block clusters (sm_89) there is no graph
+    // of the two cluster launches to compare. (sample_greedy_cluster still answers on 8.9 through its one-block
+    // fallback, so the pair is no longer both false here - skip on the capability, not on both returns.)
+    int gdev = 0, gmajor = 0;
+    if (cudaGetDevice(&gdev) == cudaSuccess && cudaDeviceGetAttribute(&gmajor, cudaDevAttrComputeCapabilityMajor, gdev) == cudaSuccess &&
+        gmajor < 9)
+        return -1;
     const k::QsaShapes s = k::qsa_real_shapes();
     const int nq = 5, nv = 248320;
     const int64_t capacity = 131072 + 272, max_blocks = capacity / 4 + 2;
