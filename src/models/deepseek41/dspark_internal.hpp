@@ -80,6 +80,16 @@ struct DsparkDrafter::Impl {
     int32_t* s_pos = nullptr;
     int staged_w = -1, staged_n = 0;
     int64_t staged_pos0 = -1;
+    static constexpr int GroupCapacity=16;
+    struct Pending { int window; int64_t pos; };
+    Pending group[GroupCapacity]{};
+    uint16_t* group_rows=nullptr;
+    int group_size=0;
+    unsigned checked_widths=0;
+    void discard(int window, int64_t from) {
+        for (int j=0;j<group_size;++j)
+            if (group[j].window==window && group[j].pos>=from) group[j].window=-1;
+    }
     bool staging_used = false;   // ev_staged has been recorded
     std::vector<void*> allocs;
     std::vector<int> target_layers;

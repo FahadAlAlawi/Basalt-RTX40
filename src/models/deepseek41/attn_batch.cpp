@@ -7,7 +7,9 @@
 #include "models/deepseek41/attn_batch.hpp"
 
 #include "basalt/adapter/apply.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/log.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_attn.hpp"
@@ -16,11 +18,14 @@
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 
+#include "models/deepseek41/tp_heads.hpp"
 namespace basalt::models::deepseek41 {
 namespace {
 
@@ -71,6 +76,10 @@ public:
         : m_(m), g_(m.geo()), c_(c), dev_(m.device()), cap_(cap), max_pos_(max_pos) {}
     ~Impl() override {
         core::OnDevice g(dev_);
+        close_index_peer(index_peer_);
+        if (paired_tiles_ && std::getenv("BASALT_DS41_TRACE"))
+            basalt::log::info("basalt pilot", "dual index submitted %lld tiles %lld queries",
+                              (long long) paired_tiles_, (long long) paired_queries_);
         if (pos_copied_) {
             if (pos_live_) cudaEventSynchronize(pos_copied_);
             cudaEventDestroy(pos_copied_);
@@ -140,8 +149,9 @@ public:
             const float* xs = x + (size_t) s0 * kAttnEmbd;
             select_fixed(S, stream);
             if (!dense_in(il, s0, S, xs, stream, err)) return false;
-            if (!sub(il, pos0, s0, S, xs, stream, err)) return false;
-            if (!dense_out(il, S, out + (size_t) s0 * kAttnEmbd, stream, err)) return false;
+            float* dst=out+(size_t)s0*kAttnEmbd;
+            if (!sub(il, pos0, s0, S, xs, dst, stream, err)) return false;
+            if (!m_.tp_heads() && !dense_out(il, S, dst, stream, err)) return false;
         }
         return true;
     }
@@ -272,6 +282,7 @@ private:
         adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+        if (m_.tp_heads()) return true;
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
         adapt(il, {{At::Qb, q_}}, qr_, S, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
@@ -303,6 +314,7 @@ private:
         p.dst = oa_;
         p.ld_dst = kAttnOutRank;
         ctx_.run(p, stream);
+        if (m_.tensor_pair()) return m_.tp_project(il, false, true, oa_, out, S, stream, err);
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
         adapt(il, {{At::Out, out}}, oa_, S, stream);
@@ -341,7 +353,7 @@ private:
     }
 
     // One sub-chunk of S tokens starting at token s0 of the chunk: window, compressor, indexer, sparse attention.
-    bool sub(int il, int64_t pos0, int s0, int S, const float* x, void* stream, std::string& err) {
+    bool sub(int il, int64_t pos0, int s0, int S, const float* x, float* dst, void* stream, std::string& err) {
         const int ratio = g_.compress_ratio[(size_t) il];
         const int kind = ratio ? 1 : 0;
         auto Tn = [&](const char* s) { return m_.tensor(il, s); };
@@ -374,8 +386,24 @@ private:
                 }
                 // tokens per indexer call: the score buffers of a call (rows x tokens) stay inside the workspace
                 const size_t rows = (size_t) ((p0 + S) / ratio) + 1;
-                const int index_tokens = (int) std::max<size_t>(16, std::min<size_t>(kSub, (kIndexBudget - 4096) /
-                    ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * 9)));
+                static const unsigned plan = std::getenv("BASALT_DS41_INDEX") ?
+                    std::atoi(std::getenv("BASALT_DS41_INDEX")) & 15 : 0;
+                const int index_tokens = index_batch_rows(kIndexBudget, rows, kSub, plan, index_mode(il));
+                static const bool dual = std::getenv("BASALT_DS41_DUAL_INDEX") &&
+                                         std::atoi(std::getenv("BASALT_DS41_DUAL_INDEX")) == 1;
+                const int other = prefillp::index_partner(dev_, m_.card_device(0),
+                    m_.cards() == 2 ? m_.card_device(1) : -1, m_.tensor_peer_device());
+                const bool eligible = dual && other >= 0 && index_mode(il) == IndexMode::Full && ratio == 2 &&
+                    c_.format == CacheFormat::Fp8 && S >= 256 && S <= 1024 && p0 >= 131072 && p0 + S <= 1048576;
+                if (eligible && !peer_tried_) {
+                    peer_tried_ = true;
+                    if (other != dev_ && core::can_access_peer(dev_, other) && core::can_access_peer(other, dev_) &&
+                        core::card_free_bytes(other) >= (512u << 20))
+                        index_peer_ = open_index_peer(dev_, other);
+                    basalt::log::info("basalt deepseek41", "dual prompt index %d->%d: %s", dev_, other,
+                                      index_peer_ ? "active" : "off");
+                }
+                const bool pair = eligible && index_peer_;
                 for (int g0 = 0; g0 < S; g0 += index_tokens) {
                     const int n = std::min(index_tokens, S - g0);
                     IndexerArgs ia;
@@ -392,8 +420,15 @@ private:
                     ia.cand_n = cand_n_ + s0 + g0;
                     ia.out_ids = ids_ + (size_t) (s0 + g0) * kTopK;
                     ia.out_n = idn_ + s0 + g0;
+                    if (pair) {
+                        indexer_select_pair(*index_peer_, ia, qr_, x, d_pos, (int) p0, S, index_tokens, iws_,
+                                            stream, plan, s0 == 0);
+                        ++paired_tiles_;
+                        paired_queries_ += S;
+                        break;
+                    }
                     indexer_select_batch(ia, qr_ + (size_t) g0 * kAttnQRank, x + (size_t) g0 * kAttnEmbd, d_pos + g0, n, iws_,
-                                         stream);
+                                         stream, plan);
                 }
             }
             sel = kTopK;
@@ -420,6 +455,10 @@ private:
             a.pos = d_pos + l0;
             a.rope = c_.rope[kind];
             a.out = attn_ + (size_t) l0 * kAttnHeads * kAttnHeadDim;
+            if (auto* heads=m_.tp_heads()) {
+                static_assert(kMqaT==kSub);
+                return heads->prompt(il,kv_source(il),ratio,p0,s0==0,a,xq_,dst,stream,err);
+            }
             sparse_mqa_tc(a, mws_, stream);
         }
         return true;
@@ -446,6 +485,9 @@ private:
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
+    IndexPeer* index_peer_ = nullptr;
+    int64_t paired_tiles_ = 0, paired_queries_ = 0;
+    bool peer_tried_ = false;
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr, *ad_z_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
     cudaEvent_t pos_copied_ = nullptr;

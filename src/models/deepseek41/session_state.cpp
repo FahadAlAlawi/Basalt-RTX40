@@ -1,6 +1,8 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
 #include "models/deepseek41/session_internal.hpp"
 #include "basalt/core/profile_learning.hpp"
+#include "models/deepseek41/tp_routes.hpp"
+#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 
@@ -69,6 +71,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
 }
 
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+    if (m_.tp_routes()) return {model::Status::Error,"use VRAM to resize both tensor ranks together"};
     std::string e;
     core::ExpertTier* t[2] = {nullptr, nullptr};
     for (int c = 0; c < nc_; ++c) {
@@ -105,29 +108,64 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
 
 model::Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     std::string e;
+    if (auto* routes=m_.tp_routes()) {
+        expert_slots=0;
+        auto* tier=op_[0]->expert_tier(e);
+        if (!tier) return {model::Status::Error,"no tensor RAM tier"};
+        release_short_prompt();
+        if (!routes->resize(*tier,mib,e)) return {model::Status::Error,e};
+        expert_slots=routes->slots();
+        return {};
+    }
+    if (m_.tensor_pair())
+        return {model::Status::Error, "live reserve requires split mode; the tensor peer owns a separate cache"};
     core::ExpertTier* t[2] = {nullptr, nullptr};
+    int64_t before[2]{};
     for (int c = 0; c < nc_; ++c) {
         t[c] = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
         if (t[c] == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
     }
-    for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        before[c] = (int64_t) (t[c]->free_floor() >> 20);
+        if (cudaStreamSynchronize(stream_on(c)) != cudaSuccess)
+            return {model::Status::Error, "stream did not drain before changing the VRAM reserve"};
+    }
     release_short_prompt();
     expert_slots = 0;
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
-        if (!t[c]->replan(mib, e)) return {model::Status::Error, e};
+        size_t left = 0, total = 0;
+        if (!t[c]->replan(mib, e) ||
+            (mib > 0 && (cudaMemGetInfo(&left, &total) != cudaSuccess || (left >> 20) < (uint64_t) mib))) {
+            if (e.empty()) e = "requested reserve unavailable on card " + std::to_string(c);
+            // replan changes the floor before it makes allocations. Include
+            // the failing device and report any rollback error to the caller.
+            for (int j = c; j >= 0; --j) {
+                core::OnDevice old(cs_[(size_t) j].dev);
+                std::string reason;
+                if (!t[j]->replan(before[j], reason)) e += "; rollback card " + std::to_string(j) + ": " + reason;
+            }
+            expert_slots = 0;
+            return {model::Status::Error, e};
+        }
         expert_slots += t[c]->gpu_slots();
     }
     return {};
 }
 
-Session::ExpertCounts Session::expert_counts() const { return core::tier_counts(tiers()); }
+Session::ExpertCounts Session::expert_counts() const {
+    return m_.tp_routes()?m_.tp_routes()->counts():core::tier_counts(tiers());
+}
 
-std::vector<Session::CardExperts> Session::experts_by_card() const { return core::tier_cards(tiers()); }
+std::vector<Session::CardExperts> Session::experts_by_card() const {
+    return m_.tp_routes()?m_.tp_routes()->cards():core::tier_cards(tiers());
+}
 
 double Session::off_card_expert_share() const {
     const int64_t total = (int64_t) g_.n_layers * (int64_t) g_.n_expert;
     if (total <= 0) return 0.0;
+    if (m_.tp_routes()) return 1.0-(double)m_.tp_routes()->slots()/total;
     int64_t on_card = 0;
     for (const core::ExpertTier* t : tiers())
         if (t != nullptr) on_card += t->gpu_slots();
@@ -135,12 +173,14 @@ double Session::off_card_expert_share() const {
 }
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+    if (m_.tp_routes()) return false; // a single-card home would mislabel sharded experts
     return core::tier_map(tiers(), total, homes, routed);
 }
 
 std::string Session::info_words() const {
     const std::string kv = m_.cache_format() == CacheFormat::Fp8 ? "kv=fp8+fp4" : "kv=fp16";
-    const std::string words = core::tier_info_words(tiers(), kv);
+    const auto* routes = m_.tp_routes();
+    const std::string words = core::tier_info_words(tiers(), kv, routes ? routes->slots() : -1);
     // the caches grow with the conversation: a whole context's bytes beyond what the load reported
     const std::string room = m_.context_room() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(0), m_.context_room(), m_.context()) : std::string();
@@ -185,6 +225,17 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     return {};
 }
 
+bool Session::copies_cells() const {
+    // A split has two independent sets of immutable compressed rows. Copy
+    // each within its own GPU; the two checkpoint regions restore the rings
+    // and compressor state separately. Do not alias writable KV across slots.
+    static const bool split_copy=[] {
+        const char* p=std::getenv("BASALT_DS41_SPLIT_COPY");
+        return p && p[0]=='1' && !p[1];
+    }();
+    return m_.sessions()>1 && (m_.single_gpu() || (split_copy && split_ && nc_==2));
+}
+
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
     const auto* src = dynamic_cast<const Session*>(&from);
     if (!src || src == this || &src->m_ != &m_ || !copies_cells() || !ops_ || !src->ops_ ||
@@ -209,6 +260,8 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
         }
     }
     cells_restored(positions);
+    if (split_) basalt::log::info("basalt deepseek41","split checkpoint copied %lld positions on both cards",
+                                  (long long)positions);
     return {};
 }
 

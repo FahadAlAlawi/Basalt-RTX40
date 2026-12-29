@@ -1,5 +1,6 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
+#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -333,6 +334,8 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
+    if (main.tp_routes() && ring_pos.size()>1 && std::getenv("BASALT_DS41_TP_WIDE_DECODE"))
+        ok = ok && buf(group_rows, (size_t) GroupCapacity * kStages * kLatent);
     if (batch_cap > 1) {
         ok = ok && buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
              buf(dsel_b, (size_t) cap_rows * kT) && buf(dlive_b, (size_t) batch_cap) &&

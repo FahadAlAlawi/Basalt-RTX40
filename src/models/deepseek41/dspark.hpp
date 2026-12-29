@@ -98,6 +98,10 @@ public:
     /// writes them) has passed, at low priority beside the window; `commit` then moves the accepted ones into window
     /// `w`. False when they cannot be staged here (another card), with nothing started.
     bool stage(int w, int64_t pos0, int n_rows, const float* features, void* ready, std::string& err);
+    // Independent one-row windows. Their positions can coincide, so each
+    // needs a separate destination until the caller commits that window.
+    struct FeatureRow { int window; int64_t pos; const float* features; };
+    bool stage_group(const FeatureRow* rows, int count, void* ready, bool check, std::string& err);
     /// The first `n_rows` staged rows of window `w` from position pos0 into its rings, as `inject` of their features
     /// would leave them. False (nothing done) when those rows were not staged.
     bool commit(int w, int64_t pos0, int n_rows, std::string& err);

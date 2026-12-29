@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn_stq.cpp - PrefillFfnImpl routed_stq, the STQ/EXL3 routed path.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "models/deepseek41/tp_routes.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -22,6 +23,7 @@ const uint8_t* PrefillFfnImpl::file_request(int il, int expert, size_t index, st
 }
 
 bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
+    if (auto* routes=m_.tp_routes()) return routes->prime(il,rows,err);
     if (!file_stride_ || rows < prefillp::kShortPrompt) return true;
     constexpr size_t batch = prefillp::kFileBatch;
     const int tl = il - tier_lo_;

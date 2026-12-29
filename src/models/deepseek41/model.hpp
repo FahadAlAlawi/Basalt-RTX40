@@ -56,6 +56,9 @@ inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, fl
 
 class AttnBatch;
 class DsparkDrafter;
+class TpPair;
+class TpHeads;
+class TpRoutes;
 class Prefill;
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
@@ -104,6 +107,14 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    bool tensor_pair() const { return tp_ != nullptr; }
+    TpHeads* tp_heads() const { return heads_.get(); }
+    TpRoutes* tp_routes() const { return routes_.get(); }
+    int tensor_peer_device() const { return tp_ ? gpus_.cards[1].device : -1; }
+    // The projection's result is reduced onto the residual owner. One ordered forward stream, as for the
+    // shared expert tier and attention scratch. The drafter's own weights and buffers are independent.
+    bool tp_project(int layer, bool shared, bool prompt, const float* x, float* out, int rows, void* stream,
+                    std::string& err) const;
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }
     void* vhead_ws() const { return vhead_ws_; }
@@ -237,6 +248,9 @@ private:
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
+    std::shared_ptr<TpPair> tp_;
+    std::shared_ptr<TpHeads> heads_;
+    std::shared_ptr<TpRoutes> routes_;
     adapter::Bank bank_;
     void* vhead_proxy_ = nullptr;             ///< 2-bit proxy of Q6_K output.weight on card_device(head_card())
     void* vhead_ws_ = nullptr;                ///< shared 256 KiB scratch for kernels::q6k_vhead on head_card()

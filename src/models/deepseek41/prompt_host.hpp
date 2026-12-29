@@ -2,6 +2,8 @@
 #pragma once
 
 #include "basalt/vision/preprocess.hpp"
+#include "basalt/core/device.hpp"
+#include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/pack.hpp"
 
 #include <cstdint>
@@ -40,6 +42,11 @@ public:
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
     uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
+    std::shared_ptr<prefill::PeerShare::HostArena> split_arena[2];
+    // Split helper placement uses raw link and SM rates. The CPU calibration
+    // below includes its own transfer discount and fallback clocks.
+    int split_device[2] = {-1, -1};
+    core::DeviceRates split_rates[2]{};
     int share_rows = 0;                 ///< capacity in distinct inputs and in output pairs
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs

@@ -41,10 +41,12 @@ std::vector<float> run(const Dev<float>& gw, const std::vector<float>& kv, std::
 
 int main(int argc, char** argv) {
     std::string fixture, pack;
+    std::vector<uint64_t> offsets;
     int row_type = 20, row_bytes = 144;   // IQ4_NL; a --row-bytes given must be the type's row of 256 values
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--fixture") && i + 1 < argc) fixture = argv[++i];
         else if (!std::strcmp(argv[i], "--pack") && i + 1 < argc) pack = argv[++i];
+        else if (!std::strcmp(argv[i], "--mxfp8-offset") && i + 1 < argc) offsets.push_back(std::stoull(argv[++i]));
         else if (!std::strcmp(argv[i], "--row-type") && i + 1 < argc) row_type = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--row-bytes") && i + 1 < argc) row_bytes = std::atoi(argv[++i]);
     }
@@ -60,6 +62,57 @@ int main(int argc, char** argv) {
     }
     Verdict v;
     EngramArgs a;
+
+    // One row per scale, all 256 code values. Repeat with different lane
+    // alignment and at a full chunk's size. Check both output guards.
+    cudaStream_t stage;
+    check(cudaStreamCreateWithFlags(&stage, cudaStreamNonBlocking), "Engram stage");
+    engram_mxfp8_expand(nullptr, 0, nullptr, stage);
+    auto expand = [&](const std::vector<uint8_t>& packed) {
+        const size_t rows = packed.size() / 264;
+        const size_t span = (size_t) rows * 256;
+        std::vector<float> expected(span + 2, -17.5f);
+        for (size_t i = 0; i < rows; ++i)
+            engram_row_f32(kEngramMxfp8, 256, packed.data() + i * 264, expected.data() + 1 + i * 256);
+        Dev<uint8_t> raw(packed.size());
+        Dev<float> expanded(span + 2);
+        check(cudaMemcpyAsync(raw.p, packed.data(), packed.size(), cudaMemcpyHostToDevice, stage), "MXFP8 upload");
+        check(cudaMemsetAsync(expanded.p, 0xa5, (span + 2) * sizeof(float), stage), "MXFP8 guards");
+        std::memset(expected.data(), 0xa5, sizeof(float));
+        std::memset(expected.data() + span + 1, 0xa5, sizeof(float));
+        engram_mxfp8_expand(raw.p, rows, expanded.p + 1, stage);
+        check(cudaStreamSynchronize(stage), "MXFP8 expansion");
+        const auto result = expanded.down();
+        const bool exact = !std::memcmp(expected.data(), result.data(), expected.size() * sizeof(float));
+        std::printf("MXFP8 rows %zu values %zu guards and CPU bits %s\n", rows, span, exact ? "exact" : "DIFFER");
+        v.expect(exact, "standalone MXFP8 Engram expansion");
+    };
+    for (int rows : {1, 256, 257, 16384 * 24}) {
+        std::vector<uint8_t> packed((size_t) rows * 264);
+        for (int i = 0; i < rows; ++i) {
+            auto* row = packed.data() + (size_t) i * 264;
+            for (int group = 0; group < 8; ++group) {
+                auto* block = row + group * 33;
+                block[0] = (uint8_t) (i + (i >= 256 ? group * 31 : 0));
+                for (int j = 0; j < 32; ++j)
+                    block[1 + j] = (uint8_t) (32 * group + j + i / 256);
+            }
+        }
+        expand(packed);
+    }
+    if (!offsets.empty()) {
+        if (row_type != kEngramMxfp8 || pack.empty()) return 1;
+        std::ifstream source(pack, std::ios::binary);
+        constexpr size_t bytes = 257 * 264;
+        std::vector<uint8_t> packed(offsets.size() * bytes);
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            source.seekg((std::streamoff) offsets[i]);
+            if (!source.read((char*) packed.data() + i * bytes, bytes)) return 1;
+        }
+        std::printf("MXFP8 pack samples %zu rows per head 257\n", offsets.size());
+        expand(packed);
+    }
+    check(cudaStreamDestroy(stage), "Engram stage destroy");
 
     // ---- random inputs; keys correlated with the streams to a varied degree so the gate spans both signs
     const int Tmax = 9;

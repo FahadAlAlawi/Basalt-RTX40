@@ -1,5 +1,7 @@
 // src/models/deepseek41/session_batch.cpp - Session batch windows: reserve, stage, take and draw, and the batch layer passes.
+#include "basalt/log.hpp"
 #include "models/deepseek41/session_internal.hpp"
+#include "basalt/core/tp_busy.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -242,6 +244,44 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     std::string err;
     if (lossy_) lossy_->publish_held(stream_);   // ahead of the window's first router on this card's stream
     const int32_t* wpos[2] = {nullptr, nullptr};
+    // A window always stages current positions on the device. Its shape,
+    // ordered session pair and layer identify the remaining kernel arguments.
+    // Keep the CPU-side Engram reads and drafter bookkeeping out of capture.
+    static const bool capture=[] {
+        const char* flag=std::getenv("BASALT_DS41_TP_GRAPH");
+        return flag && !std::strcmp(flag,"1");
+    }();
+    const bool eligible=capture && !split_ && !lossy_ && !m_.adapters() && v.n==2 &&
+        m_.tp_routes() && m_.tp_heads() && il_lo==0 && il_hi==40 && seg(0)==this &&
+        seg(0)->adapter_<0 && seg(1)->adapter_<0 && rows(0)<=4 && rows(1)<=4;
+    WindowRows::PairHeads* graphs=nullptr;
+    if (eligible && ++rows_[0]->pair_seen[rows(0)][rows(1)]>=3) {
+        for (auto& p:rows_[0]->pairs) {
+            if (!p.visits) {
+                for (int i=0;i<2;++i) { p.session[i]=seg(i); p.size[i]=rows(i); }
+            }
+            if (p.session[0]==seg(0) && p.session[1]==seg(1) &&
+                p.size[0]==rows(0) && p.size[1]==rows(1)) {
+                ++p.visits;
+                graphs=&p;
+                break;
+            }
+        }
+    }
+    // The row event is a live stream dependency only on eager passes.
+    const bool eager=!graphs && !split_ && !lossy_ && !m_.adapters() && il_lo==0 &&
+                     il_hi==40 && m_.tp_routes();
+    const unsigned wide=eager && R==v.n && v.n<=16 && core::tp_busy::busy().active(v.n)
+        ? core::tp_busy::wide_options : 0;
+    // Bit 0 batches the index, bit 1 batches state updates, bit 2 retains
+    // peer selections until a source changes. Only independent target rows.
+    static const unsigned index_mode=[] {
+        const char* p=std::getenv("BASALT_DS41_TP_WRITER_INDEX");
+        return p && *p>='0' && *p<='7' && !p[1] ? unsigned(*p-'0') : 0u;
+    }();
+    const unsigned writer_index=wide && R>=8 && m_.tp_heads() ? index_mode : 0;
+    const bool fork_rows=eager && (v.n==2 || (wide&core::tp_busy::Early));
+    int built=0,replayed=0;
     for (int il = il_lo; il < il_hi; ++il) {
         const bool expand = il > 0 && !(split_ && il == xcut_);   // the previous layer's expansion into x_, on its own card
         if (allow_cross_stage && split_ && il == xcut_) {   // card 0's part ends here: its last expansion lands on card 0, then the rows cross
@@ -267,6 +307,41 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             if (!gw) return fail("layer " + std::to_string(il) + " has no Engram tensors");
             EngramArgs ea;
             ea.n_embd = (int) n;
+            if ((wide&core::tp_busy::Engram) && blogits_ && q8_ && g_.n_vocab>=5*g_.n_embd &&
+                kernels::native_mmvq_multi_exact()) {
+                // Each session owns its mapped input. Quantize into disjoint
+                // columns of the leader's unused head scratch. All operations
+                // on that scratch precede the actual head on the same stream.
+                const auto* kv=m_.tensor(il,"engram_kv.weight");
+                if (!kv) return fail("missing Engram projection");
+                const int cols=en.hash.n_cols()*256;
+                const auto stride=kernels::native_q8_1_bytes(cols,1);
+                for (int i=0;i<v.n;++i) {
+                    auto* s=seg(i);
+                    if (!s->engram_rows_of(k,1,err)) return fail(err);
+                    kernels::native_quantize_q8_1(s->erow_d_on(k,0),(uint8_t*)q8_+stride*row0(i),cols,1,st);
+                }
+                kernels::native_mmvq(kv->type,kv->ptr,q8_,blogits_,cols,(int)(5*n),R,st);
+                auto& checked=rows_[0]->checked_engram[il];
+                if (core::tp_busy::wide_check && !(checked&(1u<<R))) {
+                    std::vector<float> got(R*5*n),ref(5*n);
+                    DS_CUDA(cudaStreamSynchronize(stream_));
+                    DS_CUDA(cudaMemcpy(got.data(),blogits_,got.size()*4,cudaMemcpyDeviceToHost));
+                    for (int i=0;i<v.n;++i) {
+                        auto* s=seg(i);
+                        if (!s->engram_project_of(il,1,st,s->erow_d_on(k,0),s->eq8_on(k,0),s->ekv_on(k,0)))
+                            return fail("missing Engram reference");
+                        DS_CUDA(cudaStreamSynchronize(stream_));
+                        DS_CUDA(cudaMemcpy(ref.data(),s->ekv_on(k,0),ref.size()*4,cudaMemcpyDeviceToHost));
+                        if (std::memcmp(ref.data(),got.data()+row0(i)*5*n,ref.size()*4))
+                            return fail("grouped Engram projection disagrees");
+                    }
+                    checked|=1u<<R;
+                    basalt::log::info("basalt deepseek41","TP Engram exact %d layer %d values %zu",R,il,got.size());
+                }
+                engram_apply(blogits_,(const float*)gw->ptr,nullptr,R,ea,x_,st);
+                continue;
+            }
             for (int i = 0; i < v.n; ++i) {
                 Session* s = seg(i);
                 if (!s->engram_rows_of(k, rows(i), err)) return fail(err);
@@ -287,6 +362,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 for (int i = 0; i < v.n; ++i)
                     dspark_hc_mean(x_ + row0(i) * kHcMult * n, rows(i), (int) n, seg(i)->dfeat_on((int) card) + (size_t) slot * n, drafter_->feature_floats(), st);
         }
+        if (!wpos[card]) {
+            int32_t p[kMaxRows], ad[kMaxRows];
+            for (int i = 0; i < v.n; ++i)
+                for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t), ad[row0(i) + (size_t) t] = seg(i)->adapter_;
+            wpos[card] = op_[card]->window_positions(p, R, st);
+            op_[card]->stage_adapters({ad, (size_t) R}, st);
+        }
+        const auto head=[&]() -> bool {
         const float* pre_prev = il > 0 ? coef_f_[(il - 1) & 1] : nullptr;
         float* coef_f = coef_f_[il & 1];
         DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
@@ -303,13 +386,6 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), R, hca, hc_ws_,
                  coef_a_, mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
-        if (!wpos[card]) {   // the rows' positions on this card, once a window
-            int32_t p[kMaxRows], ad[kMaxRows];
-            for (int i = 0; i < v.n; ++i)
-                for (int t = 0; t < rows(i); ++t) p[row0(i) + (size_t) t] = (int32_t) (v.reqs[i].pos + t), ad[row0(i) + (size_t) t] = seg(i)->adapter_;
-            wpos[card] = op_[card]->window_positions(p, R, st);
-            op_[card]->stage_adapters({ad, (size_t) R}, st);
-        }
         {
             LayerOps* segs[kMaxRows];
             int r0[kMaxRows], nr[kMaxRows];
@@ -318,7 +394,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 r0[i] = (int) row0(i);
                 nr[i] = rows(i);
             }
-            if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_)) return false;
+            if (!op_[card]->attention_rows(il, v.n, segs, r0, nr, R, wpos[card], normed_, attn_out_, st, err_,
+                                           writer_index)) return false;
         }
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[1], 0));
         hc_post(attn_out_, x_, coef_a_, kHcCoef, R, (int) n, x2_, st);
@@ -344,9 +421,29 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
-        if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+        return ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_);
+        };
+        if (graphs) {
+            auto& exec=graphs->layer[il];
+            const bool cached=exec!=nullptr;
+            if (!run_graph(exec,head)) return false;
+            replayed+=cached;
+            built+=!cached && exec;
+        } else if (!head()) return false;
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
-        if (drafter_ && il == feat_last_) {
+        bool staged_group=false;
+        if (drafter_ && il==feat_last_ && (wide&core::tp_busy::Features) && drafter_->device()==cs_[0].dev) {
+            DsparkDrafter::FeatureRow features[16];
+            for (int i=0;i<v.n;++i)
+                features[i]={seg(i)->dwin_,v.reqs[i].pos,seg(i)->dfeat_on(0)};
+            DS_CUDA(cudaEventRecord(feat_ev_,stream_));
+            std::string se;
+            staged_group=drafter_->stage_group(features,v.n,feat_ev_,core::tp_busy::wide_check,se);
+            if (!se.empty()) return fail(se);
+            if (staged_group)
+                for (int i=0;i<v.n;++i) seg(i)->staged_=true;
+        }
+        if (drafter_ && il == feat_last_ && !staged_group) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
             // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
             Session* s = seg(v.n - 1);
@@ -366,8 +463,12 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 if (!se.empty()) return fail(se);
             }
         }
-        if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
+        if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_,
+                                        fork_rows?row_ev_[1]:nullptr,v.n)) return false;
     }
+    static const bool survey=std::getenv("BASALT_DS41_TP_SURVEY")!=nullptr;
+    if ((capture || survey) && m_.tp_routes() && v.n==2)
+        basalt::log::info("basalt deepseek41","TP graphs %d %d built %d used %d",rows(0),rows(1),built,replayed);
     return true;
 }
 
