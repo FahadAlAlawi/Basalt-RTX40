@@ -914,7 +914,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 const LoadItem& it = items[t.item];
                 const uint8_t* const from = src + (it.off + t.off - r.off);
                 if (it.host != nullptr) {
-                    std::memcpy(it.host + t.off, from, (size_t) t.len);
+                    // the span's backing thread may not have mapped this layer yet: wait for it before writing
+                    uint8_t* const dst = it.span != nullptr ? it.span->at(it.host + t.off) : it.host + t.off;
+                    if (dst == nullptr) { fail("cannot allocate the host memory of a read"); break; }
+                    std::memcpy(dst, from, (size_t) t.len);
                     if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) (*it.ready)();
                 } else {
                     DevState*& ds = devs[it.device];
