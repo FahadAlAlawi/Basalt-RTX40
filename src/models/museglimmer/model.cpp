@@ -306,15 +306,18 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
 }
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, bool mx8,
-                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split) {
+                      int rows, bool kv_host_vmm, int kv_stage_slots, bool text_split, bool split, uint64_t slack) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
     // Beside them: kernel modules, cuBLAS, stream resources, and with several slots what the others hold before their first
     // cells (logits, rings, window graphs), which no plan counts. A lone session on one card used under 64 MiB of it at 256K
-    // tokens with a 4096-token picture.
-    const uint64_t uncounted = (sessions > 1 || split ? 256 : 96) * kMiB;
+    // tokens with a 4096-token picture. A caller with its own slack (the fork's kSharedSlack / kTightSharedSlack: 64 MiB
+    // when the token table sits in host RAM, so the card's room goes to the resident layers) keeps it as before; a native
+    // pack's default 256 MiB slack is 96 MiB.
+    const uint64_t uncounted = slack != 0 ? (g.native && slack == kSharedSlack ? 96 * kMiB : slack)
+                                          : (uint64_t) (sessions > 1 || split ? 256 : 96) * kMiB;
     return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split, split) + uncounted;
 }
 
@@ -482,7 +485,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const uint64_t n_sess_l = (uint64_t) std::max(req.sessions, 1);
         const int rows_l = museglimmer::verify_rows(pack_, req, false);
         const uint64_t conv_l = shared_bytes(g, want, kv_, (int) n_sess_l, has_drafter(), pack_.has_stq, pack_.mx8, rows_l,
-                                             kv_host_vmm_, -1, false, shared_slack) +
+                                             kv_host_vmm_, -1, false, false, shared_slack) +
                                 (uint64_t) res_l.mib * kMiB + vision_room(pack_, req.vision, has_drafter()) + kSessionOwn +
                                 conv_bytes(g, want, kv_, has_drafter(), rows_l);
         if (g.native) {
@@ -759,7 +762,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     pool_spares_ = {spare + vision_extra};
     const auto one_conv_with = [&](int alloc_slots) {
         return shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), kv_host_vmm_,
-                            alloc_slots, false, shared_slack) +
+                            alloc_slots, false, false, shared_slack) +
                spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;

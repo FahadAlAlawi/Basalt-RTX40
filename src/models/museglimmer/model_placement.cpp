@@ -122,7 +122,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.reserve = (uint64_t) reserve.mib * kMiB;
         const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
         c.kv_full = conv;
-        shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, -1, false, kSharedSlack);
+        shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, -1, false, false, kSharedSlack);
         need = shared + c.reserve + conv;
         if (!pack.has_stq && c.weights + need > c.free && c.weights >= layer_total) {
             const uint64_t other = c.weights - layer_total;
