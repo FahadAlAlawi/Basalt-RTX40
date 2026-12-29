@@ -362,8 +362,8 @@ int main() {
 
             // Decoupled stage_experts < launch_experts with fused_act + reduce_primary: exercises zero-copy wide
             // launches, fused act_quant, dynamic low-T shrink/extra_stage expansion, release_reduce(), high-T regrow,
-            // done_event(), and lazy fallback when !use_reduce or !act_quant.
-            {
+            // done_event(), and lazy fallback when !use_reduce or !act_quant.  Two-card only: it hardcodes device 1.
+            if (n_dev >= 2) {
                 basalt::prefill::PeerShare::Dims dd = d;
                 dd.launch_experts = 16;
                 dd.stage_experts = 4;
@@ -749,7 +749,8 @@ int main() {
                 }
             }
             // Preallocated fixed `Dims::reduce_tokens`: peer_bytes match, release_reduce keeps d_acc, raw+red parity.
-            {
+            // Two-card only: it hardcodes device 1.
+            if (n_dev >= 2) {
                 basalt::prefill::PeerShare::Dims df = d;
                 df.reduce_tokens = T;
                 const uint64_t delta = basalt::prefill::PeerShare::peer_bytes(df) - basalt::prefill::PeerShare::peer_bytes(d);

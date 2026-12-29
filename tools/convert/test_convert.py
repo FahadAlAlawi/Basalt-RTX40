@@ -2,6 +2,7 @@
 
     python3 -m unittest discover -s tools/convert -p 'test_convert.py'"""
 import contextlib
+import hashlib
 import io
 import json
 import re

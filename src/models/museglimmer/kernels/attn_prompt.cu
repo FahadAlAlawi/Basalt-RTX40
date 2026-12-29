@@ -776,6 +776,13 @@ int device_sms() {
     return sms;
 }
 
+int device_major() {
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    return major;
+}
+
 // The blocks of a chunk: full ones while they fill whole waves of the card's SMs (one block an SM), then the remaining
 // positions in at most one wave of smaller blocks, so the last wave's positions spread over every SM (a consumer alone on
 // its scheduler runs faster than two sharing one).  Every row's arithmetic is the same in any block.
@@ -955,7 +962,10 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         // A pair of positions needs one block per KV head, even for a final unpaired position.
         // The pipeline fits in a single wave only when both heads fit for every pair.
         const int64_t cell = kv_cell_bytes(KvType::I8, p.sh.n_kv, HD);
-        const bool short_read = p.prefetched && !p.host_vmm && !p.sh.window && p.sh.n_kv == 2 && G == 16 &&
+        // The prefetched pipeline (kPipe: the four-stage fp16 tile with a producer warp) needs TMA/mbarriers, so it is
+        // 9.0+ only; on 8.9 the fork's cp.async + named-barrier branch is the only path and its barrier counts do not
+        // match kPipe's consumer/role split.  A short prefetched read on 8.9 takes the regular staged path instead.
+        const bool short_read = device_major() >= 9 && p.prefetched && !p.host_vmm && !p.sh.window && p.sh.n_kv == 2 && G == 16 &&
                                 p.pos0 + rows >= 4096 && p.kv.cap == p.pos0 + rows && p.kv.cs == cell && p.kv.vcs == cell &&
                                 p.stage_bytes / (2 * HD * sizeof(__half)) >= (size_t) p.kv.cap &&
                                 rows <= 2 * (device_sms() / p.sh.n_kv);

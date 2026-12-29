@@ -212,7 +212,9 @@ inline bool test_conv_prompt() {
         }
         for (float* d : {w, al, dt, proj, state, hist, ref, ar, at, sr, st, yr, yt}) cudaFree(d);
     }
+#if BASALT_CUDA_CC >= 90
     // H=24, N=3, strided ld=18432 FP32-conv direct-ab tensor-core WY scan with 62.3 MiB (128-chunk) strip scratch.
+    // The TC scan path needs sm_90+'s TMA/mbarrier; below it gdp_scan_tc_prompt is unusable and this whole section is off.
     {
         GdpShape s;
         s.heads = 24, s.n = 3, s.conv = 4;
@@ -505,6 +507,7 @@ inline bool test_conv_prompt() {
         }
         cudaFree(scr);
     }
+#endif  // BASALT_CUDA_CC >= 90
     return ok;
 }
 

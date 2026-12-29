@@ -94,12 +94,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
     const bool drafter = req.draft && g.draft.layers > 0;
-    const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
+    const bool kv_auto = kv_host_vmm && req.kv_host_vmm_auto;
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
     int alloc_slots = 0;
     uint64_t shared = 0, need = 0, free_b = 0, spill_stage = 0;
     bool streams = false;
+    int globals = 0, spilled = 0;
     core::KvFloorShape shape;
     if (g.native) {
         const program::VramReserve reserve =
@@ -144,35 +147,45 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         c.workspace = shared + spill_stage;
         free_b = c.free > c.weights + spill_stage ? c.free - c.weights - spill_stage : 0;
-        for (int l = 0; l < g.n_layers; ++l)
-            if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += 2 * cell_bytes(g, kv, false);
-        shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, core::vmm::supported() ? core::vmm::granularity() : 0);
+        globals = global_layers(g);
+        spilled = kv_host_vmm ? globals : 0;
+        c.kv_per_token = (uint64_t) (globals - spilled) * 2 * cell_bytes(g, kv, false);
+        shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran);
     } else {
         const std::optional<uint64_t> host_pinnable =
             ask.host_pinnable.has_value()
                 ? ask.host_pinnable
                 : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
         const SingleCardPlacement pl =
-            plan_single_card_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
+            kv_auto ? plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense)
+                    : plan_single_card_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
         c.weights = pl.gpu_weights;
         c.reserve = pl.reserve;
         c.kv_full = pl.conv;
         p.host.pinned = pl.host_embedding;
         free_b = c.free > c.weights ? c.free - c.weights : 0;
+        if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
+            kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor,
+                                          pl.workspace, pl.reserve, pl.conv, free_b);
+            if (kv_host_vmm) {
+                c.reserve = pl.reserve - vision_room(pack, req.vision, drafter) + vision_room(pack, req.vision, drafter, want, false);
+                c.kv_full = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, true);
+            }
+        }
         const auto need_with = [&](int slots) {
             const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, slots);
             return sh + c.reserve + c.kv_full;
         };
-        shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
-                               core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
+        shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran, 0, -1, true, kv_host_vmm);
         alloc_slots = !kv_host_vmm ? 0
                       : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                       : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
         shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
         c.workspace = shared;
         need = shared + c.reserve + c.kv_full;
-        for (int l = 0; l < g.n_layers; ++l)
-            if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += 2 * cell_bytes(g, kv, false);
+        globals = global_layers(g);
+        spilled = kv_host_vmm ? globals : 0;
+        c.kv_per_token = (uint64_t) (globals - spilled) * 2 * cell_bytes(g, kv, false);
         if (!pack.has_stq && !pack.mx8 && c.weights + need > c.free) {   // layers that do not fit stream from pinned RAM through one staging slab
             LayerSlab ls;
             make_layer_slab(pack, 0, ls);
@@ -229,7 +242,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.cards.push_back(c);
     p.host.available = ask.host_available;
     p.streams_layers = streams;
-    if (kv_host_vmm) p.host.pinned += (uint64_t) n_sess * conv_host_bytes(g, want, kv);
+    p.host.pinned += (uint64_t) n_sess * (uint64_t) spilled * 2 * cell_bytes(g, kv, false) * (uint64_t) want;
 }
 
 uint64_t drafter_card_bytes(const Pack& pack) {

@@ -104,7 +104,14 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         cudaGetLastError();
         ok[dev] = runs ? 1 : 2;
     }
-    if (ok[dev] != 1) return false;
+    if (ok[dev] != 1) {
+        // sm_89: thread-block clusters are unavailable; the one-block greedy kernel picks the same token.
+        SamplerParams gp{};
+        gp.temperature = 0.0f;   // greedy
+        sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(
+            logits, n_vocab, nullptr, 0, gp, 0, 0, out);
+        return cudaGetLastError() == cudaSuccess;
+    }
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
@@ -147,7 +154,17 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         cudaGetLastError();
         ok[dev] = runs ? 1 : 2;
     }
-    if (ok[dev] != 1) return false;
+    if (ok[dev] != 1) {
+        // sm_89: thread-block clusters are unavailable; pick greedily, then the winner's probability, then map.
+        SamplerParams gp{};
+        gp.temperature = 0.0f;   // greedy
+        sampler_greedy_kernel<<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(
+            logits, n_vocab, nullptr, 0, gp, 0, 0, out);
+        row_top_prob_kernel<<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, out, probs);
+        if (map != nullptr)
+            map_ids_kernel<<<((unsigned) n_tokens + 255) / 256, 256, 0, (cudaStream_t) stream>>>(out, map, n_tokens);
+        return cudaGetLastError() == cudaSuccess;
+    }
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_top_prob_cluster_kernel, logits, n_vocab, map, out,
                                              probs);

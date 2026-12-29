@@ -134,11 +134,27 @@ __device__ float block_max(float v) {
     return v;
 }
 
+// E2M1 rounding exactly as prefill/fp4_dense.cu's quantize_kernel does it on this architecture. From sm_100 that kernel
+// uses the cvt.rn.satfinite.e2m1x2 instruction and kv4_e2m1_code reproduces it (bit 3 is the sign of the float, so a
+// negative value that rounds to magnitude 0 keeps a set sign bit). Below sm_100 quantize_kernel falls back to the manual
+// thresholds, whose sign is `val < 0 && code` and so drops the sign of a value that rounds to magnitude 0; the fused path
+// must match that to stay bitwise equal to the two-kernel reference on those architectures.
+__device__ __forceinline__ uint32_t quant_e2m1_code(float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    return bk::kv4_e2m1_code(val);
+#else
+    const float a = fabsf(val);
+    const uint32_t code = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3
+                        : a <= 2.5f  ? 4 : a < 3.5f  ? 5 : a <= 5.0f  ? 6 : 7;
+    return code | (val < 0.0f && code ? 8u : 0u);
+#endif
+}
+
 // One block a row: gelu_mul's products held in registers, the row's maximum, then the products rounded with the scales
 // that prefill/fp4_dense.cu's quantize_kernel (FP4) or prefill/fp8_gemm.cu's takes from it, the same expressions in the same
-// order. kv4_e2m1_code rounds as cvt.rn.satfinite.e2m1x2 does there: this library is not built for the a-variant of the
-// architecture, which has that instruction. `gs`: the rows' fp32 scales; `scales` (FP4): the scales of 16 values. g and u are
-// the kernel before's output, so they are not __restrict__: no load of theirs may move above pdl_wait.
+// order. quant_e2m1_code rounds as that kernel does on this architecture. `gs`: the rows' fp32 scales; `scales` (FP4): the
+// scales of 16 values. g and u are the kernel before's output, so they are not __restrict__: no load of theirs may move
+// above pdl_wait.
 template <bool FP4>
 __global__ void __launch_bounds__(kQuantThreads) gelu_quantize_kernel(const float* g, const float* u, int n, int cols, int rows,
                                                                       uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
@@ -193,8 +209,8 @@ __global__ void __launch_bounds__(kQuantThreads) gelu_quantize_kernel(const floa
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const float4 p = v[j][i];
-                    const uint32_t four = bk::kv4_e2m1_code(p.x * inv) | (bk::kv4_e2m1_code(p.y * inv) << 4) |
-                                          (bk::kv4_e2m1_code(p.z * inv) << 8) | (bk::kv4_e2m1_code(p.w * inv) << 12);
+                    const uint32_t four = quant_e2m1_code(p.x * inv) | (quant_e2m1_code(p.y * inv) << 4) |
+                                          (quant_e2m1_code(p.z * inv) << 8) | (quant_e2m1_code(p.w * inv) << 12);
                     w[i >> 1] |= four << (16 * (i & 1));
                 }
                 *reinterpret_cast<uint2*>(codes + (size_t) r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);

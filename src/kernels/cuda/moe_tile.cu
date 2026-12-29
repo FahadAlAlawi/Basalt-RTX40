@@ -36,6 +36,7 @@ namespace {
 namespace xt = basalt::kernels::xt;
 
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
+constexpr int kOrnWidth = 3072, kOrnFf = 1024;   // Ornith-1.5-122B (NVFP4 only)
 [[maybe_unused]] constexpr int kMaxTileDevs = 64;
 
 void check_err(cudaError_t e, const char* what) {
@@ -428,10 +429,12 @@ __global__ void __launch_bounds__(256, 1) down_plain(xt::Plan P, NativeExpertLay
 #endif  // BASALT_CUDA_CC >= 90
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups ||
-        p.pairs > kPlanMaxPairs || (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
+    const bool qwen = e.hidden == kHidden && (e.ff == kFf || e.ff == 256) && (e.type == xt::kNvfp4 || e.type == xt::kMxfp8);
+    const bool ornith = e.hidden == kOrnWidth && e.ff == kOrnFf && e.type == xt::kNvfp4;
+    if (!(qwen || ornith) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
         basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d/256, "
-                           "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
+                           "and NVFP4 %d x %d, %d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf,
+                           kOrnWidth, kOrnFf, xt::kMaxGroups);
         std::abort();
     }
 }
@@ -465,7 +468,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     }
 #else
     // the f16 rows at every pair count: the pipelined shapes' FP32 stage packs the same words rows_kernel does
-    const int words = rows * kHidden / 2;
+    const int words = rows * e.hidden / 2;
     launch_pdl(rows_kernel<true>, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
     const int tiles = xt::max_tiles(p.pairs, e.n_expert, kTt);
     launch_pdl(gate_up_plain, dim3((unsigned) tiles, (unsigned) ((e.ff + kBlockRows - 1) / kBlockRows)), dim3(256), 0, s,
@@ -523,7 +526,7 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     }
 #else
     const int tiles = xt::max_tiles(p.pairs, e.n_expert, kTt);
-    launch_pdl(down_plain, dim3((unsigned) tiles, kHidden / kBlockCh), dim3(256), 0, (cudaStream_t) stream, plan_of(p),
+    launch_pdl(down_plain, dim3((unsigned) tiles, e.hidden / kBlockCh), dim3(256), 0, (cudaStream_t) stream, plan_of(p),
                layout_of(e), h, y);
 #endif
     check("moe down_tile");

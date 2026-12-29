@@ -358,10 +358,9 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     else
         launch_encoded(r, mode, s, stream, true);
 #else
-    // sm_89: the stream route's down kernel takes up to 4 columns in one tile.  A window that fits one tile keeps
-    // the stream route (one tile, no weight re-read, the same bits as the tiled stream path); a wider window
-    // (5..8 tokens) takes the encoded route, which reads the weights once instead of once per tile.
-    if (a.T <= stream_tile_max())
+    // sm_89: the stream route's up kernel quantizes at most kStreamKernelColumns (2) columns; a wider window takes
+    // the encoded route (down_small's non-TMA fallback + the non-compact up kernel), which handles every column.
+    if (a.T <= hi::kStreamKernelColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);

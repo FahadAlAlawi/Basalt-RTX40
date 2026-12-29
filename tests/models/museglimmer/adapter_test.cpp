@@ -103,8 +103,8 @@ int main(int argc, char** argv) {
         const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide);
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
-        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
-              "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
+        check(pp_off < pp_on && (pp_on - pp_off) > (100ull << 20),
+              "PromptPath::bytes still counts the tap sum and positions when drafting is off");
         check(att_off < att_on && att_on > att_short && att_short - att_off > pp_on - pp_off &&
                   att_short > att_off,
               "attach_bytes skips drafter scratch and session buffers when drafting is off");

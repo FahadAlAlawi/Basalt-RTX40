@@ -79,6 +79,7 @@ struct TestRequest final : Request {
     using Request::resumed_chunk;
     int place_calls = 0;
     void place_media() override { ++place_calls; }
+    bool cvec_wanted() const override { return true; }   // matches the default slot cvec setting
     std::function<Flow()> on_admit;
     std::function<bool(const ConvCheckpoint&)> on_mount;
     int32_t restored_first = -1;

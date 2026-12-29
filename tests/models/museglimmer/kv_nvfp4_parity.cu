@@ -578,11 +578,13 @@ int main(int argc, char** argv) {
         }
     }
     // Prefix and tail together on device. Exercise one and two positions per block and both sides of a wave.
-    int dev = 0, sms = 0;
+    int dev = 0, sms = 0, major = 0;
     ck(cudaGetDevice(&dev));
     ck(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const auto short_stage = [sms](int rows) {
-        if (KV * ((rows + 1) / 2) <= sms) return Stage::Pipelined;
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    // The prefetched pipeline (kPipe) needs TMA/mbarriers (9.0+); on 8.9 the dispatch takes the regular staged path.
+    const auto short_stage = [sms, major](int rows) {
+        if (major >= 9 && KV * ((rows + 1) / 2) <= sms) return Stage::Pipelined;
         return rows >= 128 ? Stage::Expanded : Stage::Inline;
     };
     const auto i8 = mg::KvType::I8;
