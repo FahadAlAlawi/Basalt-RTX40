@@ -78,11 +78,15 @@ check that both pages still render.
   # the chunks continue the session either way. A client that streams the body (chunked) instead
   # feeds the session while it runs - the route reads both encodings alike.
   ```
-- A streamed tool call that never gets its end keeps its arguments as far as they came, so they do not parse as JSON.
-  Check the finish reason before running a tool; the arguments may already be valid JSON when the stream ends before
-  the call's closing marker. When `max_tokens` cut it off, the reply ends with `length` (`max_tokens` on
-  `/v1/messages`, `incomplete` on `/v1/responses`). Without streaming such a call is left out of the reply.
-- Authentication follows the server's `--api-key`: `Authorization: Bearer *** or `x-api-key`. The document and
+- When `max_tokens` cuts off a tool call, the server leaves partial streamed arguments open. Check the finish reason
+  before running a tool. The arguments may already be valid JSON when the stream ends before the call's closing marker.
+  A truncated reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`).
+  A non-streaming reply omits the unfinished call.
+- On `/v1/chat/completions`, check `finish_reason` even when there are no `tool_calls`. A reply ending in
+  `"length"` can describe the next step and run out of tokens before the call starts. Treat that step as incomplete.
+  If `fit-max-tokens` shortened the output cap, compact the conversation before retrying. If the requested
+  `max_tokens` was too small, raise it within the available context. Keep the results of tools already run.
+- Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
 - On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
   name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.
