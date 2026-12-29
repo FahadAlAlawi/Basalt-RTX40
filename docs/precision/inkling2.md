@@ -5,6 +5,16 @@ Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-
 
 ## Summary
 
+- **Against the reference:** the default pack (`NVFP4-MX8`, the release's MXFP8 experts native) scores mean KLD 0.00297 and top-1 97.83% over 100 chunks, and 0.00303 and 97.72% with its RAM experts on the CPU; the `NVFP4-DQ8` pack 0.00305 and 97.76% ([below](#against-the-reference)).
+- **INT8 KV:** on the DQ8 pack, the 100-chunk run scored mean KLD 0.00343 with 97.47% top-1; its row is 144 bytes versus 256 for FP16.
+- **NVFP4 KV (`--kv nvfp4`):** on the MX8 pack (100 chunks, pinned 900 GPU experts), `--kv nvfp4` scores mean KLD 0.00673 and 96.30% top-1 (PPL 7.0823) against `--kv fp8`'s 0.00452 and 97.20% (PPL 7.0688) on the same placement; its full-attention row is 80 bytes (10 KiB/position across the 8 full visits, −37.5% vs FP8 and −68.8% vs FP16), while the 40 fixed sliding-window rings stay FP8 (84.5 MiB total).
+- **At 256k context:** FP8 saves 4.25 GiB and INT8 saves 3.74 GiB of total VRAM versus FP16 with the same expert placement ([measurements](#vram-use-at-256k-context)).
+- **The reference is not a true BF16 model.** No BF16 checkpoint exists: the release ships its routed experts in NVFP4 and
+  MXFP8. The base is the official release with its experts dequantized to BF16, so its KLD is not comparable with the other
+  models' true-BF16 KLDs.
+- **The experts are the release's bits.** Layers 0 to 19 keep the release's NVFP4 codes and scales as they are; layers 20 to 23 keep the release's MXFP8 codes and UE8M0 scales bit for bit in the MX8 pack, and as Q8_0 of those values in the DQ8 pack.
+- **[Drafting](#drafting).** The target verifies every draft. Greedy tokens can differ across starts if the drafter changes which experts fit on the card.
+
 ## Weights
 
 The pack, from the official release ([guide](../models/inkling2.md#pack)). Every rounding is deterministic and runs once in the
@@ -155,6 +165,16 @@ The INT8 row-writer parity matched the CPU reference for 257 rows of width 128. 
 | 262,144 | 1,814.0 | 1,180.8 | 984.0 | 999.9 | +1.6% (window 971.6 vs 1,040.8, −6.6%) |
 
 ## Drafting
+
+Compare the startup expert counts before comparing `--spec 1` with drafting enabled. The drafter takes room on the main
+card for its weights, buffers and K/V. An expert displaced to the CPU can round differently. As the context grows,
+check the `elastic spill` lines too. The card can give up expert copies to make room for K/V.
+
+On the MX8 pack with FP8 K/V, plain decoding and DSpark (`--spec 5`) matched for all 128 greedy tokens after each
+of four prompts (8,192, 32,768, 131,072 and 250,000 tokens) with every expert on the card. In a peer run with
+experts also on the CPU, the CPU count at startup rose from 1,095 to 1,354 with drafting enabled. The first
+differences were at tokens 8, 16, 10 and 16 respectively, counting from one. The two runs changed both drafting
+and placement, so these differences alone cannot identify a verification error.
 
 The DSpark drafter only proposes; the target checks every draft, and a decode row rounds the same in any window. In the checks
 run with the drafter's K/V in fp16 (prose, struct and conversation, after short and 16K-token prompts, and a 2,405-token

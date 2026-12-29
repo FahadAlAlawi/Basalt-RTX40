@@ -1,5 +1,7 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
+#include "err_line.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "session_runtime.hpp"
 #include "park_mount.hpp"
 
@@ -26,7 +28,7 @@ void SessionRequest::decode_stats_begin() {
         adapt0_ = rt_.session().decode_adapt_stats();
     // the request begins: the baseline its expert counts are read against
     counts0_ = rt_.session().expert_counts();
-    draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
+    draft_log_ = basalt::core::diagnostic_names().draft_log.empty() ? nullptr : rt_.draft_log();
     if (draft_log_ != nullptr) {
         std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
         std::fflush(draft_log_);
@@ -285,7 +287,7 @@ Flow SessionRequest::set_sampling() {
     hist_n = req_sp.penalty_last_n;
     const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
     if (!r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return Flow::next;
     }
     return Flow::proceed;

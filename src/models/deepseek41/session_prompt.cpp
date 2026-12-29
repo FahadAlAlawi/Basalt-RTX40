@@ -4,7 +4,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
     {
@@ -99,6 +99,25 @@ model::Result Session::prepare() {
     // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->ensure_staging(e)) return {model::Status::Error, e};
+    if (nc_ > 1) {
+        std::vector<int> open_cards;
+        std::vector<std::shared_ptr<core::ExpertTier>> built;
+        std::vector<core::ExpertTier::SplitStage> stages;
+        for (int c = 0; c < nc_; ++c) {
+            if (!op_[(size_t) c] || m_.shared_tier(c).tier) continue;
+            open_cards.push_back(c);
+            built.push_back(std::make_shared<core::ExpertTier>(m_.tier_spec(c)));
+            stages.push_back({built.back().get(), m_.tier_reserve(c), m_.shared_tier(c).h_rows, m_.card_device(c)});
+        }
+        if (!stages.empty()) {
+            core::LoadPlan* reads = m_.planning();
+            if (reads == nullptr)
+                return {model::Status::Error, "deepseek41: the expert tier opens only while the model starts"};
+            core::PeerExperts::set_capacity((int64_t) m_.batch_rows() * g_.n_used);
+            if (!core::ExpertTier::open_split(stages, *reads, e)) return {model::Status::Error, e};
+            for (size_t i = 0; i < open_cards.size(); ++i) m_.shared_tier(open_cards[i]).tier = std::move(built[i]);
+        }
+    }
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
     return {};
@@ -220,7 +239,9 @@ void Session::images_done() {
 
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
+    // way again before the text after it.
+    if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;

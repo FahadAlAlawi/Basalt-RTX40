@@ -77,8 +77,6 @@ void window_checks(LayerCase& c, int T) {
     auto& d_parts = c.d_parts;
     auto& d_hit = c.d_hit;
     auto& d_ctr = c.d_ctr;
-    auto& d_vscr = c.d_vscr;
-    auto& d_vsync = c.d_vsync;
     auto& h_rings = c.h_rings;
     auto& h_x = c.h_x;
     auto& h_xq = c.h_xq;
@@ -847,9 +845,8 @@ void window_checks(LayerCase& c, int T) {
                             P.counts[0] * (double) (L.bytes - L.down_off) / udn / 1e3);
                 const double gb = P.counts[0] * (double) L.bytes / 1e3;
                 std::printf("  bench: VRAM share T=%d, %d groups (%d entries, %.1f MB), past the L2: route %.1f us | "
-                            "grouped %.1f us %.0f GB/s | fused %.1f us %.0f GB/s | TMA %.1f us %.0f GB/s | PF1 %.1f us %.0f GB/s | "
-                            "PF2 %.1f us %.0f GB/s\n",
-                            T, P.counts[0], P.counts[1], gb / 1e3, r0, ug, gb / ug, uf, gb / uf, ut, gb / ut, u2, gb / u2, u4, gb / u4);
+                            "grouped %.1f us %.0f GB/s\n",
+                            T, P.counts[0], P.counts[1], gb / 1e3, r0, ug, gb / ug);
                 cudaFree(big);
             }
 }

@@ -191,6 +191,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                "reasoning_tokens": 0}
                 return
             with turn:
+                if hasattr(self.engine, "request_lines"):
+                    turn.enter_context(self.engine.request_lines())
                 if tools and hasattr(parser, "pending_tool_call"):
                     # A retry replaces the parser. Poll the one decoding the current attempt.
                     self.monitor.watch_tool(turn, lambda limit: None if cancel.is_set() else parser.pending_tool_call(limit))
@@ -801,6 +803,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
                         raw_ids=raw_ids if DEBUG else None)
+                    self.monitor.note_timings(timings)
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)

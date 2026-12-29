@@ -24,6 +24,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/moe_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -51,7 +52,7 @@ namespace basalt::models::deepseek41 {
 namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
-constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
+using prefillp::kSharedRows;
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
@@ -193,12 +194,19 @@ private:
     void release_done(bool wait_oldest);
     bool wait_ready(int64_t seq, std::string& err);
     bool ahead_buffers();
+    int group_copy_blobs(int64_t seq) const;
+    bool can_issue_next(int max_layer = -1) const;
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
     cudaError_t stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
+    bool iq_layer(const ExpertLayer& el) const;
+    int iq_vram_slice_tokens(int T) const;
+    bool all_vram_iq(int il, int T) const;
+    bool chunk_all_vram_iq(int T) const;
+    basalt::prefill::iq::Geom iq_geom(int il, const ExpertLayer& el, const kernels::NativeExpertLayout& L) const;
     bool stage_next(int il, std::string& err);
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
@@ -235,6 +243,7 @@ private:
         const void **w_gu = nullptr, **w_dn = nullptr;
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
+        int64_t blob_lo = 0, blob_hi = 0;
     };
     Stage stage_[2];
     prefillp::EarlyExperts early_;
@@ -249,8 +258,13 @@ private:
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
+    static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
+    static constexpr int kAheadDesc = 24;
     int64_t issued_ = 0, consumed_ = 0;
-    Stage dstage_[prefillp::kAheadSlots];
+    uint8_t* ahead_pool_ = nullptr;
+    Stage dstage_[kAheadDesc];
+    int64_t ahead_blob_issued_ = 0;
+    int64_t ahead_slot_owner_[kAheadBlobs] = {};
     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;
     // read-ahead of the experts that only the file has
     std::thread pf_th_;
@@ -275,6 +289,12 @@ private:
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
+    size_t gu_bytes_ = 0;
+    bool has_iq_ = false;
+    void* iq_scr_ = nullptr;
+    int32_t* iq_src_ = nullptr;
+    const void** iq_blobs_d_ = nullptr;
+    const void** iq_blobs_h_[2] = {nullptr, nullptr};
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t cpu_hrows_done_ev_ = nullptr;

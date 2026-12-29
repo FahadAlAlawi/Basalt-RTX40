@@ -19,6 +19,8 @@ check that both pages still render.
 - A `system` or `developer` message after the first keeps its role and its place on Muse Glimmer and Mistral 5 Nano,
   whose prompt formats take a system turn anywhere. On the other models it is sent as a user message in its place, and so
   is one that holds a picture.
+- On `/v1/messages`, set `"is_error": true` on a failed `tool_result`. The model sees `[tool error]`
+  before the result, including any pictures. Omitting the flag or setting it to `false` leaves the result unchanged.
 - On `/v1/messages` and `/v1/messages/count_tokens`, tools with `defer_loading: true` stay out of the prompt
   prefix. A client-side search returns `{"type": "tool_reference", "tool_name": "read_file"}` blocks inside
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
@@ -69,12 +71,14 @@ check that both pages still render.
   # feeds the session while it runs - the route reads both encodings alike.
   ```
 - A streamed tool call that never gets its end keeps its arguments as far as they came, so they do not parse as JSON.
-  When `max_tokens` cut it off, the reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on
-  `/v1/responses`). Without streaming such a call is left out of the reply.
-- Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
+  Check the finish reason before running a tool; the arguments may already be valid JSON when the stream ends before
+  the call's closing marker. When `max_tokens` cut it off, the reply ends with `length` (`max_tokens` on
+  `/v1/messages`, `incomplete` on `/v1/responses`). Without streaming such a call is left out of the reply.
+- Authentication follows the server's `--api-key`: `Authorization: Bearer *** or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
-- On `/v1/chat/completions` and `/v1/messages`, an image content part may name a `uuid`. Send its data or URL on
-  the first request; later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
+- On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
+  name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.
+  Send its data or URL on the first request. Later requests may send `{"type":"image_url","image_url":null,"uuid":"frame-1"}`.
   This also works for an image in a tool result's content.
   With an API key the references belong to that key. Without a key, save the response's
   `X-Basalt-Image-Session` header and send it on later requests. Knowing an image UUID alone grants no access.

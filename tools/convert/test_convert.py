@@ -2,7 +2,6 @@
 
     python3 -m unittest discover -s tools/convert -p 'test_convert.py'"""
 import contextlib
-import hashlib
 import io
 import json
 import re
@@ -19,7 +18,6 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import convert  # noqa: E402
-import ggufq  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
@@ -122,6 +120,25 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(m.read("vision/mmproj"), self.mmproj)
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
+
+    def test_cli_splits_the_converted_pack_at_the_requested_limit(self):
+        self.writer.add("tokenizer.ggml.model", "gpt2")
+        self.writer.add("tokenizer.ggml.merges", ["a b"])
+        self.writer.write(self.gguf)
+        out = self.t / "tiny.basalt"
+        result = subprocess.run([sys.executable, convert.__file__, "--gguf", str(self.gguf), "--no-vision",
+                                 "--workers", "1", "--out", str(out), "--max-part-gb", "0.016"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(out.exists())
+        parts = sorted(self.t.glob("tiny-*.basalt"))
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertLessEqual(part.stat().st_size, 16_000_000)
+        model = ModelFile(str(parts[0]))
+        self.assertIn("experts", model.names())
+        for name in model.names():
+            self.assertTrue(model.verify(name), name)
 
     def test_experts_and_layout(self):
         convert.convert(self.args())
@@ -549,6 +566,18 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("verify_pack:", r.stderr)
 
+    def test_four_dimensional_padding_preserves_merged_weights_and_experts(self):
+        import verify_pack
+        self.writer.add("qwen4exp.ssm.time_step_rank", 2, "u32")
+        self.writer.add("tokenizer.chat_template", "{{ x }}")
+        self.tok["vocab.json"] = json.dumps({t: i for i, t in enumerate(TOKENS)}).encode()
+        self.writer.add_f32("blk.0.ssm_beta_alpha.weight", small_ints(np.random.default_rng(1), (8, 4)))
+        for t in self.writer.tensors:
+            t.shape.extend([1] * (4 - len(t.shape)))
+        self.writer.write(self.gguf)
+        convert.convert(self.args())
+        self.assertTrue(verify_pack.verify(str(self.t / "out.basalt"), str(self.gguf), workers=1))
+
     def test_verify_pack_checks_a_merged_weight_as_the_halves_the_pack_holds(self):
         import verify_pack
         from gguf_reader import GGUFFile
@@ -955,6 +984,17 @@ class DryRunCliGuardTest(unittest.TestCase):
                 self.assertEqual(code, 2, stderr)
                 self.assertTrue("--dry-run" in stderr or "takes" in stderr, stderr)
                 self._assert_untouched()
+
+    def test_hy4_format_choices_are_refused_outside_a_bf16_conversion(self):
+        p, o, ig = str(self.pack), str(self.out), str(self.inkling_gguf)
+        for argv in (["--into", p, "--undo-dir", str(self.undo), "--roll-back"], ["--splice", p, "--one-copy", "--out", o, "--force"],
+                     ["--verify", p, "--gguf", ig], ["--gguf", ig, "--out", o, "--force"]):
+            for choice in (["--experts-q5k", "1-16"], ["--experts-q5k", ""], ["--dense-q6k"]):
+                with self.subTest(argv=argv, choice=choice):
+                    code, stderr = self._run_main([*argv, *choice])
+                    self.assertEqual(code, 2, stderr)
+                    self.assertIn(choice[0], stderr.splitlines()[-1])
+                    self._assert_untouched()
 
     def test_rollback_and_inkling2_cli_subprocesses_do_not_truncate_or_overwrite(self):
         script = str(Path(convert.__file__))

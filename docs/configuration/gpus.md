@@ -149,6 +149,11 @@ its own model and KV cache. The slot limit `max-running` applies per replica; a 
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
 sizes. Pool mode has no `gpu-share` setting. A cold pool load may start its replicas at once (Linux, when memory
 headroom covers a private copy per replica); otherwise replicas load one after another, as before.
+For mistral5, replicas whose RAM expert tier is complete may share one host-RAM backing region for
+the expert payload across the pool instead of one private copy per replica (each replica still
+registers its own mapping of the region), so host RAM grows by one payload plus small per-replica
+tracking rather than one payload per replica. A replica that is not eligible to share, or is refused
+admission, keeps a private tier, as before.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among
@@ -196,8 +201,8 @@ Use `--gpu-mode peer` (or `gpu-mode: "peer"` in a config) to let another GPU hel
   expert sits does not change them. Flash-Next and Inkling deal the experts one by one, hottest first; DeepSeek, Hy4-flash, ERNIE-5.5 and
   GLM-5.3-Flash give each peer a contiguous block of layers, sized to its room - for one GLM peer that is the whole model, holding as
   many experts of every layer as its VRAM pays for (`expert homes of 288 per layer: main card 0, second card 49, RAM 239`).
-- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: any chunk on a peer as fast as the main card,
-  chunks up to 2,559 rows on a slower one (a slower card costs a longer chunk more than the experts it saves the main card's link).
+- **Prompt rows.** A peer also computes its experts' share of each prompt chunk: Flash-Next balances each routed-only layer
+  (below `kStreamAllMinPeer`) between the peer and main card from hardware throughput rates and host links (driver-only under `--reproducible`).
   A model whose session reads no prompt stages has no share to take, and its peer computes expert rows only - GLM-5.3-Flash is that
   model, and it asks for no prompt-staging buffers at all. Inkling prices each layer's take with the shared `peer_take` price. At
   load, an estimated row distribution decides which layers the peer prefill arena holds host copies of (filled at load); at prompt
@@ -266,7 +271,6 @@ Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two 
 expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
 16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
 
-
 ## Two 16 GB cards
 
 ## An Ada (sm_89) card
@@ -275,9 +279,15 @@ On this fork every path runs on sm_89 (Ada): an Ada card can be the only card, t
 build holds 8.9 code alone - this fork's one capability - and the engine refuses at start a card of any other
 compute capability. On 8.9 the kernels that would need thread-block clusters, bulk async copies or FP4 tensor cores
 take their Ada forms instead: plain kernels and the byte-permute E2M1 decode
-([Ada port notes](../../ADA_PORT_NOTES.md)). On a pair of Ada cards:
-
-## An older peer card
+([Ada port notes](../../ADA_PORT_NOTES.md)). On a pair of Ada cards, peer and split both run as they do on the
+models that take them ([modes](#modes)).
 
 Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
 are welcome.
+
+## An older peer card
+
+An older peer holds and computes expert rows with the standard-CUDA kernels (Q8_1/Q2_0 and NVFP4 rows, dp4a
+arithmetic) while the main card runs the dense weights, the KV cache and the drafter. It is built with
+`-DPEER_ADA=ON` for an sm_89 (Ada) peer, or `-DPEER_AMPERE=ON` for an sm_86 or sm_80 (Ampere) peer. Flash-Next, GLM-5.3-Flash,
+DeepSeek and Hy4-flash take such a peer; the 27B and Inkling refuse it. Split and tensor run on Ada cards only.

@@ -1,12 +1,14 @@
-// src/kernels/cuda/exl3_launch.cuh - the launch helpers of exl3_kernels.cu: the rate tables, the rows and pair rows
-// launches, the multi-rate PAIR1 launch and the dequantizer launch.
+// src/kernels/cuda/exl3_launch.cuh - the launch helpers of exl3_kernels.cu: the rate tables, the rows launches, the
+// choice among exl3_pair.cuh's PAIR1 launches and the dequantizer launch.
 #pragma once
 
 #include "exl3_band_pair.cuh"
 #include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
+#include "exl3_pair.cuh"
 #include "exl3_rows.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -52,6 +54,7 @@ void launch_rows_w(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     }
 }
 
+// One rate of the PAIR1 rows kernel (W16 / W18): the fork's STQ pair-rows launch.
 template<int NWARP>
 void launch_pair_rows_w(int n, int window, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     if (window == cpu::kStqPairW18Window) {
@@ -79,29 +82,22 @@ void launch_rows(int k2, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     else launch_rows_w<8>(k2, grid, s, a);
 }
 
-void launch_pair_rows(int n, int window, dim3 grid, cudaStream_t s, const RowsArgs& a) {
-    const int nb = a.n_in / kHad;
-    if (nb % 4 == 0) launch_pair_rows_w<4>(n, window, grid, s, a);
-    else if (nb % 5 == 0) launch_pair_rows_w<5>(n, window, grid, s, a);
-    else launch_pair_rows_w<8>(n, window, grid, s, a);
-}
-
-template<int NWARP>
-void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, bool use_band_pair, bool low_rate, int wspec) {
-    if (use_band_pair) {
-        if (low_rate) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, true, 16>, grid, dim3(32 * NWARP), 0, s, a);
-        else if (wspec == 18) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 18>, grid, dim3(32 * NWARP), 0, s, a);
-        else if (wspec == 16) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 16>, grid, dim3(32 * NWARP), 0, s, a);
-        else launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false, 0>, grid, dim3(32 * NWARP), 0, s, a);
-    } else {
-        launch_pdl(exl3_pair_rows_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
-    }
-}
-
 int pair_v8_warps(int n_in) {
     const int nb = n_in / kHad;
     return nb % 4 == 0 ? 4 : nb % 5 == 0 ? 5 : 8;
 }
+// launch_pair with the warps the input width takes
+template<class... Rest>
+void launch_pair_warps(const PairV8Args& a, Rest... rest) {
+    switch (pair_v8_warps(a.n_in)) {
+        case 4: launch_pair<4>(a, rest...); break;
+        case 5: launch_pair<5>(a, rest...); break;
+        default: launch_pair<8>(a, rest...); break;
+    }
+}
+
+// every entry point starts with this (exl3_pair.cuh's files are modules of their own)
+void load_modules() { cuda_launch::load_together<load_pair<4>, load_pair<5>, load_pair<8>, load_pair_rates>(); }
 
 void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_band_pair, cudaStream_t s) {
     // Use the band-pair cp.async kernel whenever the band-pair grid stays populated (>= 512 blocks), or when the
@@ -111,10 +107,7 @@ void dispatch_pair_v8(const PairV8Args& a, bool low_rate, int wspec, bool force_
     const bool use_band_pair =
         (a.n_out % 32 == 0) && gy > 0 && (force_band_pair || ((long long) a.n_mat * (a.n_out / 32) * gy >= 512));
     const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
-    const int warps = pair_v8_warps(a.n_in);
-    if (warps == 4) launch_pair_v8_w<4>(grid, s, a, use_band_pair, low_rate, wspec);
-    else if (warps == 5) launch_pair_v8_w<5>(grid, s, a, use_band_pair, low_rate, wspec);
-    else launch_pair_v8_w<8>(grid, s, a, use_band_pair, low_rate, wspec);
+    launch_pair_warps(a, grid, use_band_pair, low_rate, wspec, s);
 }
 
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
@@ -252,36 +245,19 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     }
     a.nm = nm;
     if (base <= 0) return;
+    load_modules();
     if (cpu::stq_pair_supported(type)) {   // PAIR1: the same launch, the pair codebook and the pair-major tile order
         const int n = cpu::stq_pair_n(type);
-        if (cpu::stq_pair_window(type) == cpu::kStqPairW18Window) {
-            switch (n) {
-#define X(N)                                                                                        \
-    case N:                                                                                         \
-        exl3_dequant_kernel<0, N, 18><<<(unsigned) base, kDqT, 0, s>>>(a);                           \
-        break;
-                STQ_PAIR_W18_RATES(X)
-#undef X
-                default: basalt::log::error("basalt", "exl3 dequantizer: PAIR1 W18 type %d", type); std::exit(1);
-            }
-        } else {
-            switch (n) {
-#define X(N)                                                                                        \
-    case N:                                                                                         \
-        exl3_dequant_kernel<0, N><<<(unsigned) base, kDqT, 0, s>>>(a);                               \
-        break;
-                STQ_PAIR_RATES(X)
-#undef X
-                default: basalt::log::error("basalt", "exl3 dequantizer: PAIR1 type %d", type); std::exit(1);
-            }
-        }
+        const PairRow r = kPairRows[(n - cpu::kStqPairMinN) / 2];
+        const DqPair p{n, (1u << cpu::stq_pair_window(type)) - 1u, r.mult, r.mask0, pair_mask1_rot3(r)};
+        exl3_dequant_pair_kernel<<<(unsigned) base, kDqT, 0, s>>>(a, p);
         check("exl3 dequantizer");
         return;
     }
     switch (cpu::exl3_k2(type)) {
 #define X(K2)                                                                                 \
     case K2:                                                                                  \
-        exl3_dequant_kernel<K2, 0><<<(unsigned) base, kDqT, 0, s>>>(a);                        \
+        exl3_dequant_kernel<K2><<<(unsigned) base, kDqT, 0, s>>>(a);                           \
         break;
         EXL3_RATES(X)
 #undef X

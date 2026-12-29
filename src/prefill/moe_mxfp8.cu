@@ -73,12 +73,12 @@ __device__ __forceinline__ int b_tile_row(int warp_n, int r) {
 
 // Column-major MXFP4 weights (Product::colmajor_w4): group cg of 32 columns is at cg * (w_rows * 17) - the w_rows
 // rows' UE8M0 scales, then its 32 columns of w_rows / 2 bytes, byte ch * 32 + k of a column holding row ch * 64 + k's
-// E2M1 code (low nibble) and row ch * 64 + 32 + k's (high). A stage's weights come through registers: a thread loads 16
-// bytes of the tile's 64 in columns m and m + 16 of one group (32 rows' nibble pairs), the first warp the scales, and
-// cm_store writes them transposed into a [128 rows][4 scales | 4 x 16 B of pairs] tile, the bytes of the row-major
-// blocks in the order the MMA reads them, so the products are those of the row-major layout bit for bit.
+// E2M1 code (low nibble) and row ch * 64 + 32 + k's (high). A stage's scales land via cp.async at bs + 8192 in the
+// same [4 warp_n][4 KS][32 rows] layout as Sectors; its codes come through registers (a thread loads 16 bytes of the
+// tile's 64 in columns m and m + 16 of one group) and cm_store writes them via a 2-step XOR butterfly transpose into a
+// bank-conflict-free swizzled [4 KS][128 rows][16 B] tile, so the products match the row-major layout bit for bit.
 struct CmRegs {
-    uint4 a, b, sc;
+    uint4 a, b;
 };
 __device__ __forceinline__ uint4 ld_cg_u4(const void* p) {
     uint4 r;
@@ -91,39 +91,35 @@ __device__ __forceinline__ void cm_load(CmRegs& r, const uint8_t* w_src, int64_t
     const uint8_t* col = w_src + (size_t) (kt * 4 + gi) * gbytes + (size_t) w_rows + (size_t) rb * 64 + part * 16;
     r.a = ld_cg_u4(col + (size_t) m * cstride);
     r.b = ld_cg_u4(col + (size_t) (m + 16) * cstride);
-    if (t < 32) r.sc = ld_cg_u4(w_src + (size_t) (kt * 4 + (t >> 3)) * gbytes + (size_t) rb * kBR + (t & 7) * 16);
 }
-// Byte row_in_4 of the word held by lanes base_lane + {0, 1, 2, 3} * stride, gathered into one word.
-__device__ __forceinline__ uint32_t cm_xpose4(uint32_t v, int base_lane, int stride, int row_in_4) {
-    const uint32_t v0 = __shfl_sync(0xffffffffu, v, base_lane);
-    const uint32_t v1 = __shfl_sync(0xffffffffu, v, base_lane + stride);
-    const uint32_t v2 = __shfl_sync(0xffffffffu, v, base_lane + 2 * stride);
-    const uint32_t v3 = __shfl_sync(0xffffffffu, v, base_lane + 3 * stride);
-    const uint32_t sel = 0x0040u + (uint32_t) row_in_4 * 0x0011u;
-    return __byte_perm(__byte_perm(v0, v1, sel), __byte_perm(v2, v3, sel), 0x5410u);
+// 2-step XOR butterfly 4x4 byte transpose across 4 lanes at stride 4 (m2 = 0..3 -> row ((m2 & 1) << 1) | (m2 >> 1)).
+__device__ __forceinline__ uint32_t cm_xpose4(uint32_t v, uint32_t sel1, uint32_t sel2) {
+    const uint32_t a = __byte_perm(v, __shfl_xor_sync(0xffffffffu, v, 4), sel1);
+    return __byte_perm(a, __shfl_xor_sync(0xffffffffu, a, 8), sel2);
+}
+// Bank-conflict-free swizzle for [4 KS][128 rows][16 B] code tile: XORs row bit 2 with bit 4 and col word bit 1 with row bit 6.
+__device__ __forceinline__ int cm_row_off(int row, int col_w) {
+    const int sw_row = row ^ (((row >> 4) & 1) << 2);
+    const int sw_col = col_w ^ (((row >> 6) & 1) << 1);
+    return (sw_row << 4) | (sw_col << 2);
 }
 // Every thread of the block takes part (warp shuffles), live warp or not.
 __device__ __forceinline__ void cm_store(const CmRegs& r, uint8_t* bs) {
-    const int t = threadIdx.x, lane = t & 31;
+    const int t = threadIdx.x;
     const int gi = t >> 6, m = (t >> 2) & 15, mg = m >> 2, m2 = m & 3, part = t & 3;
-    const int row0 = (part >> 1) * 64 + (part & 1) * 16 + m2;
-    const int col_off = 4 + gi * 16 + mg * 4;
-    const int base_lane = lane & ~12;
+    const int out_m2 = ((m2 & 1) << 1) | (m2 >> 1);
+    const int row0 = (part >> 1) * 64 + (part & 1) * 16 + out_m2;
+    const uint32_t sel1 = (m2 & 1) ? 0x3726u : 0x5140u;
+    const uint32_t sel2 = (m2 & 2) ? 0x3276u : 0x5410u;
+    uint8_t* gbs = bs + gi * 2048;
     const uint32_t A[4] = {r.a.x, r.a.y, r.a.z, r.a.w}, B[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
 #pragma unroll
     for (int w = 0; w < 4; ++w) {
         // a row's byte: column m's code low, column m + 16's high; four adjacent columns transposed into one word
         const uint32_t lo = (A[w] & 0x0F0F0F0Fu) | ((B[w] & 0x0F0F0F0Fu) << 4);
         const uint32_t hi = ((A[w] >> 4) & 0x0F0F0F0Fu) | (B[w] & 0xF0F0F0F0u);
-        *reinterpret_cast<uint32_t*>(bs + (row0 + 4 * w) * kB4CmRowStride + col_off) = cm_xpose4(lo, base_lane, 4, m2);
-        *reinterpret_cast<uint32_t*>(bs + (row0 + 32 + 4 * w) * kB4CmRowStride + col_off) = cm_xpose4(hi, base_lane, 4, m2);
-    }
-    if (t < 32) {
-        const uint32_t S[4] = {r.sc.x, r.sc.y, r.sc.z, r.sc.w};
-        const int gi_s = t >> 3, blk_s = t & 7;
-#pragma unroll
-        for (int w = 0; w < 4; ++w)
-            *reinterpret_cast<uint32_t*>(bs + (blk_s * 16 + 4 * w + gi_s) * kB4CmRowStride) = cm_xpose4(S[w], blk_s, 8, gi_s);
+        *reinterpret_cast<uint32_t*>(gbs + cm_row_off(row0 + 4 * w, mg)) = cm_xpose4(lo, sel1, sel2);
+        *reinterpret_cast<uint32_t*>(gbs + cm_row_off(row0 + 32 + 4 * w, mg)) = cm_xpose4(hi, sel1, sel2);
     }
 }
 
@@ -131,7 +127,7 @@ template <bool GATHER, bool SWIGLU, bool W4, bool CM = false, bool Sectors = fal
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
-                                           size_t row_bytes, int rb, int half) {
+                                           size_t row_bytes, int rb, int half, int64_t w_rows_all) {
     constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
     constexpr int ACodeBytes = W4 ? kACodeBytes4 : kACodeBytes;
     constexpr int AStage = W4 ? kAStage4 : kAStage;
@@ -158,7 +154,17 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    if constexpr (CM) return;   // the weights come through registers (cm_load / cm_store)
+    if constexpr (CM) {
+        static_assert(W4 && !SWIGLU && kThreads == 256 && kBR == 128 && kBK == 128 && kB4Stage >= 8704);
+        if (threadIdx.x < 32) {
+            const int t = threadIdx.x;
+            const int ks = (t >> 1) & 3;
+            const int row_off = (t >> 3) * 32 + (t & 1) * 16;
+            const size_t gbytes = (size_t) w_rows_all * kB4Block;
+            cp_async16(bs + 8192 + 16 * t, w_src + (size_t) (kt * 4 + ks) * gbytes + (size_t) rb * kBR + row_off);
+        }
+        return;   // the codes come through registers (cm_load / cm_store)
+    }
     if constexpr (Sectors) {
         static_assert(W4 && !SWIGLU && !GATHER && !CM);
         static_assert(kThreads == 256 && kBR == 128 && kBK == 128 && kB4Stage >= 8704);
@@ -271,16 +277,17 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
 
     static_assert(NS == 2);
     float acc[MT][4][4] = {};
+    const int64_t w_rows_all = (int64_t) a.row_tiles * kBR;
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
             load_stage<GATHER, SWIGLU, W4, CM, Sectors>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first,
-                                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
+                                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
+                                                        w_rows_all);
         cp_commit();
     }
-    // Column-major weights: stage 0's into its tile now; stage kt + 1's loads are in flight across stage kt's MMAs and
-    // written into the other tile after them (its last reads were before this stage's barrier, the next after the next).
-    const int64_t w_rows_all = (int64_t) a.row_tiles * kBR;
+    // Column-major weights: stage 0's codes into its tile now; stage kt + 1's loads are in flight across stage kt's MMAs
+    // and written into the other tile after them (its last reads were before this stage's barrier, the next after the next).
     [[maybe_unused]] CmRegs cm;
     if constexpr (CM) {
         cm_load(cm, w_src, w_rows_all, 0, rb);
@@ -293,7 +300,8 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
         __syncthreads();
         if (kt + 1 < nkt) {
             load_stage<GATHER, SWIGLU, W4, CM, Sectors>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
-                                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
+                                                        a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half,
+                                                        w_rows_all);
             cp_commit();
             if constexpr (CM) cm_load(cm, w_src, w_rows_all, kt + 1, rb);
         }
@@ -316,7 +324,7 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
                     const int pad = (CM || Sectors) ? 0 : (int) ((b_base_mod16[r] + kt * (W4 ? kB4Row : kBlockBytes)) & 15u);
-                    [[maybe_unused]] const uint8_t* p = bs + sr * (CM ? kB4CmRowStride : (W4 ? kB4RowStride : kBRowStride)) + pad;
+                    [[maybe_unused]] const uint8_t* p = bs + sr * (W4 ? kB4RowStride : kBRowStride) + pad;
                     if constexpr (Sectors) {
                         const uint8_t* scales = bs + 8192 + warp_n * 128 + (sr & 31);
                         bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
@@ -552,11 +560,13 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
         }
     } else if (a.mx_codes) {
         // A warp's 32 columns of a row are one MXFP8 block, spread over the 4 lanes of its group (8 values each):
-        // the block's amax over those lanes, then each lane's codes, and lane 0 of the group the scale (the same
-        // codes and scale as relu2 followed by quantize_tokens).
+        // the block's amax over those lanes, then each lane's codes transposed across the 4-lane group into one
+        // coalesced 8B (uint2) store per lane (matching mx8_dense's RELU2 epilogue bit for bit).
         const float cap = a.relu2_cap;
+        const bool cap16 = (cap == 16.0f);
         const int64_t F = (int64_t) a.row_tiles * kBR;
         const int blk = rb * (kBR / 32) + warp_n;
+        const bool aligned8 = (reinterpret_cast<uintptr_t>(a.mx_codes) & 7u) == 0u;
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
 
@@ -579,11 +589,9 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
                     }
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                if (!row_live) continue;
                 float inv;
                 const uint8_t sb = block_scale(amax, inv);
-                const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
-                uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
+                unsigned pp[4];
 #pragma unroll
                 for (int r = 0; r < 4; ++r)
                     *reinterpret_cast<uint16_t*>(row + r * 8) = code2(v[2 * r] * inv, v[2 * r + 1] * inv);

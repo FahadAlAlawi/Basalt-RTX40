@@ -4,6 +4,7 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include <algorithm>
 #include <sstream>
 #include <algorithm>
 
@@ -24,7 +25,6 @@ uint64_t expert_blob_bytes(int gu, int dt, int n_in, int n_out) {
         n_in % kExl3Had || n_out % kExl3Had || n_in > kExl3MaxN || n_out > kExl3MaxN) return 0;
     return exl3_gateless_blob_bytes(gu, dt, n_in, n_out);
 }
-
 }  // namespace
 
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
