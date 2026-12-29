@@ -927,7 +927,9 @@ class Assembler:
             "total_tokens": prompt + n}
         if done.get("reasoning_wrap_up"):
             self.response["usage"]["output_tokens_details"]["reasoning_wrap_up"] = done["reasoning_wrap_up"]
-        if length or self.cut_call:         # a cut call: incomplete whatever the finish
+        if done.get("timings"):
+            self.response["timings"] = done["timings"]       # llama.cpp's field: the speed its clients show
+        if length or unfinished:
             self.response["status"] = "incomplete"
             if length:
                 self.response["incomplete_details"] = {"reason": "max_output_tokens"}
