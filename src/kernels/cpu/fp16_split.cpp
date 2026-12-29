@@ -3,13 +3,6 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include <cstdlib>
 #if defined(__x86_64__) || defined(_M_X64)
-#ifdef _MSC_VER
-#include <immintrin.h>
-static float scale_to_float(unsigned short x) {
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x)));
-}
-#define _cvtsh_ss scale_to_float
-#endif
 #include <immintrin.h>
 #include <algorithm>
 #include <array>
@@ -21,6 +14,9 @@ static float scale_to_float(unsigned short x) {
 #include "basalt/ggml/ggml_common.h"
 
 namespace basalt::kernels::cpu::fp16 {
+static float scale_to_float(unsigned short x) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(x)));
+}
 void pack(const float* x,void* dest,int n) {
     for (int i=0;i<n;i+=8)
         _mm_storeu_si128((__m128i*)((uint16_t*)dest+i),_mm256_cvtps_ph(_mm256_loadu_ps(x+i),0));
@@ -74,7 +70,7 @@ inline __m128i q3(const uint8_t* p,int j,int k,float& scale) {
     const auto& b=*(const block_q3_K*)p;
     const int i=2*j+k/2;
     const int s=((b.scales[i%8]>>(4*(i/8)))&15)|(((b.scales[8+i%4]>>(2*(i/4)))&3)<<4);
-    scale=_cvtsh_ss(b.d)*(s-32);
+    scale=scale_to_float(b.d)*(s-32);
     const auto q=_mm_loadl_epi64((const __m128i*)(b.qs+32*(j/4)+8*k));
     const auto h=_mm_loadl_epi64((const __m128i*)(b.hmask+8*k));
     const auto lo=_mm_and_si128(_mm_srli_epi16(q,2*(j%4)),_mm_set1_epi8(3));
@@ -114,7 +110,7 @@ inline void dot(const uint8_t* p,const void* const* x,int start,int end,float* v
         const uint8_t* b=p+(i/256)*stride;
         uint16_t v;
         std::memcpy(&v,b,2);
-        const float d=_cvtsh_ss(v);
+        const float d=scale_to_float(v);
         for (int j=0;j<8;++j) {
             if constexpr (T==39) {
                 mx<M>(b,j,x,i+j*32,a);

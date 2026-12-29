@@ -40,6 +40,10 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Experts and placement
 
+- **[Experimental compact TP2](../deepseek41-tp-fp16.md).** With `BASALT_DS41_TP_FP16=1`, supported 1214
+  expert products round activations to fp16 and match the fp32 reduction order across tiers. In the
+  two-card pack test, all 2,457,600 joined output elements matched the CPU bit for bit. This covers
+  individual experts. Weighting and joining partial sums can still differ between prefill and decode.
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
   On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission.
