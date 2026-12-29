@@ -519,7 +519,7 @@ bool Runtime::batch_round() {
                 const double done = split_ms(t0);
                 int sum = 0;
                 for (int r : rows) sum += r;
-                basalt::log::info("basalt deepseek41", "split %d %zu %d %zu stage0 %.3f stage1 %.3f wait %.3f accept %.3f draft_end %.3f",
+                basalt::log::info("basalt batch", "split %d %zu %d %zu stage0 %.3f stage1 %.3f wait %.3f accept %.3f draft_end %.3f",
                                   total_act, avail.size(), sum, dp.ds.size(), stage0, prev->stage1_ms, join-stage0, ready-join, done-ready);
                 return ok;
             }
@@ -878,11 +878,11 @@ bool Runtime::batch_round() {
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (split_timing() && n_act>=4 && !any_reading)
-        basalt::log::info("basalt deepseek41","TP writers %d rows %d emitted %d target_us %lld draft_us %lld total_us %lld",
+        basalt::log::info("basalt batch","TP writers %d rows %d emitted %d target_us %lld draft_us %lld total_us %lld",
                      n_act,round_win_rows,round_tokens,(long long)(round_win_ms*1000),
                      (long long)(round_draft_ms*1000),(long long)(round_ms*1000));
     if (split_timing() && n_act==2 && !any_reading && dcost_on)
-        basalt::log::info("basalt deepseek41","TP verify %d tokens %d target_us %lld draft_us %lld round_us %lld",
+        basalt::log::info("basalt batch","TP verify %d tokens %d target_us %lld draft_us %lld round_us %lld",
                      round_win_rows,round_tokens,(long long)(round_win_ms*1000),(long long)(round_draft_ms*1000),
                      (long long)(round_ms*1000));
     if (bandits) spolicy.observe(round_tokens, round_ms);

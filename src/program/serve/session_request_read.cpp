@@ -252,7 +252,7 @@ Flow SessionRequest::read_to(int64_t to) {
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }
         if (std::getenv("BASALT_DS41_TRACE"))
-            basalt::log::info("basalt deepseek41", "served writers before short admission");
+            basalt::log::info("basalt serve", "served writers before short admission");
     }
     if (first_turn_resumed || first_turn_fresh) {
         mark_first_phase(FirstTokenTiming::Other);
@@ -298,7 +298,7 @@ Flow SessionRequest::read_to(int64_t to) {
             batch_first = true;
             defer_read = at;
             if (rt_.session().prompt_fold_row_picks() && std::getenv("BASALT_DS41_TRACE"))
-                basalt::log::info("basalt deepseek41", "folded %lld prompt rows", (long long) (n - 1 - at));
+                basalt::log::info("basalt serve", "folded %lld prompt rows", (long long) (n - 1 - at));
             fold_p0 = at;
             at = n - 1;
             return Flow::proceed;

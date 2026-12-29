@@ -754,7 +754,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         experts += n;
         slow += ms > .1;
         if (++calls == 512) {
-            basalt::log::info("basalt deepseek41", "gate 512 experts %d over100us %d sum %.3f max %.3f", experts, slow, waited, peak);
+            basalt::log::info("basalt pool", "gate 512 experts %d over100us %d sum %.3f max %.3f", experts, slow, waited, peak);
             calls = experts = slow = 0;
             waited = peak = 0.;
         }
@@ -768,7 +768,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         const auto acquired = gate_t0_;
         batch_held_.store(false, std::memory_order_release);
         batch_gate_.release();
-        if (trace) basalt::log::info("basalt deepseek41", "gate synchronous experts %d held %.3f", n,
+        if (trace) basalt::log::info("basalt pool", "gate synchronous experts %d held %.3f", n,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquired).count());
         return false;
     }
@@ -844,7 +844,7 @@ void ExpertPool::finish_split_multi_native() {
         ready += completed;
         experts += jobs;
         if (++count == 512) {
-            basalt::log::info("basalt deepseek41", "hold 512 experts %d ready %d sum %.3f driver %.3f drain %.3f max %.3f",
+            basalt::log::info("basalt pool", "hold 512 experts %d ready %d sum %.3f driver %.3f drain %.3f max %.3f",
                               experts, ready, held, overlap, drain_ms, peak);
             count = experts = ready = 0;
             held = overlap = drain_ms = peak = 0.;
