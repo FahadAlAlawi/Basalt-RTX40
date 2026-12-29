@@ -91,10 +91,15 @@ struct Result {
     bool token_independent;
 };
 
-Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
+Result run(const Case& c, uint32_t seed, bool bench, const char* name, int large = 0) {
     auto q = dstest::randn((size_t) c.T * 64 * 512, seed, 0.6f);
     auto win = dstest::randn((size_t) c.win_cap * 512, seed + 1, 1.0f);
     auto comp = dstest::randn((size_t) c.n_comp * 512, seed + 2, 1.0f);
+    // Finite half operands, but either a QK dot or a PV tile exceeds 65504.
+    if (large) {
+        std::fill(q.begin(), q.end(), large == 1 ? 512.f : 0.f);
+        std::fill(win.begin(), win.end(), large == 1 ? 512.f : 8192.f);
+    }
     auto sinks = dstest::randn(64, seed + 3, 1.0f);
     const auto wrows = packed(win, true, c.fp16), crows = packed(comp, false, c.fp16);
     std::mt19937 g(seed + 4);
@@ -166,6 +171,11 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
 
 int main() {
     dstest::Verdict v;
+    for (int large : {1, 2}) {
+        const Case c{1, 0, 32, 1, false, {32}, true};
+        const auto r = run(c, 19, false, large == 1 ? "large QK" : "large PV", large);
+        v.expect(std::isfinite(r.max_abs) && r.rms_rel < 5e-4, "finite attention tile");
+    }
     struct Row { const char* name; Case c; };
     std::vector<Row> rows = {
         {"full T1", {1, 512, 130, 3000, true, {128}}},
