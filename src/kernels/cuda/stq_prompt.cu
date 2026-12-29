@@ -31,7 +31,8 @@ void check_cuda(const char* what) {
 #if BASALT_CUDA_CC >= 100
 std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Mxfp8All)};
 #else
-std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Fp16)};
+// No MXFP8 on sm_89: Hybrid is the FP16 path (f16 per-128-K-block partial accum, f32 outer accum) for every matrix.
+std::atomic<int> g_prompt_mode{static_cast<int>(StqPromptMode::Hybrid)};
 #endif
 
 // ---- FP32 RMS norm (same 1024-thread reduction order as glue.cu's ffn_end) -------------------------------------------
@@ -405,6 +406,230 @@ __global__ void __launch_bounds__(32 * kPromptWarps, 2) stq_prompt_gemm_kernel(P
     prompt_gemm_stage<Policy, ACC_F16>(a, blockIdx.x, blockIdx.y, threadIdx.x, bsmem, wsmem);
 }
 
+// 2a variant: 128 rows x 128 tokens/CTA, 8 warps = 4 row bands (32 rows each) x 2 token pairs (64 tokens each).
+// Each weight band is decoded by 2 warps per CTA instead of 4, and one decoded A fragment feeds 8 MMAs
+// (2 token quarters x 4 groups) instead of 4.  Requires strip_rows % 128 == 0.
+template<class Policy, bool ACC_F16>
+__global__ void __launch_bounds__(32 * kPromptWarps, 2) stq_prompt_gemm2a_kernel(PromptGemmArgs a) {
+    alignas(16) __shared__ uint2 bsmem[2][4][128][4];   // 32 KiB
+    alignas(16) __shared__ uint32_t wsmem[2][4][256];   // 8 KiB (4 bands of 32 rows)
+    using LW = typename Policy::LW;
+    const int n = Policy::rate_n(a);
+    const int W = n >> 1;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int warp_n = warp >> 1;   // 0..3: 32-row band within the 128-row CTA tile
+    const int warp_m = warp & 1;    // 0..1: pair of token quarters (2*warp_m, 2*warp_m+1)
+    const int gid = lane >> 2, tig = lane & 3;
+    const LW lw = Policy::make(lane, n);
+
+    const int n_tiles = a.strip_rows / 128;
+    const int m = (int) blockIdx.x / n_tiles;
+    const PairParams pp{a.mult, a.mask0, a.mask1, (m == 0) ? a.cw_mask : a.cw_mask1};
+    const int block_n = (int) blockIdx.x % n_tiles;
+    const int block_m = (int) blockIdx.y;
+    const int kt_n = a.K / 16, nb = a.K / kHad;
+    const int pb_base = (a.row0 >> 5) + 4 * block_n;
+    const uint32_t* wbase = (m == 0 ? a.w0 : a.w1);
+    const int wg = tid / n, wi = tid - wg * n;
+    const bool wa = tid < 4 * n;
+    const uint32_t* pt_wg = wbase + (size_t) (pb_base + wg) * (size_t) kt_n * (size_t) n;
+
+    auto issue_w = [&](int stage, int hidx) {
+        if (wa) {
+            const uint4* src_w = reinterpret_cast<const uint4*>(pt_wg + (size_t) (4 * hidx) * (size_t) n);
+            cp_async_cg_16(reinterpret_cast<uint4*>(wsmem[stage][wg]) + wi, src_w + wi);
+        }
+    };
+    if (nb > 0) issue_w(0, 0);
+    bk::pdl_wait();
+
+    const __half* hi_m = a.hi + (size_t) m * (size_t) a.M * (size_t) a.K;
+    const int load_tok_local = tid >> 1;
+    const int load_half = tid & 1;
+    const int load_tok_global = min(128 * block_m + load_tok_local, a.M - 1);
+    const __half* load_hi_row = hi_m + (size_t) load_tok_global * (size_t) a.K;
+    auto issue_b = [&](int stage, int hidx) {
+        const uint4* src_b = reinterpret_cast<const uint4*>(load_hi_row + (size_t) (64 * hidx)) + load_half;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            uint4* dst_b = reinterpret_cast<uint4*>(bsmem[stage][i][load_tok_local]) + load_half;
+            cp_async_cg_16(dst_b, src_b + 2 * i);
+        }
+    };
+
+    float rh[2][2][4][4] = {};   // [quarter][dh0/dh1][g][4]
+    const int qbase[2] = {32 * (2 * warp_m), 32 * (2 * warp_m + 1)};
+
+    if (nb > 0) {
+        issue_b(0, 0);
+        cp_async_commit();
+        int stage = 0;
+#pragma unroll 1
+        for (int b = 0; b < nb; ++b) {
+            if constexpr (ACC_F16) {
+                uint32_t dh[2][2][4][2] = {};
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half) {
+                    const bool has_next = (half == 0) || (b + 1 < nb);
+                    if (has_next) {
+                        issue_b(stage ^ 1, 2 * b + half + 1);
+                        issue_w(stage ^ 1, 2 * b + half + 1);
+                        cp_async_commit();
+                    }
+                    if (has_next) cp_async_wait<1>();
+                    else cp_async_wait<0>();
+                    __syncthreads();
+                    const uint32_t* wcur = wsmem[stage][warp_n];
+#pragma unroll 1
+                    for (int i = 0; i < 4; ++i) {
+                        uint2 bv[2][4];
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                            for (int g = 0; g < 4; ++g) bv[q][g] = bsmem[stage][i][qbase[q] + 8 * g + gid][tig];
+                        }
+                        const uint32_t* t0 = wcur + i * n;
+                        const uint32_t* t1 = t0 + W;
+                        uint32_t w0[LW::NW], af[4];
+#pragma unroll
+                        for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                        Policy::frag(lw, w0, pp, af);
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                            for (int g = 0; g < 4; ++g) mma16816_f16(dh[q][0][g], af, bv[q][g].x, bv[q][g].y);
+                        }
+#pragma unroll
+                        for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
+                        Policy::frag(lw, w0, pp, af);
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                            for (int g = 0; g < 4; ++g) mma16816_f16(dh[q][1][g], af, bv[q][g].x, bv[q][g].y);
+                        }
+                    }
+                    __syncthreads();
+                    stage ^= 1;
+                }
+                const float* inv_b = a.inv + ((size_t) m * (size_t) nb + (size_t) b) * (size_t) a.M;
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const int c0 = min(128 * block_m + qbase[q] + 8 * g + 2 * tig, a.M - 1);
+                        const int c1 = min(128 * block_m + qbase[q] + 8 * g + 2 * tig + 1, a.M - 1);
+                        const float s0 = __ldg(inv_b + c0);
+                        const float s1 = __ldg(inv_b + c1);
+                        const float2 p0a = __half22float2(*reinterpret_cast<const __half2*>(&dh[q][0][g][0]));
+                        const float2 p0b = __half22float2(*reinterpret_cast<const __half2*>(&dh[q][0][g][1]));
+                        const float2 p1a = __half22float2(*reinterpret_cast<const __half2*>(&dh[q][1][g][0]));
+                        const float2 p1b = __half22float2(*reinterpret_cast<const __half2*>(&dh[q][1][g][1]));
+                        rh[q][0][g][0] = fmaf(p0a.x, s0, rh[q][0][g][0]);
+                        rh[q][0][g][1] = fmaf(p0a.y, s1, rh[q][0][g][1]);
+                        rh[q][0][g][2] = fmaf(p0b.x, s0, rh[q][0][g][2]);
+                        rh[q][0][g][3] = fmaf(p0b.y, s1, rh[q][0][g][3]);
+                        rh[q][1][g][0] = fmaf(p1a.x, s0, rh[q][1][g][0]);
+                        rh[q][1][g][1] = fmaf(p1a.y, s1, rh[q][1][g][1]);
+                        rh[q][1][g][2] = fmaf(p1b.x, s0, rh[q][1][g][2]);
+                        rh[q][1][g][3] = fmaf(p1b.y, s1, rh[q][1][g][3]);
+                    }
+                }
+            } else {
+                float dh[2][2][4][4] = {};
+#pragma unroll 1
+                for (int half = 0; half < 2; ++half) {
+                    const bool has_next = (half == 0) || (b + 1 < nb);
+                    if (has_next) {
+                        issue_b(stage ^ 1, 2 * b + half + 1);
+                        issue_w(stage ^ 1, 2 * b + half + 1);
+                        cp_async_commit();
+                    }
+                    if (has_next) cp_async_wait<1>();
+                    else cp_async_wait<0>();
+                    __syncthreads();
+                    const uint32_t* wcur = wsmem[stage][warp_n];
+#pragma unroll 1
+                    for (int i = 0; i < 4; ++i) {
+                        uint2 bv[2][4];
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                            for (int g = 0; g < 4; ++g) bv[q][g] = bsmem[stage][i][qbase[q] + 8 * g + gid][tig];
+                        }
+                        const uint32_t* t0 = wcur + i * n;
+                        const uint32_t* t1 = t0 + W;
+                        uint32_t w0[LW::NW], af[4];
+#pragma unroll
+                        for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
+                        Policy::frag(lw, w0, pp, af);
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                            for (int g = 0; g < 4; ++g) mma16816(dh[q][0][g], af, bv[q][g].x, bv[q][g].y);
+                        }
+#pragma unroll
+                        for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
+                        Policy::frag(lw, w0, pp, af);
+#pragma unroll
+                        for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                            for (int g = 0; g < 4; ++g) mma16816(dh[q][1][g], af, bv[q][g].x, bv[q][g].y);
+                        }
+                    }
+                    __syncthreads();
+                    stage ^= 1;
+                }
+                const float* inv_b = a.inv + ((size_t) m * (size_t) nb + (size_t) b) * (size_t) a.M;
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const int c0 = min(128 * block_m + qbase[q] + 8 * g + 2 * tig, a.M - 1);
+                        const int c1 = min(128 * block_m + qbase[q] + 8 * g + 2 * tig + 1, a.M - 1);
+                        const float s0 = __ldg(inv_b + c0);
+                        const float s1 = __ldg(inv_b + c1);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float sc = (j & 1) ? s1 : s0;
+                            rh[q][0][g][j] = fmaf(dh[q][0][g][j], sc, rh[q][0][g][j]);
+                            rh[q][1][g][j] = fmaf(dh[q][1][g][j], sc, rh[q][1][g][j]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    bk::pdl_launch_dependents();
+    float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
+    const int r0_0 = 128 * block_n + 32 * warp_n + gid;
+    const int r1_0 = r0_0 + 8;
+    const int r0_1 = r0_0 + 16;
+    const int r1_1 = r0_1 + 8;
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int tb = 128 * block_m + qbase[q];
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const int c0 = tb + 8 * g + 2 * tig;
+            const int c1 = c0 + 1;
+            if (c0 < a.M) {
+                om[(size_t) c0 * (size_t) a.ld_y + r0_0] = rh[q][0][g][0];
+                om[(size_t) c0 * (size_t) a.ld_y + r1_0] = rh[q][0][g][2];
+                om[(size_t) c0 * (size_t) a.ld_y + r0_1] = rh[q][1][g][0];
+                om[(size_t) c0 * (size_t) a.ld_y + r1_1] = rh[q][1][g][2];
+            }
+            if (c1 < a.M) {
+                om[(size_t) c1 * (size_t) a.ld_y + r0_0] = rh[q][0][g][1];
+                om[(size_t) c1 * (size_t) a.ld_y + r1_0] = rh[q][0][g][3];
+                om[(size_t) c1 * (size_t) a.ld_y + r0_1] = rh[q][1][g][1];
+                om[(size_t) c1 * (size_t) a.ld_y + r1_1] = rh[q][1][g][3];
+            }
+        }
+    }
+}
+
+
 // ---- Stage 3: in-place output Hadamard-128 * svh, and stripped SwiGLU + fused down input transform -------------------
 
 __global__ void __launch_bounds__(kHad) stq_prompt_out_inplace_kernel(float* y, const uint16_t* svh, int64_t ld_y) {
@@ -455,8 +680,25 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
 
 template<bool ACC_F16>
 void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
-    const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 127) / 128));
     const dim3 blk(32 * kPromptWarps);
+    // 2a kernel: 128-row CTA tiles, one decode feeds 8 MMAs. Same arithmetic order as the 64-row kernel
+    // (bit-identical output per row); requires the call's strip_rows to be a multiple of 128.
+    if (a.strip_rows % 128 == 0) {
+        const dim3 grd2((unsigned) (a.n_mat * (a.strip_rows / 128)), (unsigned) ((a.M + 127) / 128));
+        switch (a.n) {
+            case 40: bk::launch_pdl(stq_prompt_gemm2a_kernel<StaticPromptPolicy<40>, ACC_F16>, grd2, blk, 0, st, a); break;
+            case 48: bk::launch_pdl(stq_prompt_gemm2a_kernel<StaticPromptPolicy<48>, ACC_F16>, grd2, blk, 0, st, a); break;
+            case 56: bk::launch_pdl(stq_prompt_gemm2a_kernel<StaticPromptPolicy<56>, ACC_F16>, grd2, blk, 0, st, a); break;
+            case 64: bk::launch_pdl(stq_prompt_gemm2a_kernel<StaticPromptPolicy<64>, ACC_F16>, grd2, blk, 0, st, a); break;
+            default:
+                if (a.n <= 42) bk::launch_pdl(stq_prompt_gemm2a_kernel<DynPromptPolicy<1>, ACC_F16>, grd2, blk, 0, st, a);
+                else bk::launch_pdl(stq_prompt_gemm2a_kernel<DynPromptPolicy<2>, ACC_F16>, grd2, blk, 0, st, a);
+                break;
+        }
+        check_cuda("stq_prompt_gemm2a");
+        return;
+    }
+    const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 127) / 128));
     switch (a.n) {
         case 40: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<40>, ACC_F16>, grd, blk, 0, st, a); break;
         case 48: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<48>, ACC_F16>, grd, blk, 0, st, a); break;
@@ -497,7 +739,11 @@ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, co
 void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
                             const float* norm_w, float eps, int M, float* y_f32, uint16_t* act_h,
                             const uint16_t* down_suh, __half* down_hi, float* down_inv,
-                            const StqPromptScratch& sc, cudaStream_t st) {
+                            const StqPromptScratch& sc, cudaStream_t st, bool acc_f16) {
+    const auto launch = [&](const PromptGemmArgs& ga) {
+        if (acc_f16) launch_prompt_gemm_t<true>(ga, st);
+        else launch_prompt_gemm_t<false>(ga, st);
+    };
     __half* hi_in = reinterpret_cast<__half*>(sc.hi_in);
     if (norm_w) {
         bk::launch_pdl(stq_prompt_norm_fp16_in_kernel, dim3((unsigned) M), dim3(kNormThreads), 0, st,
@@ -515,13 +761,11 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
         float* ug = sc.u_gu;
         float* uu = sc.u_gu + (size_t) M * (size_t) strip;
         if (gate.rate_n == up.rate_n) {
-            launch_prompt_gemm_t<false>(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip), st);
+            launch(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip));
         } else {
-            launch_prompt_gemm_t<false>(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip), st);
-            launch_prompt_gemm_t<false>(make_prompt_args(up, nullptr, hi_in + (size_t) M * (size_t) gate.K,
-                                                         sc.inv_in + (size_t) M * (size_t) (gate.K / kHad), uu, strip, M,
-                                                         f0, strip),
-                                        st);
+            launch(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip));
+            launch(make_prompt_args(up, nullptr, hi_in + (size_t) M * (size_t) gate.K,
+                                    sc.inv_in + (size_t) M * (size_t) (gate.K / kHad), uu, strip, M, f0, strip));
         }
         bk::launch_pdl(stq_prompt_swiglu_strip_kernel, dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad), 0,
                        st, ug, uu, gate.svh, up.svh, f0, strip, F, M, y_f32, act_h, down_suh, down_hi, down_inv);
@@ -581,13 +825,14 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
     if (gate.rows != up.rows || gate.K != up.K || gate.K > sc.max_e)
         throw std::invalid_argument("stq_prompt_swiglu: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool acc_f16 = stq_prompt_mode() != StqPromptMode::Fp16;
 #if BASALT_CUDA_CC >= 100
-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+    if (acc_f16) {
         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
         return;
     }
 #endif
-    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st);
+    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, y_f32, act_h, nullptr, nullptr, nullptr, sc, st, acc_f16);
 }
 
 void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
@@ -599,15 +844,19 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
         throw std::invalid_argument("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool acc_f16 = stq_prompt_mode() != StqPromptMode::Fp16;
 #if BASALT_CUDA_CC >= 100
-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+    if (acc_f16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
         return;
     }
 #endif
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
-    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
+    run_swiglu_strips_fp16(gate, up, x, x_bf16, nullptr, 0.f, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
+                           acc_f16);
+    const PromptGemmArgs dargs = make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows);
+    if (acc_f16) launch_prompt_gemm_t<true>(dargs, st);
+    else launch_prompt_gemm_t<false>(dargs, st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
     check_cuda("stq_prompt_down_out");
@@ -624,15 +873,19 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
         gate.K > kNormHeld * kNormThreads)
         throw std::invalid_argument("stq_prompt_norm_mlp: shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool acc_f16 = stq_prompt_mode() != StqPromptMode::Fp16;
 #if BASALT_CUDA_CC >= 100
-    if (stq_prompt_mode() != StqPromptMode::Fp16) {
+    if (acc_f16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);
         return;
     }
 #endif
     __half* hi_down = reinterpret_cast<__half*>(sc.hi_down);
-    run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st);
-    launch_prompt_gemm_t<false>(make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows), st);
+    run_swiglu_strips_fp16(gate, up, x, false, norm_w, eps, M, nullptr, nullptr, down.suh, hi_down, sc.inv_down, sc, st,
+                           acc_f16);
+    const PromptGemmArgs dargs = make_prompt_args(down, nullptr, hi_down, sc.inv_down, y, ld_y, M, 0, (int) down.rows);
+    if (acc_f16) launch_prompt_gemm_t<true>(dargs, st);
+    else launch_prompt_gemm_t<false>(dargs, st);
     bk::launch_pdl(stq_prompt_out_inplace_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) M), dim3(kHad), 0, st,
                    y, down.svh, ld_y);
     check_cuda("stq_prompt_norm_down_out");
