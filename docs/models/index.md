@@ -10,6 +10,10 @@ of the packs published at `pack` (one per quantization, smallest first), and has
 defaults for programs that write a config: `kv` is the `--kv` values to try in order, and `context` the `--max-context` the guide's
 setups use (never above `maxContext`; a card that holds less takes less). What each model supports:
 
+[Hy4.1-flash](hy41-flash.md) packs (the same `hy4flash` engine, a DFly2.1 drafter) load too;
+its drafting is experimental in this fork until the verify path's row equality is ported
+([status](hy41-flash.md#status)).
+
 |  | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.6-35B-A3B | Hy4-flash | Inkling 2 Mini | ERNIE-5.5-Flash | Gemma 4 | GLM-5.3-Flash | Mistral 5 Nano | Muse Glimmer 1.5 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Architecture id | `qwen4exp` | `deepseek41` | `qwen35` | `qwen4exp` | `qwen35moe` | `hy4flash` | `inkling2` | `ernie55` | `gemma4` | `glm5next` | `mistral5` | `museglimmer` |

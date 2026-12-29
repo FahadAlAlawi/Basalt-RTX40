@@ -112,6 +112,26 @@ class DflyAttachTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             dfly_attach.add_dfly(self.args())
         self.assertFalse((self.t / "undo").exists())
+    def test_dfly21_record_and_mismatch(self):
+        cfg = {"text_config": {"dfly_num_hidden_layers": 5, "dfly_mask_token_id": 7,
+                               "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+                               "dfly_target_index_layer": [25, 29, 33, 37, 41],
+                               "dfly_mtp_fusion": "fuse012", "dfly_enable_logit_correction": True,
+                               "dfly_sample_from_anchor": True, "dfly_has_own_lm_head": False,
+                               "dfly_block_size": 8, "dfly_logit_correction_num_slots": 7,
+                               "dfly_logit_correction_rank": 128,
+                               "dfly_logit_correction_intermediate_size": 3072,
+                               "hidden_size": 3072, "vocab_size": 120832,
+                               "dfly_attn_causal": True, "dfly_enable_ihc": False}}
+        names = [dfly_attach.PREFIX + n for n in sorted(dfly_attach.wanted(5, logit=True))]
+        write_safetensors(self.st, names)
+        # logit-specific shapes are checked separately, so patch them to the real ones
+        with self.assertRaisesRegex(SystemExit, "DFly2.1 expects"):
+            dfly_attach.dfly_record(self.st, cfg)
+        # a DFly2 config against a DFly2.1 shard is named, not just missing
+        with self.assertRaisesRegex(SystemExit, "DFly2 config but logit_correction"):
+            dfly_attach.dfly_record(self.st, CONFIG)
+
 
 
 if __name__ == "__main__":

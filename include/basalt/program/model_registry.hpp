@@ -41,6 +41,8 @@ struct ModelShape {
     int64_t layers, width, experts;
     const char* community_kv;   ///< the KV format a community row passes when the model takes no int8; empty: int8
     const char* alt_arch;       ///< a second general.architecture the same pack family carries, or nullptr
+    const char* config_key = nullptr;  ///< Additional dimension in hf_config. Put specific rows before fallbacks.
+    int64_t config_value = 0;
 };
 
 /// Sets the models the registry knows (the array must outlive the program); a second call replaces the first.

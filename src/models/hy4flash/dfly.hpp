@@ -10,6 +10,10 @@
 // cache and no indexer: a rejected block leaves nothing behind. Drafts are greedy; the target's own pick decides every row,
 // so a draft only changes the speed.
 //
+// DFly2.1 uses n rows for n predictions starting at the anchor. The same projection is gated into rows 0, 1 and 2.
+// Instead of adding a hidden residual, it scales a rank-128 correction by slot, projects it onto the vocabulary and
+// adds it to the target head's logits before argmax. Confidence reads the hidden row concatenated with the scaled vector.
+//
 // The forward. A block is the anchor `a` at position `pos` and n (1..5) mask tokens, rows at pos .. pos + n; `s` = pos - 1 is
 // the source row, the target row whose output chose `a`; e() is the target's token embedding.
 //   1. Gated Fusion, row 0 only: x0 = e(a) + gate * eh_proj(enorm(e(a)) :: hnorm(h_s)), h_s the target's last-layer hidden
@@ -41,6 +45,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/program/options.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -55,6 +60,7 @@ struct Pack;
 
 constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
 constexpr int kDflyDrafts = kDflyBlock - 1;
+constexpr int kDflyMaxDrafts = 7;   ///< DFly2.1 predicts from the anchor and six mask rows
 constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
@@ -63,6 +69,17 @@ constexpr int kDflyMaxLayers = 8;
 struct DflyDims {
     int layers = 0, E = 0, q_lora = 0, heads = 0, ffn = 0, hc_ffn = 0;
     int vocab = 0, mask_id = 0;
+    int lc_rank = 0;   ///< zero for DFly2 hidden correction
+    int max_drafts() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
+    int draft_count(int requested, int64_t pos, int64_t ctx) const {
+        // Verification needs one row for the anchor, even when DFly2.1 predicts from that row.
+        if (requested <= 0 || pos < 0 || pos >= ctx) return 0;
+        return (int) std::min<int64_t>(std::min(requested, max_drafts()), ctx - pos - 1);
+    }
+    int query_rows(int n) const { return lc_rank ? n : n + 1; }
+    int fusion_rows() const { return lc_rank ? 3 : 1; }
+    int mask_rows() const { return query_rows(max_drafts()) - fusion_rows(); }
+    std::string correction_prefix() const { return lc_rank ? "logit_correction." : "hidden_correction."; }
     int topk = 2048;                  ///< the target's selection width (dfly_target_index_topk)
     float rms_eps = 1e-5f, rope_base = 1e7f;
     std::vector<int> kv_layers;       ///< the target layer whose cache each draft layer reads
@@ -123,6 +140,8 @@ public:
     DflyDims dims;
     std::vector<DflyLayer> layer;
     const void *eh_proj = nullptr, *hc_gate = nullptr, *hc_up = nullptr, *hc_down = nullptr;   // Q8_0
+    const void* lc_out = nullptr;
+    const float *slot_scale = nullptr, *gate1 = nullptr, *gate2 = nullptr;
     const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,
                 *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
     const void* head_q8 = nullptr;   ///< the target's Q8_0 head (the model's tensor): the drafts read it as the target does
@@ -210,7 +229,7 @@ public:
     /// head runs: false ends the block before draft j.
     bool finish(int32_t* ids, float* conf, int& made, void* stream, std::string& err,
                 const std::function<void(int, int32_t)>& on_row = nullptr,
-                const std::function<bool(const float*, int)>& need = nullptr);
+                const std::function<bool(const float*, int)>& need = nullptr, bool sampled_chance = false);
     /// The block's outputs after the final norm, `rows` rows of E floats, to the host (for the tests against a reference).
     void copy_block(float* host, int rows, void* stream) const;
 
@@ -248,7 +267,7 @@ public:
     /// as DflyRunner::begin.
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, const std::vector<uint8_t*>& cache, void* stream,
                               int64_t rope_pos = -1);
-    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream, const model::ModelSession::DraftNeed& need);
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream, const model::ModelSession::DraftNeed& need, bool sampled_chance = false);
     /// Called in the heads with each draft row's token as it is known (DflyRunner::finish's on_row).
     void on_row(std::function<void(int, int32_t)> f) { on_row_ = std::move(f); }
 
@@ -272,6 +291,9 @@ private:
 bool dfly_draft_loop(int n, int32_t anchor,
                      const std::function<bool(int j, int32_t previous, int32_t& token, float& conf, bool& go)>& step,
                      int32_t* ids, float* conf, int& made);
+
+/// Estimate sampled acceptance from the confidence head and the top token's probability. Affects window size only.
+float dfly_sampled_chance(float confidence, float top_prob);
 
 /// With the pack's `dfly` section present --spec defaults to the whole block (6), else 0; a --spec of 2 or more without a
 /// drafter or an oracle file is dropped with a warning.

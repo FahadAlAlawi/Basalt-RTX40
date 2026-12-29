@@ -15,6 +15,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "models/hy4flash/dfly.hpp"   // DFLY HOOK
+#include "basalt/models/hy4flash/kernels.hpp"
 #include "models/hy4flash/pack.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
@@ -41,7 +42,6 @@ struct DevTensor {
 
 /// The most second cards whose expert tiers a start uses (gpu-mode peer takes no more cards than the main card and these).
 constexpr int kMaxSecondCards = 3;
-constexpr int kMaxWindow = 8;   // rows of a session's own decode window, and of a product's tile
 /// What a card's KV pool leaves beside the reserve: the kernel modules and graphs still to load (512 MiB) and a prompt
 /// chunk's buffers (1 GiB).
 constexpr uint64_t kPoolKeep = (512ull << 20) + (1ull << 30);
