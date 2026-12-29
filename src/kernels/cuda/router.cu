@@ -325,11 +325,12 @@ __device__ __forceinline__ float score(float x, int gate) {
 }
 
 // Shared memory of one token's selection.
+template <typename Rank>
 struct SelectScratch {
-    float wmax[kMaxExpert / 32];   // each warp's largest biased score
-    float lb[kMaxExpert];          // the candidates' biased scores and experts, in no particular order
+    Rank wmax[kMaxExpert / 32];   // each warp's largest biased score
+    Rank lb[kMaxExpert];          // the candidates' biased scores and experts, in no particular order
     int le[kMaxExpert];
-    float thr;
+    Rank thr;
     int n;
     float sel[16];
 };
@@ -339,10 +340,10 @@ struct SelectScratch {
 // k-th score from below (k distinct experts reach it), so only experts at or above it can rank below k, and they are
 // ranked among themselves.
 // kPrior (--route-prior): the experts `held` holds gain `prior` on the score the rank is taken from; their weights stay s.
-template <bool kPrior, bool kSigmoid10 = false>
+template <bool kPrior, bool kSigmoid10 = false, typename Rank = float>
 __device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                    SelectScratch& sh, const ResidentTabs& held, float prior) {
+                                    SelectScratch<Rank>& sh, const ResidentTabs& held, float prior) {
     if constexpr (kSigmoid10) {
         n_expert = 512;
         k = 10;
@@ -351,23 +352,24 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     // the block is whole warps (blockDim.x = n_expert rounded up to 32); the threads past n_expert are padding that scores
     // -inf, is never read from the logits or the bias, and ranks behind every real expert
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = kSigmoid10 ? 16 : (blockDim.x >> 5);
-    float s = 0.f, b = -INFINITY;
+    float s = 0.f;
+    Rank b = -INFINITY;
     if (kSigmoid10 || e < n_expert) {
         s = score(logits[e], gate);
-        b = bias ? s + bias[e] : s;
+        b = bias ? Rank(s) + Rank(bias[e]) : Rank(s);
         if (kPrior && held.held(e)) b += prior;
         if (isnan(b)) { b = -INFINITY; s = 0.f; }
     }
-    float m = b;
+    Rank m = b;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    for (int o = 16; o; o >>= 1) m = fmax(m, __shfl_xor_sync(0xffffffffu, m, o));
     if (lane == 0) sh.wmax[warp] = m;
     if (e == 0) sh.n = 0;
     __syncthreads();
     // Every lane still has its warp maximum. Rank it against all other warps in one vote.
     static_assert(kMaxExpert / 32 <= 32);
     if (nw >= k) {
-        const float v = lane < nw ? sh.wmax[lane] : -INFINITY;
+        const Rank v = lane < nw ? sh.wmax[lane] : -INFINITY;
         const unsigned ahead = __ballot_sync(0xffffffffu, v > m || (v == m && lane < warp));
         if (lane == 0 && __popc(ahead) == k - 1) sh.thr = m;
     }
@@ -474,7 +476,7 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
     const int b = blockIdx.x;
     if (b < nt) {
         pdl_wait();
-        __shared__ SelectScratch sh;
+        __shared__ SelectScratch<float> sh;
         router_select_token<false, true>(logits + b * 512, bias, 512, 10, scale, (int) RouterGate::Sigmoid, ids + b * 10,
                                          weights + b * 10, sh, ResidentTabs{}, 0.f);
         return;
@@ -528,15 +530,15 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
     }
 }
 
-template <bool kPrior, bool kSigmoid10 = false>
+template <bool kPrior, bool kSigmoid10 = false, typename Rank = float>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
                                      ResidentTabs held, float prior) {
     pdl_wait();
     pdl_launch_dependents();
-    __shared__ SelectScratch sh;
+    __shared__ SelectScratch<Rank> sh;
     const int t = blockIdx.x;
-    router_select_token<kPrior, kSigmoid10>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate,
+    router_select_token<kPrior, kSigmoid10, Rank>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate,
                                             ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior);
 }
 
@@ -965,7 +967,17 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         throw std::invalid_argument("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
-    if (a.prior > 0.0f && a.held.n > 0)
+    // A rounded score + bias tie can change the last expert. Only the
+    // comparison key (including a resident prior) needs the extra bits.
+    if (a.n_expert == 384 && a.gate == RouterGate::SqrtSoftplus) {
+        const bool held = a.prior > 0.f && a.held.n > 0;
+        if (held)
+            launch_pdl(router_select_kernel<true, false, double>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias,
+                       a.n_expert, a.k, a.weight_scale, (int) a.gate, ids, weights, a.held, a.prior);
+        else
+            launch_pdl(router_select_kernel<false, false, double>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias,
+                       a.n_expert, a.k, a.weight_scale, (int) a.gate, ids, weights, a.held, 0.f);
+    } else if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);
     else if (a.n_expert == 512 && a.k == 10 && a.gate == RouterGate::Sigmoid)

@@ -167,6 +167,22 @@ int main(int argc, char** argv) {
         v.expect(reg_same, "xreg regime/tail differs from single-token kernel");
     }
 
+    // Equal raw scores near 0.83. The extra bias is less than half an
+    // FP32 ulp there. Put all six winners in different warps so the
+    // threshold has to retain the distinction too. Exact ties use ids.
+    {
+        std::vector<float> logits(NE, 0.f), offset(NE, -1.f);
+        for (int i = 0; i < K - 1; ++i) offset[32 * i] = 1.f;
+        offset[160] = 0.f;
+        offset[192] = offset[224] = 1e-8f;
+        Dev<float> x(logits), b(offset), weights(K);
+        Dev<int32_t> ids(K);
+        router_select(x.p, b.p, 1, a, ids.p, weights.p, nullptr);
+        v.expect(ids.down() == std::vector<int32_t>({0, 32, 64, 96, 128, 192}), "false tie at the sixth expert");
+        for (float w : weights.down())
+            v.expect(std::abs(w - a.weight_scale / K) < 1e-6f, "selection bias leaked into weights");
+    }
+
     // ---- tie order: experts 77 and 201 are identical; a token that selects either selects 77 first
     {
         std::vector<float> xs(x_h.begin(), x_h.begin() + ND);
