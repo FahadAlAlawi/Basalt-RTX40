@@ -179,6 +179,7 @@ void coalescing(const TestFile& f) {
 void host_spans(const TestFile& f) {
     constexpr uint64_t kBytes = (18ull << 20) + 77;
     std::vector<uint8_t> planned(2 * kBytes, (uint8_t) 0xEE), other(kBytes + 1, (uint8_t) 0xEE);
+    for (const bool in_order : {false, true})   // the in-order read path waits for a span's backing too
     for (uint8_t* second : {planned.data() + kBytes, other.data(), (uint8_t*) nullptr}) {
         std::shared_ptr<HostSpan> spans[2];
         LoadPlan plan;
@@ -200,6 +201,7 @@ void host_spans(const TestFile& f) {
             }
         });
         Loader loader(4);
+        if (in_order) loader.set_in_order_bytes(0);
         std::string err;
         const bool ok = loader.run(plan, err);
         backing.join();
