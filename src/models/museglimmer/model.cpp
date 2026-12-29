@@ -633,20 +633,45 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                     return false;
                 if (!res) spill_host_bytes_ += weight_bytes_ - before;
             } else if (make_layer_slab(pack_, l, slab)) {
-                uint8_t* dbase = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
-                if (!dbase) {
-                    err = "out of device memory loading layer " + std::to_string(l);
-                    return false;
+                // Past the resident count a layer streams: its bytes land in pinned RAM (spill_host_), the staging slab
+                // (spill_stage_) holds the one that is running, and stage_layer copies it there before the layer runs.
+                // Only an all-NVFP4 layer has a streamed form (mat_streamed); an STQ layer stays on its card.
+                bool streamed = false;
+                if (l >= resident_) {
+                    streamed = true;
+                    for (const char* s : {"attn_qgkv.weight", "attn_output.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"}) {
+                        const TensorRef* t = pack_.find(b + s);
+                        if (!t || t->type != kTypeNvfp4Planes) { streamed = false; break; }
+                    }
                 }
-                auto into = [&](const char* k, int64_t r, int64_t c, uint64_t off, uint64_t end, Mat& m, StqMat& s) {
-                    return proj_mat_into_dev(b + k, r, c, layer_reads, layer_file, dbase + off, end - off, m, s, err);
-                };
-                if (!into("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, slab.off_o, w.qgkv, w.stq_qgkv) ||
-                    !into("attn_output", E, qd, slab.off_o, slab.off_gate, w.o, w.stq_o) ||
-                    !into("ffn_gate", g.n_ff, E, slab.off_gate, slab.off_up, w.gate, w.stq_gate) ||
-                    !into("ffn_up", g.n_ff, E, slab.off_up, slab.off_down, w.up, w.stq_up) ||
-                    !into("ffn_down", E, g.n_ff, slab.off_down, slab.slab_bytes, w.down, w.stq_down))
-                    return false;
+                if (streamed) {
+                    uint8_t* hbase = spill_host_ + (size_t) (l - resident_) * slab.slab_bytes;
+                    auto into_streamed = [&](const char* k, int64_t r, int64_t c, uint64_t off, Mat& m) {
+                        return mat_streamed(b + k, r, c, layer_reads, layer_file, hbase + off, spill_stage_ + off, m, err);
+                    };
+                    if (!into_streamed("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, w.qgkv) ||
+                        !into_streamed("attn_output", E, qd, slab.off_o, w.o) ||
+                        !into_streamed("ffn_gate", g.n_ff, E, slab.off_gate, w.gate) ||
+                        !into_streamed("ffn_up", g.n_ff, E, slab.off_up, w.up) ||
+                        !into_streamed("ffn_down", E, g.n_ff, slab.off_down, w.down))
+                        return false;
+                    spill_host_bytes_ += weight_bytes_ - before;
+                } else {
+                    uint8_t* dbase = static_cast<uint8_t*>(device_buf(slab.slab_bytes));
+                    if (!dbase) {
+                        err = "out of device memory loading layer " + std::to_string(l);
+                        return false;
+                    }
+                    auto into = [&](const char* k, int64_t r, int64_t c, uint64_t off, uint64_t end, Mat& m, StqMat& s) {
+                        return proj_mat_into_dev(b + k, r, c, layer_reads, layer_file, dbase + off, end - off, m, s, err);
+                    };
+                    if (!into("attn_qgkv", 2 * qd + 2 * kd, E, slab.off_qgkv, slab.off_o, w.qgkv, w.stq_qgkv) ||
+                        !into("attn_output", E, qd, slab.off_o, slab.off_gate, w.o, w.stq_o) ||
+                        !into("ffn_gate", g.n_ff, E, slab.off_gate, slab.off_up, w.gate, w.stq_gate) ||
+                        !into("ffn_up", g.n_ff, E, slab.off_up, slab.off_down, w.up, w.stq_up) ||
+                        !into("ffn_down", E, g.n_ff, slab.off_down, slab.slab_bytes, w.down, w.stq_down))
+                        return false;
+                }
             } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, layer_reads, layer_file, w.qgkv, w.stq_qgkv, err) ||
                 !proj_mat(b + "attn_output", E, qd, layer_reads, layer_file, w.o, w.stq_o, err) ||
                 !proj_mat(b + "ffn_gate", g.n_ff, E, layer_reads, layer_file, w.gate, w.stq_gate, err) ||
