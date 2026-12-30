@@ -110,6 +110,77 @@ __device__ __forceinline__ void unpack(const void* ptr,int b,float* w,int lane) 
     }
 }
 
+// Preserve the 32 original accumulators and their reduction order. Q3_K
+// already packs one lane's column into two bytes. MXFP4 pairs the two halves
+// of the warp in a byte. Neither format needs a shared-memory transpose.
+template<int Type>
+__device__ __forceinline__ void direct(const void* ptr,int b,float (&v)[8],int lane) {
+    if constexpr (Type==11) {
+        const auto& x=static_cast<const block_q3_K*>(ptr)[b];
+        const float d=float(x.d);
+        const unsigned h=x.hmask[lane], a=x.qs[lane], c=x.qs[lane+32];
+        const auto* scales=x.scales+(lane>>4);
+        const unsigned s0=scales[0],s1=scales[2],s2=scales[4],s3=scales[6];
+        const unsigned h0=scales[8],h1=scales[10];
+#pragma unroll
+        for (int j=0;j<8;++j) {
+            const unsigned lo=j%4<2?(j%2?s1:s0):(j%2?s3:s2);
+            const int scale=int(((lo>>(j/4*4))&15)|((((j%2?h1:h0)>>(j/2*2))&3)<<4))-32;
+            const int q=int(((j<4?a:c)>>(j%4*2))&3)-((h>>j&1)?0:4);
+            v[j]=(d*float(scale))*float(q);
+        }
+    } else {
+        static_assert(Type==39);
+        const auto* x=static_cast<const block_mxfp4*>(ptr)+8*b;
+#pragma unroll
+        for (int j=0;j<8;++j) {
+            const unsigned c=x[j].qs[lane&15]>>((lane>>4)*4);
+            const int u=__byte_perm(0x03020100,0x0c080604,c&7)&255;
+            v[j]=mxfp4_scale(x[j].e)*float(c&8?-u:u);
+        }
+    }
+}
+
+template<int Type,bool Down,int M>
+__device__ __forceinline__ void fast_dot(const void* row,const half* x,int width,const int* indices,
+                                         int first,int end,float* y,int stride) {
+    const int lane=threadIdx.x&31;
+    int src[M];
+    float sum[M]{};
+#pragma unroll
+    for (int m=0;m<M;++m) {
+        const int j=M==4?min(first+m,end-1):first+m;
+        src[m]=(Down?j:indices[j])*width+lane;
+    }
+    for (int b=0;b<width/256;++b) {
+        float v[8];
+        direct<Type>(row,b,v,lane);
+#pragma unroll
+        for (int j=0;j<8;++j)
+#pragma unroll
+            for (int m=0;m<M;++m)
+                sum[m]=__fmaf_rn(v[j],__half2float(x[src[m]+b*256+j*32]),sum[m]);
+    }
+#pragma unroll
+    for (int d=16;d;d/=2)
+#pragma unroll
+        for (int m=0;m<M;++m) sum[m]=__fadd_rn(sum[m],__shfl_down_sync(0xffffffff,sum[m],d));
+    if (!lane)
+#pragma unroll
+        for (int m=0;m<M;++m)
+            if (M!=4 || first+m<end) y[(Down?indices[first+m]:first+m)*stride]=sum[m];
+}
+template<int Type,bool Down>
+__global__ void __launch_bounds__(128) fast_product(const unsigned long long* blobs,const int* start,
+              const int* indices,const half* x,int width,size_t offset,size_t pitch,float* y,int stride) {
+    const int expert=blockIdx.y,r=blockIdx.x*4+(threadIdx.x>>5);
+    const auto* row=(const uint8_t*)blobs[expert]+offset+r*pitch;
+    int i=start[expert],end=start[expert+1];
+    for (;i+2<end;i+=4) fast_dot<Type,Down,4>(row,x,width,indices,i,end,y+r,stride);
+    if (i+2==end) fast_dot<Type,Down,2>(row,x,width,indices,i,end,y+r,stride);
+    if (i+1==end) fast_dot<Type,Down,1>(row,x,width,indices,i,end,y+r,stride);
+}
+
 // One warp per output row. Reuse each group of 256 reconstructed weights
 // across tokens of the same expert. Do not round the weights to half.
 template<int Type,bool Down,int M>
@@ -168,115 +239,21 @@ void fp16_group(const kernels::NativeExpertLayout& l,float cap,const unsigned lo
     const int f=l.n_ff,n=entries*f;
     const auto st=static_cast<cudaStream_t>(stream);
 #define G(T) case T: product<T,false><<<dim3(2*f/4,groups),128,0,st>>>(blobs,starts,tok,(const half*)input,5120,0,l.gu_row,gu,2*f); break
+#define DIRECT(T) case T: fast_product<T,false><<<dim3(2*f/4,groups),128,0,st>>>(blobs,starts,tok,(const half*)input,5120,0,l.gu_row,gu,2*f); break
     switch (l.gu_type) {
-        G(11); G(16); G(17); G(18); G(22);
+        DIRECT(11); G(16); G(17); G(18); G(22);
         default: std::abort();
     }
 #undef G
+#undef DIRECT
     half_hidden<<<(n+255)/256,256,0,st>>>(gu,(half*)mid,n,f,cap);
 #define D(T) case T: product<T,true><<<dim3(5120/4,groups),128,0,st>>>(blobs,starts,dst,(const half*)mid,f,l.down_off,l.d_row,out,5120); break
+#define DIRECT(T) case T: fast_product<T,true><<<dim3(5120/4,groups),128,0,st>>>(blobs,starts,dst,(const half*)mid,f,l.down_off,l.d_row,out,5120); break
     switch (l.d_type) {
-        D(11); D(21); D(39);
+        DIRECT(11); D(21); DIRECT(39);
         default: std::abort();
     }
 #undef D
-}
-}
-// A CTA expands 16 output rows and reuses them across up to 32 prompt entries.
-// Eight warps produce four entries each, preserving the narrow product's dot order.
-namespace basalt::models::deepseek41 {
-namespace {
-template<int Type,bool Down>
-__global__ void __launch_bounds__(256) prompt_tile(const unsigned long long* blobs,const int* start,
-        const int* indices,const half* x,int width,size_t offset,size_t pitch,float* y,int stride,int groups) {
-    constexpr int R=16,M=4,N=M*8;
-    const int lane=threadIdx.x&31,warp=threadIdx.x/32;
-    // A prompt plan holds at most 32 experts, including empty lent slots.
-    // Prefix-scan the tile counts. Each CTA gets one 16 x 32 output tile.
-    const int lo=lane<groups?start[lane]:0;
-    const int hi=lane<groups?start[lane+1]:0;
-    int end=(hi-lo+N-1)/N;
-#pragma unroll
-    for (int d=1;d<32;d*=2) {
-        const int prev=__shfl_up_sync(0xffffffff,end,d);
-        if (lane>=d) end+=prev;
-    }
-    const int t=blockIdx.y;
-    const int expert=__popc(__ballot_sync(0xffffffff,end<=t));
-    if (expert>=groups) return;
-    const int last=__shfl_sync(0xffffffff,hi,expert);
-    const int begin=__shfl_sync(0xffffffff,lo,expert);
-    const int prior=__shfl_sync(0xffffffff,end,(expert+31)&31);
-    const int first=begin+N*(t-(expert?prior:0))+warp*M;
-    const int row=blockIdx.x*R;
-    const auto* weights=(const uint8_t*)blobs[expert]+offset+(row+warp)*pitch;
-    int src[M],dst[M];
-#pragma unroll
-    for (int m=0;m<M;++m) {
-        const int j=min(first+m,last-1);
-        src[m]=(Down?j:indices[j])*width+lane;
-        dst[m]=(Down?indices[j]:j)*stride+row;
-    }
-    __shared__ float w[R][8*33];
-    float sum[M][R]{};
-    for (int b=0;b<width/256;++b) {
-        unpack<Type>(weights,b,w[warp],lane);
-        unpack<Type>(weights+8*pitch,b,w[warp+8],lane);
-        __syncthreads();
-        // Even the warps past `last` must decode their assigned weight rows
-        // and reach both barriers. Only their products can be skipped.
-        if (first<last) {
-#pragma unroll
-            for (int k=0;k<8;++k) {
-                float act[M];
-#pragma unroll
-                for (int m=0;m<M;++m) act[m]=__half2float(x[src[m]+256*b+32*k]);
-#pragma unroll
-                for (int r=0;r<R;++r) {
-                    const float v=w[r][k*33+lane];
-#pragma unroll
-                    for (int m=0;m<M;++m) sum[m][r]=__fmaf_rn(v,act[m],sum[m][r]);
-                }
-            }
-        }
-        __syncthreads();
-    }
-#pragma unroll
-    for (int m=0;m<M;++m) if (first+m<last) {
-#pragma unroll
-        for (int d=16;d;d/=2)
-#pragma unroll
-            for (int r=0;r<R;++r)
-                sum[m][r]=__fadd_rn(sum[m][r],__shfl_down_sync(0xffffffff,sum[m][r],d));
-        if (!lane)
-#pragma unroll
-            for (int r=0;r<R;++r) y[dst[m]+r]=sum[m][r];
-    }
-}
-}
-
-void fp16_prompt(const kernels::NativeExpertLayout& l,float cap,const unsigned long long* blobs,
-                const int* starts,const int* dst,const int* tok,int groups,int entries,
-                const void* input,float* gu,void* mid,float* out,void* stream) {
-    if (l.n_embd!=5120 || (l.n_ff!=1024 && l.n_ff!=1280) || l.gu_type!=l.up_type ||
-        l.up_off!=l.gu_row*l.n_ff || !(cap>0) || groups<1 || groups>32 || entries<1 || entries>16384)
-        std::abort();
-    const int f=int(l.n_ff),n=entries*f;
-    const auto st=static_cast<cudaStream_t>(stream);
-    // Sum of rounded-up tile counts is at most ceil(entries / 32) + groups - 1.
-    const int tiles=(entries+31)/32+groups-1;
-#define G(T) case T: prompt_tile<T,false><<<dim3(2*f/16,tiles),256,0,st>>>(blobs,starts,tok,(const half*)input,5120,0,l.gu_row,gu,2*f,groups); break
-    switch (l.gu_type) {
-        G(11); G(16); G(17); G(18); G(22);
-        default: std::abort();
-    }
-#undef G
-    half_hidden<<<(n+255)/256,256,0,st>>>(gu,(half*)mid,n,f,cap);
-#define D(T) case T: prompt_tile<T,true><<<dim3(5120/16,tiles),256,0,st>>>(blobs,starts,dst,(const half*)mid,f,l.down_off,l.d_row,out,5120,groups); break
-    switch (l.d_type) {
-        D(11); D(21); D(39);
-        default: std::abort();
-    }
-#undef D
+#undef DIRECT
 }
 }

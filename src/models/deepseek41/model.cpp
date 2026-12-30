@@ -169,8 +169,8 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             if (!routes_->init(pack_,device_,tensor_peer_device(),err)) return false;
         }
     }
-    if (std::getenv("BASALT_DS41_TP_FP16") && !fp16_experts()) {
-        err = "BASALT_DS41_TP_FP16=1 needs tensor mode and compact TP routes";
+    if (std::getenv("BASALT_DS41_TP_FP16_DECODE") && !fp16_experts()) {
+        err = "BASALT_DS41_TP_FP16_DECODE=1 needs tensor mode and compact TP routes";
         return false;
     }
     for (const auto& [name, t] : pack_.tensors) {

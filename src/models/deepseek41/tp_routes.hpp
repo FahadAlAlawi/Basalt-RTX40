@@ -295,9 +295,8 @@ class TpRoutes {
             bank_bytes=B*largest;
             const size_t entries=(size_t)cap*K;
             const size_t row_bytes=compact?std::max(entries*D*4,ShortBytes+Overlay*stride):entries*D*4;
-            if (!alloc(order,sizeof(Order)) || !alloc(xq,half_input?(size_t)cap*D*2:mq::q8_bytes(cap,D)) ||
-                (!half_input && !alloc(input,mq::q8_bytes(cap,D))) ||
-                !alloc(mid,half_input?(size_t)cap*1280*2:mq::q8_bytes(cap,1280)) ||
+            if (!alloc(order,sizeof(Order)) || !alloc(xq,half_input?std::max<size_t>(mq::q8_bytes(cap,D),64ull*D*2):mq::q8_bytes(cap,D)) ||
+                !alloc(input,mq::q8_bytes(cap,D)) || !alloc(mid,mq::q8_bytes(cap,1280)) ||
                 !alloc(gu,(size_t)cap*2560*4) || !alloc(identity,entries*4) ||
                 !alloc(plan,3072*4) || !alloc(scratch,kernels::native_expert_scratch_bytes(64*K,1280)) ||
                 ((!r || !compact) && !alloc(partial,(size_t)cap*D*4)) || !alloc(weights,entries*4) ||

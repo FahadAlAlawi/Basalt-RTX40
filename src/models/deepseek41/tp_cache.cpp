@@ -125,7 +125,7 @@ bool TpRoutes::init(const Pack& pack,int left,int right,std::string& err,int cap
             return fail(err,"compact cache requires full adaptive TP2 and direct return");
         compact=true;
     }
-    if (const char* value=std::getenv("BASALT_DS41_TP_FP16")) {
+    if (const char* value=std::getenv("BASALT_DS41_TP_FP16_DECODE")) {
         if (std::strcmp(value,"1") || !compact) return fail(err,"FP16 experts require compact TP2");
         for (int il=0;il<L;++il) {
             const auto& e=pack.experts[il];
@@ -135,7 +135,7 @@ bool TpRoutes::init(const Pack& pack,int left,int right,std::string& err,int cap
                 !kernels::cpu::native_fp16_split(f,(il&1)?1024:1280,err)) return false;
         }
         fp16=true;
-        basalt::log::info("basalt deepseek41","experimental FP16 routed activations, FP32 shard sums");
+        basalt::log::info("basalt deepseek41","FP16 routed decode activations, FP32 shard sums");
     }
     if (!a[0].init(left,0,pack,cap,transfer==3,prefetch,weighted,spread,compact,fp16) ||
         !a[1].init(right,1,pack,cap,transfer==3,prefetch,weighted,spread,compact,fp16) ||

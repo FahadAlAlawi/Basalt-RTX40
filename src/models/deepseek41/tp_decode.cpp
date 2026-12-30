@@ -92,9 +92,9 @@ void TpRoutes::stage_misses(int il,Tier::Lookup& lk,const int* start,int load) {
         ++jobs;
     }
     // A distinct blob costs much more than an additional activation.
-    // Approximate two CPU experts per simultaneous paired transfer.
+    // Charge one FP16 or two integer CPU experts per paired transfer.
     int budget=busy.at ? busy.quota(jobs,count,load>=0,a[0].shape[il].shard.bytes,a[1].shape[il].shard.bytes) :
-        std::min(scratch_limit,balance_fetch?(jobs+(load>=0)+(count-jobs)/2)/3:(count<9?0:count/4));
+        std::min(scratch_limit,balance_fetch?(jobs+(load>=0)+(count-jobs)/2)/(fp16?2:3):(count<9?0:count/4));
     if (learning()) {
         int extra[N],n=0;
         for (int i=0;i<lk.k;++i) if (!lk.dropped[i] && !lk.dev[i])

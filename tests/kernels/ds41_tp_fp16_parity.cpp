@@ -31,7 +31,7 @@ struct Arena {
 
 static void check_plans(const Pack& pack) {
     std::ifstream file(pack.experts_range.path,std::ios::binary);
-    constexpr int C=2,G=8,N=97;
+    constexpr int C=4,G=8,N=97;
     constexpr int starts[G+1]={0,33,64,64,81,85,96,96,97};
     constexpr int ids[G]={0,1,-1,2,3,4,-1,5};
     static_assert(N>=G*12 && starts[G]==N);
@@ -54,8 +54,8 @@ static void check_plans(const Pack& pack) {
         }
         for (int context=0;context<C;++context) {
             std::vector<uint8_t> packed(6*f.bytes);
-            uint16_t mid[6][F];
-            float out[6][D],sum[6][D]{};
+            uint16_t mid[6][C][F];
+            float out[6][C][D],sum[N][D]{};
             int tok[N],dst[N];
             std::set<int> experts;
             for (int g=0;g<G;++g) {
@@ -67,11 +67,20 @@ static void check_plans(const Pack& pack) {
                 file.seekg(pack.experts_range.offset+e.offset+id*f.bytes);
                 file.read((char*)p,f.bytes);
                 need(bool(file),"packed expert");
-                float ff[F],*fp=ff,*op=out[i];
-                const void *ax=act[context],*hx=mid[i];
-                cpu::native_gu_rows(f,p,&ax,1,&fp,0,F);
-                cpu::native_quant_h(f,ff,mid[i]);
-                cpu::native_down_rows(f,p,&hx,1,&op,0,D);
+                float ff[C][F],paired[C][D];
+                float *fp[C],*op[C],*pp[C];
+                const void *ax[C],*hx[C];
+                for (int t=0;t<C;++t) {
+                    fp[t]=ff[t]; op[t]=out[i][t]; pp[t]=paired[t];
+                    ax[t]=act[t]; hx[t]=mid[i][t];
+                    cpu::native_gu_rows(f,p,&ax[t],1,&fp[t],0,F);
+                    cpu::native_quant_h(f,ff[t],mid[i][t]);
+                    cpu::native_down_rows(f,p,&hx[t],1,&op[t],0,D);
+                }
+                cpu::native_gu_rows(f,p,ax,C,fp,0,F);
+                for (int t=0;t<C;++t) cpu::native_quant_h(f,ff[t],mid[i][t]);
+                cpu::native_down_rows(f,p,hx,C,pp,0,D);
+                need(!std::memcmp(paired,out[i],sizeof paired),"CPU grouped vs single");
                 for (int j=starts[g];j<starts[g+1];++j) {
                     tok[j]=(context+j-starts[g])%C;
                     dst[j]=(j*37+13)%N;
@@ -102,39 +111,30 @@ static void check_plans(const Pack& pack) {
                 fp16_stage(mem.make<float>(D*C,&x[0][0]),nullptr,q,D*C,nullptr);
                 auto *h=mem.make<uint16_t>(N*width);
                 auto *gu=mem.make<float>(2*N*width),*y=mem.make<float>(N*D);
-                std::vector<float> old_gu(2*N*width),new_gu(2*N*width),old_y(N*D),new_y(N*D);
-                std::vector<uint16_t> old_h(N*width),new_h(N*width);
-                for (bool tiled:{false,true}) {
-                    ck(cudaMemset(gu,tiled?254:255,2*N*width*4));
-                    ck(cudaMemset(h,tiled?254:255,N*width*2));
-                    ck(cudaMemset(y,tiled?254:255,N*D*4));
-                    auto fn=tiled?fp16_prompt:fp16_group;
-                    fn(k,f.swiglu_limit,blobs,bounds,dest,src,G,N,q,gu,h,y,nullptr);
-                    ck(cudaGetLastError());
-                    ck(cudaMemcpy((tiled?new_gu:old_gu).data(),gu,2*N*width*4,cudaMemcpyDeviceToHost));
-                    ck(cudaMemcpy((tiled?new_h:old_h).data(),h,N*width*2,cudaMemcpyDeviceToHost));
-                    ck(cudaMemcpy((tiled?new_y:old_y).data(),y,N*D*4,cudaMemcpyDeviceToHost));
-                }
-                need(!std::memcmp(old_gu.data(),new_gu.data(),2*N*width*4),"tiled gate/up");
-                need(!std::memcmp(old_h.data(),new_h.data(),N*width*2),"tiled activation");
-                need(!std::memcmp(old_y.data(),new_y.data(),N*D*4),"tiled down");
-                for (auto v:new_y) need(std::isfinite(v),"nonfinite");
-                matches+=N*(3*width+D);
-                for (int g=0;g<G;++g) if (ids[g]>=0) {
-                    const int i=ids[g],j=starts[g];
-                    need(!std::memcmp(new_h.data()+j*width,mid[i]+off,width*2),"CPU tiled hidden");
-                    for (int d=0;d<D;++d) {
-                        const float v=new_y[dst[j]*D+d];
-                        sum[i][d]=side?sum[i][d]+v:v;
+                std::vector<float> yhost(N*D);
+                std::vector<uint16_t> hhost(N*width);
+                ck(cudaMemset(h,255,N*width*2));
+                ck(cudaMemset(y,255,N*D*4));
+                fp16_group(k,f.swiglu_limit,blobs,bounds,dest,src,G,N,q,gu,h,y,nullptr);
+                ck(cudaGetLastError());
+                ck(cudaMemcpy(hhost.data(),h,N*width*2,cudaMemcpyDeviceToHost));
+                ck(cudaMemcpy(yhost.data(),y,N*D*4,cudaMemcpyDeviceToHost));
+                for (int g=0;g<G;++g)
+                    for (int j=starts[g];j<starts[g+1];++j) {
+                        need(!std::memcmp(hhost.data()+j*width,mid[ids[g]][tok[j]]+off,width*2),"hidden");
+                        for (int d=0;d<D;++d) sum[j][d]+=yhost[dst[j]*D+d];
                     }
-                }
             }
-            need(!std::memcmp(sum,out,sizeof out),"CPU tiled sum");
+            for (int g=0;g<G;++g)
+                for (int j=starts[g];j<starts[g+1];++j) {
+                    need(!std::memcmp(sum[j],out[ids[g]][tok[j]],sizeof sum[j]),"CPU and joined GPU");
+                    matches+=D;
+                }
             checked+=6;
         }
     }
-    std::cout<<"TILED plans="<<C*40*2<<" entries="<<C*40*2*N<<" matched="<<matches
-             <<" cpu_gpu="<<checked<<" outputs="<<checked*D<<std::endl;
+    std::cout<<"DECODE plans="<<C*40*2<<" entries="<<C*40*2*N
+             <<" cpu_groups="<<checked<<" outputs="<<matches<<std::endl;
 }
 
 int main(int argc,char** argv) try {

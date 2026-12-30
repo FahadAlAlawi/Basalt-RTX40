@@ -100,6 +100,46 @@ inline void mx(const uint8_t* p,int j,const void* const* x,int col,__m256 (&a)[M
         }
     }
 }
+// Q3_K: one byte slice supplies 32 adjacent columns. The two halves
+// share the same shift and use independent 16-column scales.
+template<int M>
+inline void q3_block(const uint8_t* p,const void* const* x,int col,__m256 (&a)[M][4]) {
+    const auto& b=*reinterpret_cast<const block_q3_K*>(p);
+    const auto mask=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.hmask));
+    const auto q0=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.qs));
+    const auto q1=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b.qs+32));
+    const float base=scale_to_float(b.d);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 8
+#endif
+    for (int j=0;j<8;++j) {
+        const auto lo=_mm256_and_si256(_mm256_srli_epi16(j<4?q0:q1,2*(j&3)),_mm256_set1_epi8(3));
+        const auto neg=_mm256_cmpeq_epi8(_mm256_and_si256(mask,_mm256_set1_epi8(char(1<<j))),_mm256_setzero_si256());
+        const auto q=_mm256_sub_epi8(lo,_mm256_and_si256(neg,_mm256_set1_epi8(4)));
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 2
+#endif
+        for (int r=0;r<2;++r) {
+            const int i=2*j+r;
+            const int s=((b.scales[i&7]>>(4*(i>>3)))&15)|(((b.scales[8+(i&3)]>>(2*(i>>2)))&3)<<4);
+            const auto scale=_mm256_set1_ps(base*float(s-32));
+            const auto half=r?_mm256_extracti128_si256(q,1):_mm256_castsi256_si128(q);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 2
+#endif
+            for (int h=0;h<2;++h) {
+                const int k=2*r+h;
+                const auto code=_mm256_cvtepi8_epi32(h?_mm_srli_si128(half,8):half);
+                const auto w=_mm256_mul_ps(_mm256_cvtepi32_ps(code),scale);
+                for (int m=0;m<M;++m) {
+                    const auto* v=static_cast<const uint16_t*>(x[m])+col+j*32+8*k;
+                    a[m][k]=_mm256_fmadd_ps(w,_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)v)),a[m][k]);
+                }
+            }
+        }
+    }
+}
+
 template<int T,int M>
 inline void dot(const uint8_t* p,const void* const* x,int start,int end,float* values) {
     constexpr int stride=T==11?sizeof(block_q3_K):T==16?sizeof(block_iq2_xxs):
@@ -108,6 +148,10 @@ inline void dot(const uint8_t* p,const void* const* x,int start,int end,float* v
     __m256 a[M][4]{};
     for (int i=start;i<end;i+=256) {
         const uint8_t* b=p+(i/256)*stride;
+        if constexpr (T==11 && M==1) {
+            q3_block<M>(b,x,i,a);
+            continue;
+        }
         uint16_t v;
         std::memcpy(&v,b,2);
         const float d=scale_to_float(v);
