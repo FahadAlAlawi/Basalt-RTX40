@@ -21,8 +21,8 @@ Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-
 | Engram table | IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
 | Norms, router, hyper-connections | F32 | fp32 |
-| Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
-| Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
+| Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 MMA operands, fp32 QK and PV accumulation, softmax and merge |
+| Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded to fp16; fp16 MMA operands, fp32 QK and PV accumulation, softmax and merge |
 | Indexer keys and queries | E2M1, a power-of-two scale per 32 values (`--kv fp16`: fp16 keys, fp32 queries) | fp32 scores |
 | Output head | Q6_K | q8_1 activations, fp32 logits; when all experts on the head card are GPU-resident with spare VRAM headroom, greedy and narrow `top_k <= 64` decode (and DSpark) use a two-stage verify head (`q6k_vhead`: 2-bit proxy screening top-256 candidates, exact `Q6_K` `native_mmvq` rescoring on candidates, matching full `native_mmvq` on target top candidates; in DSpark, `q6k_vhead` runs before `dspark_markov_bias`, so proposals can differ if Markov bias would lift a token outside the raw top-64 while target verification remains lossless); full exact `native_mmvq` runs directly for wide sampling, logit bias, penalties, or `--diag-logits`, and lazily recomputes before `resample_row`, `row_logprobs`, or `copy_logits` |
 
@@ -37,6 +37,15 @@ of Strata) and keep the codes and scales: 920 bytes per position instead of 3,20
 rounded value exactly, so the caches hold what fp16 copies of the rounded values would, except values below fp16's range.
 Logits equal a build that keeps those rounded values in fp16 caches, bit for bit (greedy, pinned placement, two cards and one,
 200 tokens of prose and of structured output, a 16,384-token prompt). `--kv fp16` keeps the values unrounded.
+
+## Small router scores
+
+The square-root softplus gate uses `sqrtf(log1pf(expf(x)))` through 20 and `sqrtf(x)` above it.
+Adding 1 to `expf(-20)` in fp32 rounds to exactly 1. With the old expression a bias could then
+select an expert whose normalized weight was zero. A 1214 IQ3 replay of 107,280 routing decisions
+found 480 such selected zeros, including two all-zero mixtures. The same logits gave no selected
+zeros with `log1pf`. This change can move ordinary scores by a few ulps too. The counts measure
+router arithmetic; they do not establish a change in answer quality.
 
 ## Experts and placement
 
@@ -62,7 +71,7 @@ Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activatio
 | Shared expert | about 1e-3 per layer |
 | Attention projections | about 2e-3 relative RMS per layer |
 | Compressed rows | the same packed rows as decode (bitwise on random inputs); selected ids identical |
-| Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16), 2.1e-4 relative RMS against fp32; bitwise independent of token count |
+| Sparse attention | fp16 operands over the decoded rows, fp32 accumulation; bitwise independent of token count |
 | Router logits | `f32_rows_dot` tiled FP32 kernel for chunks >= 256 tokens (1.6e-5 max abs vs double ref; 10-chunk KLD 0.25891 vs 0.26042, PPL 1.8583 vs 1.8688); 3.5e-4 relative RMS against llama.cpp's batched path |
 
 With a second card, each layer's experts split between the cards, both on MMQ. An expert gives the same bits on either card for
@@ -94,6 +103,14 @@ activations, while CPU experts use the same native quantization as decode (for e
 Each distinct input is quantized once, even when several experts use it. The split depends on the measured rates,
 cached per model instance, format and active worker count. Recalibration can change the split and hence rounding.
 `--reproducible` skips calibration and retains the fixed limit of eight rows per CPU expert.
+
+### Sparse attention accumulation
+
+Each QK and PV tile now accumulates in fp32. In a 1214 IQ3 replay with six positions per layer
+across 40 layers, the same decoded cache rows and a double-precision reference, pooled relative
+L2 fell from 3.784e-4 to 1.174e-4 in decode and from 3.980e-4 to 1.202e-4 in prefill.
+No query exceeded 5e-4 on either path. These are kernel errors. The historical quality numbers
+below predate the change.
 
 ### Prompt skip
 
@@ -167,7 +184,7 @@ The cache roundings cost nothing measurable: the same run with `--kv fp16` score
 The Engram projection as one MMQ GEMM and the indexer scores on the tensor cores change the prompt's rounding, not its quality
 (the same rows with and without: PPL 3.0520 and 3.0492, KLD 0.2800 and 0.2791, top-1 83.81% and 83.87%).
 
-Decode sparse MQA on FP16 tensor cores (`--kv fp8` and `--kv fp16`) likewise preserves quality against the scalar FP32 kernel
+The earlier fp16-accumulating sparse MQA decode path (`--kv fp8` and `--kv fp16`) was compared with the scalar fp32 kernel
 (40 chunks / 10,200 rows at `ppl_t=4` with pinned placement: PPL 3.1531 vs 3.1546, KLD 0.25867 vs 0.25980, top-1 84.42% vs 84.47%).
 
 Prompt skip cannot be scored this way (512-token chunks). On a 64K prompt, the 200 tokens after it match `--no-prompt-skip` closely

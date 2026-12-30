@@ -675,6 +675,12 @@ def main():
         requant_dense(a)
         return
     if a.exl3:
+        if a.tokenizer_from or (not a.sections_from and (Path(a.exl3) / "config.json").is_file()):
+            if not a.out or a.sections_from or a.checkpoint or a.gguf or a.dense_q8_0 or a.chat_template or a.ngram_from_base or a.dry_run:
+                ap.error("Mistral 5 --exl3 requires --out and accepts --tokenizer-from or --base")
+            import checkpoint_mistral5 as M5
+            M5.build(a, Job, fingerprint, die)
+            return
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
                 or a.compat_bf16 or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \
                 or a.nvfp4 or a.hf_dir:
