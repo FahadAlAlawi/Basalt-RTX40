@@ -16,7 +16,6 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/platform/clock.hpp"
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
