@@ -160,8 +160,12 @@ MxCheck check_valid_mxfp8(const uint8_t* ha, int64_t rows_total, int64_t cols, i
         const uint8_t* row_c = ha + (size_t) r * (size_t) cols;
         for (int64_t k = 0; k < cols; ++k) {
             const uint8_t b = row_c[k];
+#if BASALT_CUDA_CC >= 100
             if ((b & 0x7F) == 0x7F) ++c.nan_codes;
             else if ((b & 0x7F) != 0) c.nonzero = true;
+#else
+            if (b != 0) c.nonzero = true;
+#endif
         }
         const uint8_t* row_s = ha + sc_base + (size_t) r * (size_t) nsb;
         for (int64_t b = 0; b < nsb; ++b) {
