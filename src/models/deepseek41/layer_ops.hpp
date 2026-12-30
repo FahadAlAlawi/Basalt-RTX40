@@ -139,7 +139,8 @@ public:
     /// sparse attention over its rows [row0[i], row0[i] + n[i]) (each staged by its stage_token). `pos`: the rows'
     /// positions (window_positions). Each row's result is what its session's attention_window gives it.
     virtual bool attention_rows(int layer, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows,
-                                const int32_t* pos, const float* x, float* out, void* stream, std::string& err) = 0;
+                                const int32_t* pos, const float* x, float* out, void* stream, std::string& err,
+                                unsigned writer_index = 0) = 0;
     /// Uploads a batch window's row positions (host, `rows` of them) on `stream`; the device array attention_rows reads.
     virtual const int32_t* window_positions(const int32_t* pos, int rows, void* stream) = 0;
     /// The session's own bytes (make_kernel_ops' `extra_fixed`) of the region on this card that lives with the conversation:
@@ -156,7 +157,7 @@ public:
     virtual bool shared_expert_window(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
     virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
-                                      std::string& err) = 0;
+                                      std::string& err, void* rows_ready = nullptr, int segments = 1) = 0;
     /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
     /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
     virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }

@@ -24,6 +24,10 @@ Session::~Session() {
         prefill_.reset();
     }
     if (was_holder) m_.clear_shared_prefill();
+    if (rows_[0] && m_.tp_routes()) {
+        core::OnDevice here(rows_[0]->dev);
+        rows_[0]->forget(this);
+    }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);
         op_[(size_t) c].reset();

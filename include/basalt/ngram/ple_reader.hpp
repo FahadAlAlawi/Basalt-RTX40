@@ -75,7 +75,9 @@ public:
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
-    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
+    /// `ram_threads` opts large resident reads into CPU read-ahead. Includes the calling thread.
+    /// Zero keeps the original copy loop. File reads and small batches ignore this option.
+    Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw, unsigned ram_threads = 0);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
     bool collect(Ticket t, std::string& err, bool spin = true);

@@ -6,6 +6,18 @@
 
 namespace basalt::models::deepseek41 {
 
+// Native gate, up, down. Down rows of Q3_K and IQ3_S need two-byte addressing.
+struct TpGather {
+    static constexpr int Count=32;
+    const uint8_t* src[Count]{};
+    uint8_t* dst[Count]{};
+    int up, down, half, offset, pitch, width, col;
+};
+void tp_gather(const TpGather& p,int n,void* stream);
+void tp_gather_small(const TpGather& p,int n,void* stream);
+void tp_reduce_rows(float* left,const float* right,const int* dst,int n,void* stream);
+void tp_send_rows(float* dst,const float* src,const int* rows,int n,void* stream);
+
 /// out[t][i] = x[t][i] / sqrt(mean(x[t]^2) + eps) * w[i] for n_tokens rows of n floats (out may alias x).
 void rms_norm(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream);
 

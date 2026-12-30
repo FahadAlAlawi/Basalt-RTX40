@@ -50,7 +50,7 @@ bool tier_map(Tiers tiers, int64_t& total, std::vector<uint8_t>& homes, std::vec
     return any;
 }
 
-std::string tier_info_words(Tiers tiers, const std::string& kv) {
+std::string tier_info_words(Tiers tiers, const std::string& kv, int64_t paired_slots) {
     int64_t slots = 0, primary = 0, ram_mib = 0;
     program::ExpertSpill spill{};
     bool any = false;
@@ -65,6 +65,7 @@ std::string tier_info_words(Tiers tiers, const std::string& kv) {
         any = true;
     }
     if (!any) return {};
+    if (paired_slots >= 0) slots = primary = paired_slots;
     return "expert_slots=" + std::to_string(slots) + " expert_slots_primary=" + std::to_string(primary) +
            " ram_experts_mib=" + std::to_string(ram_mib) + " " + kv + " " + program::spill_words(spill);
 }

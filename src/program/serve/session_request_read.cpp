@@ -2,6 +2,7 @@
 // the read of its windows.
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
+#include "basalt/core/tp_busy.hpp"
 
 #include <optional>
 
@@ -216,6 +217,11 @@ Flow SessionRequest::read_to(int64_t to) {
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1. A read also parks
     // at a chunk's end on a model that cannot yield inside one (yield_admission); it resumes on the terms of a fresh read.
     const bool yieldable = rt_.session().prefill_yieldable();
+    // Two windows cover both groups of a split round. The normal elapsed
+    // time budget remains the upper bound; cancellation is still checked.
+    const int round_limit = rt_.session().split_pipeline_capable() && !runtime_.o.reproducible &&
+                            rt_.session().prefill_window_rows() <= 2048 &&
+                            std::getenv("BASALT_DS41_BUSY_ROWS") ? 2 : 0;
     const bool first_turn_resumed = prompt_first_windows_before_resume(
         at == read_from, resumed_partial, yieldable, rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
         rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
@@ -223,6 +229,31 @@ Flow SessionRequest::read_to(int64_t to) {
         at == read_from && !resumed_partial &&
         prompt_first_windows_before_read(rt_.batch_running(), n - 1 - at, rt_.session().prefill_window_rows(),
                                          rt_.session().prefill_between_min_rows(), rt_.session().prefill_beside_rows());
+    static const int wait_ms = [] {
+        const char* v = std::getenv("BASALT_DS41_ADMIT_MS");
+        return v ? std::clamp(std::atoi(v), 0, 10000) : 0;
+    }();
+    // A burst of small prompts can delay the first writer's second token
+    // for the whole admission queue. Use the same bounded turn as split,
+    // only in tensor mode with a time budget and two existing writers.
+    const bool paced_tp=wait_ms && core::tp_busy::busy().at && core::tp_busy::wide_options &&
+        n-1-at<=256 && next_block_>=blocks_.size() && !req_decode_only &&
+        std::count_if(rt_.bs.begin(),rt_.bs.end(),[](const auto& sl) {
+            return sl.active && !sl.stop && !sl.swapped && sl.produced<sl.max_new;
+        })>=2;
+    if (wait_ms && at == read_from && to > at && !first_turn_fresh && !resumed_partial &&
+        !yieldable && runtime_.admit_slot >= 0 && !geni && !ppl && !runtime_.o.reproducible &&
+        (rt_.session().split_pipeline_capable() || paced_tp) && rt_.batch_running() &&
+        short_admission_due(rt_.bs, Clock::now(), wait_ms) && rt_.read_window_ready()) {
+        // One window, including the second half of a split round. Use the
+        // normal stop/KV checks and leave the next request in the input queue.
+        mark_first_phase(FirstTokenTiming::Other);
+        if (!rt_.next_batch_window() || !rt_.drain_split_pipeline()) return Flow::error;
+        mark_first_phase(FirstTokenTiming::Slots);
+        if (runtime_.halted()) { cancelled = true; return Flow::quit; }
+        if (std::getenv("BASALT_DS41_TRACE"))
+            basalt::log::info("basalt serve", "served writers before short admission");
+    }
     if (first_turn_resumed || first_turn_fresh) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_first_windows(rt_.bs, [&] { return runtime_.halted(); },
@@ -242,6 +273,8 @@ Flow SessionRequest::read_to(int64_t to) {
         }
     }
     int fw = rt_.session().prompt_fold_window();
+    if (fw > 1 && rt_.session().prompt_fold_row_picks() &&
+        (runtime_.o.reproducible || geni || resumed_partial || req_decode_only)) fw = 1;
     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
         bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
@@ -264,6 +297,8 @@ Flow SessionRequest::read_to(int64_t to) {
                                              runtime_.bs.size(), runtime_.admit_hold || rt_.batch_running()))) {
             batch_first = true;
             defer_read = at;
+            if (rt_.session().prompt_fold_row_picks() && std::getenv("BASALT_DS41_TRACE"))
+                basalt::log::info("basalt serve", "folded %lld prompt rows", (long long) (n - 1 - at));
             fold_p0 = at;
             at = n - 1;
             return Flow::proceed;
@@ -487,7 +522,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
                     if (!prompt_decode_windows(start, [&] { return rt_.read_window_ready(); },
-                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                               [&] { return rt_.next_batch_window(); }, round_limit)) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     mark_first_phase(FirstTokenTiming::Slots);
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
@@ -562,7 +597,7 @@ Flow SessionRequest::read_to(int64_t to) {
     if (stride && between) {
         mark_first_phase(FirstTokenTiming::Other);
         if (!prompt_decode_windows(chunk_start, [&] { return rt_.read_window_ready(); },
-                                   [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                   [&] { return rt_.next_batch_window(); }, round_limit)) return Flow::error;
         if (!rt_.drain_split_pipeline()) return Flow::error;
         mark_first_phase(FirstTokenTiming::Slots);
         if (runtime_.halted()) { cancelled = true; return Flow::quit; }

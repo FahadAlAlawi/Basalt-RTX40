@@ -93,7 +93,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const int c_load = tid >> 4, l16 = tid & 15;
 
     // Load scaled Q (32 x 512 floats = 4096 float4 = 8 float4/thread) -> FP16 in smem.
-    const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * kAttnHeads + h0) * kAttnHeadDim);
+    const int heads = gridDim.x * M;
+    const float4* qg4 = reinterpret_cast<const float4*>(a.q + ((size_t) t * heads + h0) * kAttnHeadDim);
     const float sc_q = a.scale;
 #pragma unroll
     for (int i = tid; i < M * (kAttnHeadDim / 4); i += kThreads) {
@@ -323,8 +324,8 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
             rotate_pair(x0, x1, pos_f, step, a.rope.mscale, true);
             rotate_pair(y0, y1, pos_f, step, a.rope.mscale, true);
         }
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
-        *reinterpret_cast<float2*>(a.out + ((size_t) t * kAttnHeads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
+        *reinterpret_cast<float2*>(a.out + ((size_t) t * heads + h0 + row) * kAttnHeadDim + dd) = make_float2(x0, x1);
+        *reinterpret_cast<float2*>(a.out + ((size_t) t * heads + h0 + row + 8) * kAttnHeadDim + dd) = make_float2(y0, y1);
     }
 }
 
@@ -342,11 +343,97 @@ void launch_fused(const MqaArgs& a, bool sparse, cudaStream_t s) {
         cudaFuncSetAttribute(mqa_tc_fused_kernel<kPacked>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemBytes);
         if (dev >= 0 && dev < 64) attr[dev].store(true, std::memory_order_release);
     }
-    mqa_tc_fused_kernel<kPacked><<<dim3(kAttnHeads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
+    if (a.prompt_heads != kAttnHeads && a.prompt_heads != 32) throw std::invalid_argument("sparse_mqa_tc: heads");
+    mqa_tc_fused_kernel<kPacked><<<dim3(a.prompt_heads / kBlockHeads, a.n_tokens), kThreads, kSmemBytes, s>>>(a, sparse);
     check("mqa_tc_fused");
 }
 
 }  // namespace
+
+// Copy only the visible keys for each decode row. Run on the cache owner:
+// its VMM-backed pages are private, the destination is a peer cudaMalloc.
+// Keep the original order and all masked slots so the MMA reductions agree.
+template<bool Rings, bool Delta=false>
+__global__ void tp_gather_keys(MqaBatchArgs a, uint8_t* win, uint8_t* comp, int* pos, int* sel,
+                               uint8_t* shadow=nullptr) {
+    const int r = blockIdx.y, j = blockIdx.x, i = threadIdx.x;
+    const auto& sg = a.seg[a.row_seg[r]];
+    const int* p = sg.dpos + a.row_local[r];
+    const int n = p[2*a.pos_stride];
+    if (!j && !i) {
+        pos[r] = a.qpos[r];
+        int* d = pos + kAttnMaxRows + 4*r;
+        d[0] = p[0]; d[1] = Rings?p[a.pos_stride]:0; d[2] = n; d[3] = a.n_sel;
+    }
+    constexpr int count=Rings?kWindowSlots:kAttnWindow;
+    if (j < count) {
+        if constexpr (Rings) {
+            // Each session has a physical 136-slot FP8 ring. The per-row
+            // positions above retain the original wrap and visibility.
+            if (r>=a.n_segs) return;
+            const auto* src=static_cast<const uint8_t*>(a.seg[r].win);
+            auto* dst=win+r*count*kWinRowBytes;
+            for (int k=j*32+i;k<count*kWinRowBytes/16;k+=count*32) {
+                const auto v=reinterpret_cast<const uint4*>(src)[k];
+                if constexpr (Delta) {
+                    // Both dedicated copies begin zeroed. Compare the actual
+                    // bytes, so wrap, KV restores and slot changes need no
+                    // prediction of which physical rows may have changed.
+                    auto& prev=reinterpret_cast<uint4*>(shadow+r*count*kWinRowBytes)[k];
+                    if (prev.x==v.x && prev.y==v.y && prev.z==v.z && prev.w==v.w) continue;
+                    prev=v;
+                }
+                reinterpret_cast<uint4*>(dst)[k]=v;
+            }
+            return;
+        }
+        if (j >= n) return;
+        int slot = (p[a.pos_stride] + j) % a.win_cap;
+        if (slot < 0) slot += a.win_cap;
+        auto* dst = win + (r*kAttnWindow+j)*kWinRowBytes;
+        auto* src = static_cast<const uint8_t*>(sg.win) + slot*kWinRowBytes;
+        for (int k=i; k<kWinRowBytes/16; k+=32)
+            reinterpret_cast<uint4*>(dst)[k] = reinterpret_cast<const uint4*>(src)[k];
+    } else {
+        const int ix = r*a.n_sel + j-count;
+        const int id = a.sel[ix];
+        const bool visible = id >= 0 && id < p[3*a.pos_stride];
+        if (!i) sel[ix] = visible ? j-count : -1;
+        if (visible && i < kCompRowBytes/16) {
+            auto* dst = comp + ix*kCompRowBytes;
+            auto* src = static_cast<const uint8_t*>(sg.comp) + (size_t) id*kCompRowBytes;
+            reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+        }
+    }
+}
+
+void tp_decode_keys(const MqaBatchArgs& a, uint8_t* win, uint8_t* comp, int* pos, int* sel, void* stream, bool rings) {
+    // A null destination for the selection refreshes just the window.
+    // Keep a.n_sel intact: it also sets the peer's compressed row limit.
+    if (rings)
+        tp_gather_keys<true><<<dim3(kWindowSlots+(sel?a.n_sel:0),a.n_rows),32,0,(cudaStream_t)stream>>>(a,win,comp,pos,sel);
+    else
+        tp_gather_keys<false><<<dim3(kAttnWindow+(sel?a.n_sel:0),a.n_rows),32,0,(cudaStream_t)stream>>>(a,win,comp,pos,sel);
+    check("tp_decode_keys");
+}
+
+void tp_delta_keys(const MqaBatchArgs& a, uint8_t* win, uint8_t* shadow, uint8_t* comp, int* pos, int* sel,
+                   void* stream) {
+    tp_gather_keys<true,true><<<dim3(kWindowSlots+(sel?a.n_sel:0),a.n_rows),32,0,(cudaStream_t)stream>>>(
+        a,win,comp,pos,sel,shadow);
+    check("tp_delta_keys");
+}
+
+__global__ void tp_order(int* ids, int n) {
+    const int t = blockIdx.x*blockDim.x+threadIdx.x;
+    if (t < 4*n) ids[t] = (t%n)*4+t/n;
+    if (t <= 4) ids[4*n+t] = t*n;
+}
+
+void tp_group_order(int* ids, int n, void* stream) {
+    tp_order<<<(4*n+255)/256,256,0,(cudaStream_t)stream>>>(ids,n);
+    check("tp_group_order");
+}
 
 void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
     (void) workspace;

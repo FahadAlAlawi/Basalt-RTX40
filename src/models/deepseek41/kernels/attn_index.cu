@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/kernels/narrow_bf16.cuh"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "cache_rows.cuh"
@@ -36,6 +37,7 @@
 #include <cfloat>
 #include <cmath>
 #include <stdexcept>
+#include <type_traits>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -164,6 +166,27 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
     }
 }
 
+
+void compress_writers(const CompressArgs& a, const WriterTile& tile, const float* x, const int32_t* pos,
+                      int writers, void* workspace, void* stream) {
+    if (writers < 1 || writers > kMaxT || (a.ratio != 1 && a.ratio != 2) || a.format != CacheFormat::Fp8)
+        throw std::invalid_argument("compress_writers: bad args");
+    cudaStream_t s = as_stream(stream);
+    float* ckv = static_cast<float*>(workspace);
+    float* csc = ckv + kMaxT * kLatent;
+    float* pre = csc + kMaxT * kLatent;
+    auto* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
+    if (a.ratio > 1) gemv_bf16_pair(a.w_kv, a.w_gate, x, writers, a.n_embd, kLatent, ckv, csc, s);
+    else gemv_bf16(a.w_kv, x, writers, a.n_embd, kLatent, ckv, s);
+    compress_writers_kernel<<<writers, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, a.ratio,
+                                                         a.rms_eps, a.norm_w, a.rope_freq, tile, pre, row_of);
+    check_launch("compress_writers");
+    if (a.w_idx_k) {
+        index_key_block_kernel<<<writers, 256, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
+                                                       a.idx_k_norm_w, a.rope_freq, tile, true);
+        check_launch("writer_keys");
+    }
+}
 
 void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || (a.ratio != 1 && a.ratio != 2)) throw std::invalid_argument("compress_window: bad args");
@@ -312,6 +335,40 @@ void indexer_rank(const IndexerArgs& a, const float* qr, const int32_t* pos, int
     check_launch("idx_topk");
 }
 
+void index_writers(const IndexerArgs& a, const WriterTile& tile, const float* qr, const float* x,
+                   const int32_t* pos, int writers, void* workspace, void* stream) {
+    if (writers < 1 || writers > kMaxT || a.format != CacheFormat::Fp8 || a.n_comp < 1 ||
+        (a.ratio != 1 && a.ratio != 2) || a.block_size != 8 || a.cand_blocks != kMaxCandBlocks)
+        throw std::invalid_argument("index_writers: bad args");
+    cudaStream_t s = as_stream(stream);
+    const IdxWs w = carve(workspace, a.n_comp);
+    gemv_bf16(a.w_proj, x, writers, a.n_embd, kIdxHeads, w.iw, s);
+    gemv_bf16(a.w_q, qr, writers, 1280, kIdxHeads * kIdxDim, w.iq, s);
+    idx_rope_round_kernel<<<dim3(writers, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, true);
+    const bool l2 = a.mode == IndexMode::Level2;
+    const int limit = l2 ? std::min(a.n_comp, kMaxCandBlocks * a.block_size) : a.n_comp;
+    const int blocks = std::min((limit + kTcRows - 1) / kTcRows, std::max(kL2Blocks, 4 * device_sms() / writers));
+    const float scale = 1.0f / sqrtf((float) (kIdxHeads * kIdxDim));
+    idx_score_l2_tc_kernel<<<dim3(blocks, writers), kL2Threads, kL2Smem, s>>>(
+        w.iq, w.iw, pos, tile, a.n_comp, a.ratio, a.block_size,
+        l2 ? a.cand_ids : nullptr, l2 ? a.cand_n : nullptr, scale, w.scores);
+    check_launch("writer_scores");
+    if (l2) {
+        topk_l2_kernel<<<writers, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK,
+                                                       a.out_n, pos, a.ratio, a.block_size, a.cand_ids, a.cand_n);
+    } else {
+        if (a.mode == IndexMode::Level1) {
+            const int nb = (a.n_comp + a.block_size - 1) / a.block_size;
+            block_max_kernel<true><<<dim3((nb + 127) / 128, writers), 128, 0, s>>>(
+                w.scores, pos, a.n_comp, a.ratio, a.block_size, w.bscore);
+            select_top(w.bscore, nb, kMaxCandBlocks, a.cand_ids, kMaxCandBlocks, a.cand_n, pos, a.ratio,
+                       a.block_size, w.sel, writers, s);
+        }
+        select_top(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0, w.sel, writers, s);
+    }
+    check_launch("writer_selection");
+}
+
 // ---- batched prompt entry points ------------------------------------------------------------------------------
 
 void gemm_bf16(const uint16_t* w, const float* x, int n_tokens, int in, int out, float* y, void* stream) {
@@ -363,12 +420,18 @@ void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, i
 }
 
 namespace {
-IdxWs carve_batch(void* base, int T, int max_comp) {
+IdxWs carve_batch(void* base, int T, int max_comp, bool full) {
     IdxWs w;
     float* p = static_cast<float*>(base);
     w.iq = p;      p += (size_t) T * kIdxHeads * kIdxDim;
     w.iw = p;      p += (size_t) T * kIdxHeads;
     w.scores = p;  p += (size_t) T * max_comp;
+    // Full attention needs neither candidate array. Reuse this suffix
+    // for the selection state when it fits the reserved bytes.
+    if (full) {
+        w.sel = reinterpret_cast<SelState*>(p);
+        return w;
+    }
     w.bscore = p;  p += (size_t) T * max_comp;
     w.blk_ok = reinterpret_cast<uint8_t*>(p);
     return w;
@@ -381,10 +444,10 @@ size_t indexer_batch_workspace_bytes(int max_tokens, int max_comp) {
 }
 
 void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos, int n_tokens,
-                          void* workspace, void* stream) {
+                          void* workspace, void* stream, unsigned plan) {
     if (n_tokens < 1 || n_tokens > 65535 || a.n_comp < 1) throw std::invalid_argument("indexer_select_batch: bad args");
     cudaStream_t s = as_stream(stream);
-    const IdxWs w = carve_batch(workspace, n_tokens, a.n_comp);
+    const IdxWs w = carve_batch(workspace, n_tokens, a.n_comp, a.mode == IndexMode::Full);
     gemm_bf16(a.w_q, qr, n_tokens, 1280, kIdxHeads * kIdxDim, w.iq, stream);
     idx_rope_round_kernel<<<dim3(n_tokens, kIdxHeads), kIdxDim, 0, s>>>(w.iq, pos, a.rope_freq, a.format == CacheFormat::Fp8);
     gemm_bf16(a.w_proj, x, n_tokens, a.n_embd, kIdxHeads, w.iw, stream);
@@ -399,9 +462,18 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
     // the fp16 cache keeps idx_score_kernel
     if (a.format == CacheFormat::Fp8) {
         const int n_tiles = (a.n_comp + kTcRows - 1) / kTcRows;
-        const int gy = (n_tokens + kTcTok - 1) / kTcTok;
+        const int tile = (plan & 8) ? 4 : kTcTok;
+        const int gy = (n_tokens + tile - 1) / tile;
         const int gx = std::max(1, std::min(n_tiles, gy == 1 ? device_sms() : kTcScoreBlocks));
-        launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        if (plan & (1 | 8)) {
+            const size_t smem = kTcRows * (2 * kIdxDim + tile * 4);
+            if (tile == 4) idx_score_tc_kernel<4,true><<<dim3(gx, gy), 256, smem, s>>>(
+                w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+            else idx_score_tc_kernel<8,true><<<dim3(gx, gy), 512, smem, s>>>(
+                w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        } else {
+            launch_idx_score_tc<kTcTok>(dim3(gx, gy), s, w.iq, w.iw, pos, n_tokens, a.comp_ik, a.n_comp, a.ratio, w_scale, w.scores);
+        }
     } else {
         dim3 grid(std::min((a.n_comp + 127) / 128, kScoreBlocks), n_tokens);
         idx_score_kernel<<<grid, 128, 0, s>>>(w.iq, w.iw, pos, a.comp_ik, a.n_comp, a.ratio,
@@ -416,9 +488,134 @@ void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x,
                                                       kMaxCandBlocks, a.cand_n, pos, a.ratio, a.block_size);
         check_launch("cand_blocks");
     }
-    topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
+    if ((plan & 2) && a.mode == IndexMode::Full && a.n_comp <= 524288 && sel_stride(a.n_comp) <= (size_t) a.n_comp)
+        select_top(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0, w.sel, n_tokens, s);
+    else
+        topk_kernel<<<n_tokens, kTopkThreads, 0, s>>>(w.scores, a.n_comp, kTopK, a.out_ids, kTopK, a.out_n, pos, a.ratio, 0);
     check_launch("idx_topk");
 }
 
+struct IndexPeer {
+    static constexpr int T = 512, D = 5120, Q = 1280, rows = 524288;
+    static constexpr size_t scratch = 160u << 20;
+    struct Buffers {
+        alignas(256) uint8_t ws[scratch];
+        uint8_t ik[(size_t) rows * kIdxRowBytes];
+        uint16_t wq[kIdxHeads * kIdxDim * Q], wp[kIdxHeads * D];
+        float freq[kRopePairs], qr[T * Q], x[T * D];
+        int32_t pos[T], ids[T * kTopK], n[T];
+    };
+    int device, peer;
+    Buffers* b = nullptr;
+    cudaEvent_t ready = nullptr, done = nullptr;
+    cudaStream_t work = nullptr;
+    const uint8_t* keys = nullptr;
+    int next = -1, copied = 0;
+};
+
+void close_index_peer(IndexPeer* p) {
+    if (!p) return;
+    {
+        core::OnDevice other(p->peer);
+        if (p->work) {
+            cudaStreamSynchronize(p->work);
+            cudaStreamDestroy(p->work);
+        }
+        if (p->done) cudaEventDestroy(p->done);
+        if (p->b) cudaFree(p->b);
+    }
+    core::OnDevice here(p->device);
+    if (p->ready) cudaEventDestroy(p->ready);
+    delete p;
+}
+
+IndexPeer* open_index_peer(int device, int peer) {
+    if (device == peer) return nullptr;
+    auto* p = new IndexPeer{device, peer};
+    core::OnDevice here(device);
+    bool ok = cudaEventCreateWithFlags(&p->ready, cudaEventDisableTiming) == cudaSuccess;
+    {
+        core::OnDevice other(peer);
+        int cur = -1;
+        ok = ok && cudaGetDevice(&cur) == cudaSuccess && cur == peer &&
+             cudaMalloc(&p->b, sizeof(IndexPeer::Buffers)) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&p->work, cudaStreamNonBlocking) == cudaSuccess &&
+             cudaEventCreateWithFlags(&p->done, cudaEventDisableTiming) == cudaSuccess;
+    }
+    if (ok) return p;
+    cudaGetLastError();
+    close_index_peer(p);
+    return nullptr;
+}
+
+void indexer_select_pair(IndexPeer& p, const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos,
+                         int p0, int tokens, int step, void* local_ws, void* stream, unsigned plan, bool new_layer) {
+    using P = IndexPeer;
+    if (a.mode != IndexMode::Full || a.format != CacheFormat::Fp8 || a.n_embd != P::D || a.ratio != 2 ||
+        tokens > 2 * P::T || tokens < 2 || p0 < 0 || p0 > 2 * P::rows - tokens || step < 1 ||
+        step > index_batch_rows(P::scratch, (p0 + tokens) / 2 + 1, 1024, plan, IndexMode::Full))
+        throw std::invalid_argument("indexer_select_pair: bad shape");
+    // Keep original group boundaries where possible. Give the peer slightly
+    // less than half to pay for the two copies. A partial last tile is legal.
+    const int half = tokens / 2;
+    const int split = half >= step ? half / step * step : half;
+    const auto take = [](cudaError_t e) {
+        if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+    };
+    const auto run = [&](IndexerArgs args, const float* r, const float* in, const int32_t* positions,
+                         int offset, int length, void* ws, void* s) {
+        for (int t = 0; t < length; t += step) {
+            const int n = std::min(length - t, step);
+            IndexerArgs part = args;
+            part.n_comp = (p0 + offset + t + n) / 2;
+            part.out_ids += t * kTopK;
+            part.out_n += t;
+            indexer_select_batch(part, r + t * P::Q, in + t * P::D, positions + t, n, ws, s, plan);
+        }
+    };
+    cudaStream_t home = as_stream(stream);
+    take(cudaEventRecord(p.ready, home));
+    {
+        core::OnDevice other(p.peer);
+        auto* b = p.b;
+        take(cudaStreamWaitEvent(p.work, p.ready, 0));
+        const auto pull = [&](void* dst, const void* src, size_t bytes) {
+            take(cudaMemcpyPeerAsync(dst, p.peer, src, p.device, bytes, p.work));
+        };
+        const int visible = (p0 + split) / 2;
+        // Reuse only the immutable prefix within this layer and this chunk.
+        // A restored or rebound conversation always starts a new chunk.
+        if (new_layer || p.keys != a.comp_ik || p.next != p0) {
+            p.copied = 0;
+            pull(b->wq, a.w_q, sizeof(b->wq));
+            pull(b->wp, a.w_proj, sizeof(b->wp));
+            pull(b->freq, a.rope_freq, sizeof(b->freq));
+        }
+        const size_t off = (size_t) p.copied * kIdxRowBytes;
+        pull(b->ik + off, a.comp_ik + off, (size_t) visible * kIdxRowBytes - off);
+        p.copied = visible;
+        p.keys = a.comp_ik;
+        p.next = p0 + tokens;
+        pull(b->qr, qr, split * P::Q * sizeof(float));
+        pull(b->x, x, split * P::D * sizeof(float));
+        pull(b->pos, pos, split * sizeof(int32_t));
+        IndexerArgs peer = a;
+        peer.w_q = b->wq;
+        peer.w_proj = b->wp;
+        peer.rope_freq = b->freq;
+        peer.comp_ik = b->ik;
+        peer.out_ids = b->ids;
+        peer.out_n = b->n;
+        run(peer, b->qr, b->x, b->pos, 0, split, b->ws, p.work);
+        take(cudaMemcpyPeerAsync(a.out_ids, p.device, b->ids, p.peer, split * kTopK * sizeof(int32_t), p.work));
+        take(cudaMemcpyPeerAsync(a.out_n, p.device, b->n, p.peer, split * sizeof(int32_t), p.work));
+        take(cudaEventRecord(p.done, p.work));
+    }
+    IndexerArgs local = a;
+    local.out_ids += split * kTopK;
+    local.out_n += split;
+    run(local, qr + split * P::Q, x + split * P::D, pos + split, split, tokens - split, local_ws, stream);
+    take(cudaStreamWaitEvent(home, p.done, 0));
+}
 
 }  // namespace basalt::models::deepseek41

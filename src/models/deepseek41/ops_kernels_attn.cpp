@@ -1,7 +1,10 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
+#include "basalt/log.hpp"
 #include "models/deepseek41/ops_kernels_internal.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/tp_busy.hpp"
 
+#include "models/deepseek41/tp_heads.hpp"
 namespace basalt::models::deepseek41 {
 
 CompressArgs KernelOps::compress_args(int il) {
@@ -36,7 +39,7 @@ bool KernelOps::attn_impl(int il, int T, const float* x, float* out, void* strea
 }
 
 bool KernelOps::attention_rows(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows, const int32_t* pos,
-                    const float* x, float* out, void* stream, std::string& err) {
+                    const float* x, float* out, void* stream, std::string& err, unsigned writer_index) {
     KernelOps* ops[kMaxRows];
     if (n_segs < 1 || n_segs > kMaxRows || rows < 1 || rows > m_.batch_rows()) {
         err = "deepseek41: a batch window of " + std::to_string(rows) + " rows";
@@ -53,13 +56,19 @@ bool KernelOps::attention_rows(int il, int n_segs, LayerOps* const* segs, const 
             err = "deepseek41: window attention called for a window that was not staged";
             return false;
         }
+        if (writer_index) {
+            if (ops[i]->staged_T_!=1 || ops[i]->staged_pos_<0 || ops[i]->ctx_!=ctx_) writer_index=0;
+            for (int j=0; j<i; ++j) if (ops[i]==ops[j]) writer_index=0;
+        }
         covered += n[i];
     }
     if (covered != rows) {
         err = "deepseek41: window attention segments do not cover every row";
         return false;
     }
-    return attn_rows(il, n_segs, ops, row0, n, rows, pos, x, out, stream, err);
+    if (n_segs!=rows || rows<8 || rows>16 || fmt_!=CacheFormat::Fp8 || !m_.tp_heads() || !m_.tp_routes())
+        writer_index=0;
+    return attn_rows(il, n_segs, ops, row0, n, rows, pos, x, out, stream, err, writer_index);
 }
 
 const int32_t* KernelOps::window_positions(const int32_t* pos, int rows, void* stream) {
@@ -71,7 +80,7 @@ const int32_t* KernelOps::window_positions(const int32_t* pos, int rows, void* s
 // native_mmvq's columns), each segment's ring, compressor, indexer and sparse attention through its session's
 // state, as its own window of that many rows. `qpos`: the rows' positions on the device.
 bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* row0, const int* nr, int R, const int32_t* qpos,
-               const float* x, float* out, void* stream, std::string& err) {
+               const float* x, float* out, void* stream, std::string& err, unsigned writer_index) {
     const int ratio = g_.compress_ratio[(size_t) il];
     const int kind = ratio ? 1 : 0;
     auto W = [&](const char* s) { return m_.tensor(il, s); };
@@ -94,6 +103,19 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
+    const bool batch_index=indexing && (writer_index&1);
+    const bool batch_compress=compressing && (writer_index&2);
+    const auto tile_for = [&](int start, int count) {
+        WriterTile tile;
+        for (int j=0; j<count; ++j) {
+            auto* o=seg[start+j];
+            tile.key[j]=o->comp_ik_[ks];
+            tile.kv[j]=o->comp_kv_[ks];
+            tile.state[j]=o->st_kv_[ks];
+            tile.score[j]=o->st_sc_[ks];
+        }
+        return tile;
+    };
     IndexerArgs ia;
     const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
         ia.comp_ik = seg[i]->comp_ik_[ks];
@@ -129,7 +151,13 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
                 return false;
             }
-            for (int i = 0; i < n_segs; ++i) {
+            if (batch_compress) {
+                const auto ca=seg[0]->compress_args(il);
+                for (int i=0; i<R; i+=kMaxT) {
+                    const int count=std::min(kMaxT,R-i);
+                    compress_writers(ca,tile_for(i,count),x+(size_t)i*kAttnEmbd,qpos+i,count,cws_,br_[1]);
+                }
+            } else for (int i = 0; i < n_segs; ++i) {
                 const CompressArgs ca = seg[i]->compress_args(il);
                 const float* xs = x + (size_t) row0[i] * kAttnEmbd;
                 if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
@@ -150,7 +178,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             ia.w_q = (const uint16_t*) iqb->ptr;
             ia.w_proj = (const uint16_t*) ipj->ptr;
             ia.rope_freq = freq_[1];
-            index_seg(0);
+            if (!batch_index) index_seg(0);
         }
     }
 
@@ -168,12 +196,54 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
-        for (int i = 0; i < n_segs; ++i) {
-            if (i > 0) index_seg(i);
-            indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
+        const auto serial = [&] {
+            for (int i = 0; i < n_segs; ++i) {
+                if (i > 0 || batch_index) index_seg(i);
+                indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
+            }
+        };
+        if (!batch_index) serial();
+        else {
+            for (int i=0; i<R; i+=kMaxT) {
+                const int count=std::min(kMaxT,R-i);
+                auto a=ia;
+                a.out_ids=ids_+i*kTopK;
+                a.out_n=idn_+i;
+                a.cand_ids=cand_+i*kMaxCandBlocks;
+                a.cand_n=cand_n_+i;
+                // Keep one extra block beyond all visible rows so a compact
+                // level-two list takes exactly the original all-blocks test.
+                int max_rows=0;
+                for (int j=0; j<count; ++j)
+                    max_rows=std::max(max_rows,int((seg[i+j]->staged_pos_+1)/ratio));
+                a.n_comp=std::min(a.n_comp,((max_rows+7)/8+1)*8);
+                index_writers(a,tile_for(i,count),qr_+(size_t)i*kAttnQRank,x+(size_t)i*kAttnEmbd,
+                              qpos+i,count,iws_,br_[1]);
+            }
+            if (core::tp_busy::wide_check && !(checked_index_[il]&(1u<<R))) {
+                const auto snapshot = [&](std::vector<int32_t>& dst) {
+                    if (cudaStreamSynchronize(br_[1])!=cudaSuccess) return false;
+                    const auto add = [&](const int32_t* src, int count) {
+                        auto at=dst.size();
+                        dst.resize(at+count);
+                        return cudaMemcpy(dst.data()+at,src,count*sizeof(int32_t),cudaMemcpyDeviceToHost)==cudaSuccess;
+                    };
+                    return add(ids_,R*kTopK) && add(idn_,R) && (ia.mode!=IndexMode::Level1 ||
+                           (add(cand_,R*kMaxCandBlocks) && add(cand_n_,R)));
+                };
+                std::vector<int32_t> got,ref;
+                if (!snapshot(got)) return failed("writer selection snapshot");
+                serial();
+                if (!snapshot(ref)) return failed("serial selection snapshot");
+                if (got!=ref) { err="grouped index differs from single-session ranking"; return false; }
+                checked_index_[il]|=1u<<R;
+                basalt::log::info("basalt deepseek41","TP index exact %d layer %d values %zu",R,il,got.size());
+            }
         }
     }
-    if (touched(il, At::Qb)) {   // and before the heads' rotation
+    if (m_.tp_heads()) {
+        // The two Q-B matrices consume the same normalized latent after the branch join.
+    } else if (touched(il, At::Qb)) {   // and before the heads' rotation
         kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
         adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
         rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
@@ -183,7 +253,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     if (!after(br_[0], ms, br_ev_[4]) || ((compressing || indexing) && !after(br_[1], ms, br_ev_[5])))
         return failed("attention branch");
     const int sel = ratio ? kTopK : 0;
-    if (n_segs == 1) {
+    if (n_segs == 1 && !m_.tp_heads()) {
         const int32_t* dp = dpos(0);
         MqaArgs a;
         a.n_tokens = nr[0];
@@ -230,10 +300,25 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
                 ba.row_local[row0[i] + t] = (uint8_t) t;
             }
         }
+        if (auto* heads=m_.tp_heads()) {
+            // An eligible TP window runs layers 0..39 in order. Until
+            // either source changes, the same segment rows see exactly the
+            // preceding layer's selected IDs, KV and visibility limits.
+            // Always reload at a source layer, including the first in a
+            // new window. The sliding ring itself changes at every layer.
+            const bool same=(n_segs==2 || (writer_index&4)) && m_.tp_routes() && il>0 && ratio && !indexing && !compressing &&
+                index_source(il)>=0 && index_source(il)==index_source(il-1) && ks>=0 && kv_source(il-1)==ks &&
+                g_.compress_ratio[(size_t)il-1]==ratio;
+            return heads->decode(il,ba,xq2_,out,stream,err,same,batch_index,batch_compress);
+        }
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+    if (m_.tensor_pair()) {
+        attn_groups_q8(xq_, ow, R, oa_, stream);
+        return m_.tp_project(il, false, false, oa_, out, R, stream, err);
+    }
     attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);

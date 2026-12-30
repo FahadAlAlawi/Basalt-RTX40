@@ -116,7 +116,8 @@ public:
     bool init(std::string& err);
     bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
-    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
+    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x,
+                        const float* weights, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -189,6 +190,11 @@ private:
                     void* input_ready_event = nullptr);
     bool finish_share(Share& s, void* stream, std::string& err);
     void plan_peer();
+    void rebalance(int tl, const std::vector<int>& counts, const std::vector<int>& ram, int take,
+                   std::vector<uint8_t>& away) const;
+    std::vector<std::vector<int>> previous_counts_;
+    int peer_percent_ = 0;
+    bool sample_ = false;
     bool start_ahead();
     void release_done(bool wait_oldest);
     bool wait_ready(int64_t seq, std::string& err);

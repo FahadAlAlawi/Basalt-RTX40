@@ -1,8 +1,13 @@
 // src/models/deepseek41/ops_kernels.cpp - KernelOps setup, cache save and restore, batch opening and position staging.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "models/deepseek41/tp_routes.hpp"
+#include "models/deepseek41/tp_heads.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
+
+#include <algorithm>
+#include <cstdlib>
 
 namespace basalt::models::deepseek41 {
 
@@ -381,6 +386,8 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         tier_->grow();
     }
     if (!ensure_tier(err)) return false;
+    // Graph replay overwrites peer KV staging without re-entering decode().
+    if (auto* heads=m_.tp_heads()) heads->decoding();
     commit_window(pos, stream);
     if (T > 1) {
         win_pos0_ = pos;
@@ -455,6 +462,8 @@ bool KernelOps::ensure_positions(int64_t positions, std::string& err) {
             return true;
         }
         if (attempt == 0 && tier_) {
+            if (auto* routes=m_.tp_routes())
+                if (!routes->trim_decode(err)) return false;
             cudaDeviceSynchronize();
             tier_->shrink();
             continue;
@@ -606,6 +615,12 @@ core::ExpertTier::Reserve DsModel::tier_reserve(int card) const {
     // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
     // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
     r.copies = caches + mod_room;
+    // Keep the short prompt path available beside the tier of copies. The
+    // planner and the tier must agree on which bytes can hold experts.
+    static const int short_mib = std::getenv("BASALT_DS41_SHORT_MIB") ?
+        std::clamp(std::atoi(std::getenv("BASALT_DS41_SHORT_MIB")), 0, 4096) : 0;
+    if ((cards() == 2 || tensor_pair()) && d.native_experts && !d.stq_dq_bytes)
+        r.copies += (uint64_t) short_mib << 20;
     r.caches = caches;
     // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
     // caches are small) the largest chunk the context allows

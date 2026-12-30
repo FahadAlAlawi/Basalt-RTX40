@@ -264,12 +264,13 @@ public:
     CompressArgs compress_args(int il);
     bool attn_impl(int il, int T, const float* x, float* out, void* stream, std::string& err);
     bool attention_rows(int il, int n_segs, LayerOps* const* segs, const int* row0, const int* n, int rows, const int32_t* pos,
-                        const float* x, float* out, void* stream, std::string& err) override;
+                        const float* x, float* out, void* stream, std::string& err, unsigned writer_index = 0) override;
     const int32_t* window_positions(const int32_t* pos, int rows, void* stream) override;
 
     void* fixed_extra() const override { return extra_; }
     bool attn_rows(int il, int n_segs, KernelOps* const* seg, const int* row0, const int* nr, int R, const int32_t* qpos,
-                   const float* x, float* out, void* stream, std::string& err);
+                   const float* x, float* out, void* stream, std::string& err, unsigned writer_index = 0);
+    unsigned checked_index_[40]{};
     Staging staging() const { return expert_staging(m_); }
     core::ExpertTier::Reserve tier_reserve() const { return m_.tier_reserve(card_); }
     bool ensure_staging(std::string& err) override;
@@ -289,7 +290,7 @@ public:
                                   void* stream, std::string& err) override;
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
-                              std::string& err) override;
+                              std::string& err, void* rows_ready = nullptr, int segments = 1) override;
     void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
         overlap_fn_ = fn;
         overlap_ctx_ = ctx;

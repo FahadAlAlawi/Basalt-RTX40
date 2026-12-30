@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -81,6 +82,17 @@ void gu_rows_mixed(Rows rows, const NativeFmt& f, const uint8_t* blob, const voi
 bool kq256_kquant(int type) noexcept {
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
            type == GGML_TYPE_Q6_K;
+}
+
+// The exact rows share the multi-token implementation. Restrict the
+// singleton shortcut to the measured clamped 1214 shapes on AVX2.
+bool singleton_1214(const NativeFmt& f,int nt,bool avx2,bool avx512,bool vnni) {
+    static const bool enabled=[] {
+        const char* s=std::getenv("BASALT_DS41_TP_SINGLE");
+        return s && !std::strcmp(s,"1");
+    }();
+    return enabled && nt==1 && avx2 && !avx512 && !vnni && !f.tail && f.n_embd==5120 &&
+           f.n_ff==2304 && f.swiglu_limit>0 && f.gu_type==f.up_type;
 }
 
 bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni, bool avxvnni_int8) noexcept {
@@ -457,7 +469,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
+    const bool single_iq=singleton_1214(f,nt,avx2,avx512,avxvnni) &&
+        (f.gu_type==GGML_TYPE_IQ2_XS || f.gu_type==GGML_TYPE_IQ3_XXS);
+    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || single_iq) && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -564,10 +578,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // On AVX2 without VNNI, single-token IQ1_S and selected IQ2 formats benefit from the existing kernels.
-    // IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, and IQ1_M remain on the scalar path at nt=1.
+    // The 1214 trial also enables the IQ3_S down projection for a single row.
     const bool single_token_iq1s = nt == 1 && !avxvnni && f.d_type == GGML_TYPE_IQ1_S;
+    const bool single=singleton_1214(f,nt,avx2,avx512,avxvnni);
     const bool single_token_iq256 = nt == 1 && !avxvnni &&
-        (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS);
+        (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS || (single && f.d_type==GGML_TYPE_IQ3_S));
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);

@@ -325,6 +325,8 @@ int main() {
         double peer_ms = 0;
         struct Cut { int experts; int64_t rows; };
         std::vector<float> first;
+        using Share = basalt::prefill::PeerShare;
+        std::shared_ptr<Share::HostArena> arena;
         for (const Cut c : {Cut{8, 2048}, Cut{3, 700}}) {
             basalt::prefill::PeerShare::Dims d;
             d.n_embd = N;
@@ -338,7 +340,9 @@ int main() {
             d.launch_rows = c.rows;
             basalt::prefill::PeerShare share;
             std::string err;
-            if (!share.open(0, peer_dev, d, err)) throw std::runtime_error(err);
+            if (!arena) arena = Share::reserve_host(Share::arena_bytes(d));
+            if (!arena || !share.open(0, peer_dev, d, err, arena) || !share.using_arena())
+                throw std::runtime_error("mapped host buffer not acquired: " + err);
             cudaEvent_t a, b;
             cudaEventCreate(&a);
             cudaEventCreate(&b);
@@ -397,7 +401,8 @@ int main() {
             d.launch_rows = 2048;
             basalt::prefill::PeerShare share;
             std::string err;
-            if (!share.open(0, peer_dev, d, err)) throw std::runtime_error(err);
+            if (!share.open(0, peer_dev, d, err, arena) || !share.using_arena())
+                throw std::runtime_error("mapped host buffer not reacquired: " + err);
             basalt::prefill::PeerShare::Layer Lz = L;
             Lz.zero_copy = (mmq::read_past_bytes(kGu, N) == 0 && mmq::read_past_bytes(kDown, FF) == 0);
             cudaEvent_t a, b;
@@ -479,7 +484,10 @@ int main() {
                 for (int sb : {1, 3, 6}) {
                     dd.stage_bufs = sb;
                     basalt::prefill::PeerShare deep;
-                    if (!deep.open(0, peer_dev, dd, err)) throw std::runtime_error(err);
+                    // The outer share still owns the same block. Also check an undersized block.
+                    auto other = sb == 3 ? Share::reserve_host(Share::arena_bytes(dd) - 1) : arena;
+                    if (!other || !deep.open(0, peer_dev, dd, err, other)) throw std::runtime_error(err);
+                    if (deep.using_arena()) ++fail;
                     if (deep.stage_capacity() != dd.stage_bufs * dd.launch_experts) ++fail;
                     bool deep_active = false;
                     bool cpu_copy_same = true;
@@ -526,6 +534,7 @@ int main() {
             cudaFree(dacc);
         }
 
+        std::printf("peer share mapped host: reused, busy and undersized fallbacks tested\n");
         // a double-precision reference on a sample of rows (FP32 activations, ggml's dequantized weights)
         double worst = 0;
         for (int e = 0; e < E; e += 5)

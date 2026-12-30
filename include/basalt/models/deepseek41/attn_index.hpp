@@ -146,6 +146,19 @@ struct IndexerArgs {
     int32_t* out_n = nullptr;           ///< [T] int32: number of valid ids
 };
 
+// Independent one-token sessions on the same model and stream. The workspace
+// is still sized for kMaxT, so wider windows submit multiple tiles in order.
+struct WriterTile {
+    float* state[kMaxT]{};
+    float* score[kMaxT]{};
+    uint8_t* kv[kMaxT]{};
+    uint8_t* key[kMaxT]{};
+};
+void compress_writers(const CompressArgs&, const WriterTile&, const float* x, const int32_t* pos,
+                      int writers, void* workspace, void* stream);
+void index_writers(const IndexerArgs&, const WriterTile&, const float* qr, const float* x, const int32_t* pos,
+                   int writers, void* workspace, void* stream);
+
 /// qr[T][1280] is the q_a-normed query latent, x[T][n_embd] the attention-normed input.
 /// score(q, j) = sum_h relu(iq[h] . ik[j]) * iw[h] / sqrt(32*128), iw = w_proj . x, iq = rope(w_q . qr), rounded as
 /// an index key in the Fp8 format.

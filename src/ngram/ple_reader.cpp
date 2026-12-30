@@ -17,6 +17,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -659,14 +660,45 @@ void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_byt
     if (m > 0) platform::advise_willneed(addrs, sizes, m);
 }
 
-PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
+PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw, unsigned ram_threads) {
     Impl& m = *impl_;
     if (m.ram_mode) {
         const uint32_t rb = m.row_bytes;
-        for (size_t i = 0; i < n; ++i) {
-            uint8_t* dst = out_raw + i * rb;
-            if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
-            else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
+        if (ram_threads && n >= 49152 && rb == 264) {
+            // Independent output ranges; keep each read-ahead inside its own range.
+            // Join before publishing the ticket, even if a thread cannot be started.
+            const auto copy = [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+                    if (end - i > 16 && rows[i + 16] < m.n_rows) {
+                        const auto* p = m.mapped_data + (uint64_t) rows[i + 16] * rb;
+                        for (unsigned j = 0; j < 264; j += 64) __builtin_prefetch(p + j, 0, 1);
+                    }
+#endif
+                    uint8_t* dst = out_raw + i * rb;
+                    if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
+                    else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
+                }
+            };
+            const unsigned parts = std::min(ram_threads, 8u);
+            const size_t step = n / parts;
+            std::jthread helpers[7];
+            size_t start = 0;
+            for (unsigned i = 1; i < parts; ++i) {
+                try {
+                    helpers[i-1] = std::jthread(copy, start, start + step);
+                } catch (const std::system_error&) {
+                    break;   // the caller also copies all unassigned rows
+                }
+                start += step;
+            }
+            copy(start, n);
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                uint8_t* dst = out_raw + i * rb;
+                if (rows[i] >= m.n_rows) std::memset(dst, 0, rb);
+                else std::memcpy(dst, m.mapped_data + (uint64_t) rows[i] * rb, rb);
+            }
         }
         std::lock_guard<std::mutex> lk(m.mu);
         const uint32_t id = m.next_ticket++;

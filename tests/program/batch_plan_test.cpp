@@ -92,6 +92,9 @@ void prompt_windows() {
     check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
+    const int base = windows;
+    check(prompt_decode_windows(start - std::chrono::seconds(1), ready, next, 2) && windows == base + 2,
+          "busy split admission caps the time budget at one pair of windows");
 
     using basalt::program::serve::plan_prompt_grid;
     using basalt::program::serve::PromptGridSlice;
@@ -221,6 +224,35 @@ void prompt_yield() {
     check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
 
     using basalt::program::serve::prompt_first_windows;
+    {
+        using basalt::program::serve::short_admission_due;
+        using Time = std::chrono::steady_clock::time_point;
+        using Ms = std::chrono::milliseconds;
+        struct Writer {
+            bool active = true, swapped = false, stop = false, gap_armed = false;
+            int produced = 1, max_new = 10;
+            Time t0{}, last_emit{};
+        };
+        std::vector<Writer> writers(2);
+        const auto due = [&](int now) { return short_admission_due(writers, Time{} + Ms(now), 500); };
+        writers[0].active = false;
+        check(!short_admission_due(writers, Time{} + Ms(1000), 0), "short admission pacing defaults off");
+        check(!due(499) && due(500), "an initial token counts before the first window");
+        writers[1].last_emit = Time{} + Ms(450);
+        writers[1].gap_armed = true;
+        check(!due(949) && due(950), "a window resets the due time");
+        writers[1].swapped = true;
+        check(!due(1000), "a preempted writer does not delay admission");
+        writers[1].swapped = false;
+        writers[1].stop = true;
+        check(!due(1000), "a stopped writer does not delay admission");
+        writers[1].stop = false;
+        writers[1].produced = writers[1].max_new;
+        check(!due(1000), "a finished writer does not delay admission");
+        writers[0].active = true;
+        writers[0].produced = 0;
+        check(due(1000), "a deferred first token also gets a turn");
+    }
     struct Slot { bool active; int produced; int max_new; bool stop = false; bool swapped = false; };
     std::vector<Slot> slots = {{false, 0, 20}, {true, 0, 64}, {true, 3, 64}};
     int windows = 0;
@@ -643,6 +675,24 @@ int run_batch_plan_test() {
         check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
     }
 
+    {   // A short TP2 calibration still needs both valid timing and a useful spread of widths.
+        basalt::program::serve::DraftCost fast, ordinary;
+        for (auto* dc : {&fast, &ordinary}) dc->set_experts(384, 6);
+        fast.early_fit(true);
+        const Joint prompt(2, std::vector<double>(8, 0.9));
+        for (int i=0;i<8;++i) {
+            const auto share=fast.shares(prompt,9,64);
+            check(share[0]+share[1]<=8, "DraftCost: bounded initial probe");
+            fast.observe(6,46.);
+            ordinary.observe(6,46.);
+        }
+        fast.observe(2,0.);
+        check(!fast.ready(), "DraftCost: repeated widths do not identify a slope");
+        fast.observe(2,24.);
+        ordinary.observe(2,24.);
+        check(fast.ready() && !ordinary.ready() && fast.predict(8)>fast.predict(2),
+              "DraftCost: early fit is opt-in and reflects measured cost");
+    }
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
         basalt::program::serve::DraftCost dc;
         dc.set_experts(384, 8);
