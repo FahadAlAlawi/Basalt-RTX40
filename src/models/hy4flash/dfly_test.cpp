@@ -7,6 +7,7 @@
 
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
+#include "model_file_fixture.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -109,47 +110,6 @@ bool parse(const std::string& text, DflyPack& out, std::string& err, uint64_t se
     return parse_dfly_meta(j, sec, out, err);
 }
 
-void test_pack_record() {
-    const auto tensors = real_tensors(5);
-    DflyPack p;
-    std::string err;
-    CHECK(parse(meta_text(tensors), p, err, 4096));
-    CHECK(p.present);
-    CHECK(p.dims.layers == 5 && p.dims.mask_id == 120009 && p.dims.topk == 2048);
-    CHECK(p.dims.kv_layers == (std::vector<int>{25, 29, 33, 37, 41}));
-    CHECK(p.tensors.size() == 87);   // the checkpoint's count: 5 x 15 + 12
-    CHECK(p.tensors.begin()->second.offset >= 4096 + 1000);   // offsets are the section's plus the record's
-    CHECK(dfly_check_shapes(p.tensors, p.dims, err));
-    CHECK(p.dims.E == 3072 && p.dims.q_lora == 1024 && p.dims.heads == 32 && p.dims.ffn == 9216 && p.dims.hc_ffn == 3072);
-    // the drafter's bytes: 0.85B parameters in BF16 is the 1.69 GB the model card gives
-    uint64_t bytes = 0;
-    for (const DflySpec& s : dfly_specs(p.dims)) bytes += s.elems() * 2;
-    CHECK(dfly_specs(p.dims).size() == 87);
-    CHECK(bytes > 1'680'000'000ull && bytes < 1'700'000'000ull);
-
-    // absent, a wrong shape, a missing tensor, a window of the context, a layer count that disagrees: refused or not present
-    CHECK(parse("null", p, err) && !p.present);
-    auto bad = tensors;
-    bad["3.mlp.up_proj.weight"].shape = {9216, 3071};
-    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
-    bad = tensors;
-    bad["0.self_attn.linear_gate.weight"].shape = {100, 3072};   // not a multiple of 256
-    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
-    bad = tensors;
-    bad["final_norm.weight"].shape = {0};
-    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
-    bad = tensors;
-    bad.erase("mtp_fusion.gate");
-    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
-    CHECK(!parse(meta_text(tensors).replace(meta_text(tensors).find("\"context_local_window\":0"), 24, "\"context_local_window\":64"), p, err));
-    std::string s = meta_text(tensors);
-    s.replace(s.find("\"layers\":5"), 10, "\"layers\":4");
-    CHECK(!parse(s, p, err));
-    s = meta_text(tensors);
-    s.replace(s.find("\"dtype\":\"BF16\""), 14, "\"dtype\":\"F32\"");
-    CHECK(!parse(s, p, err));
-}
-
 void test_logit_correction_record() {
     auto tensors = real_tensors(5);
     for (const char* suffix : {"hidden_norm.weight", "embed_norm.weight", "gate_proj.weight", "up_proj.weight"}) {
@@ -186,6 +146,50 @@ void test_logit_correction_record() {
     }
 }
 
+void test_pack_record() {
+    const auto tensors = real_tensors(5);
+    DflyPack p;
+    std::string err;
+    CHECK(parse(meta_text(tensors), p, err, 4096));
+    CHECK(p.present);
+    CHECK(p.dims.layers == 5 && p.dims.mask_id == 120009 && p.dims.topk == 2048);
+    CHECK(p.dims.kv_layers == (std::vector<int>{25, 29, 33, 37, 41}));
+    CHECK(p.tensors.size() == 87);   // the checkpoint's count: 5 x 15 + 12
+    CHECK(p.tensors.begin()->second.offset >= 4096 + 1000);   // offsets are the section's plus the record's
+    CHECK(dfly_check_shapes(p.tensors, p.dims, err));
+    CHECK(p.dims.E == 3072 && p.dims.q_lora == 1024 && p.dims.heads == 32 && p.dims.ffn == 9216 && p.dims.hc_ffn == 3072);
+    // the drafter's bytes: 0.85B parameters in BF16 is the 1.69 GB the model card gives
+    uint64_t bytes = 0;
+    for (const DflySpec& s : dfly_specs(p.dims)) bytes += s.elems() * 2;
+    CHECK(dfly_specs(p.dims).size() == 87);
+    int q4_count = 0;
+    for (const auto& s : dfly_specs(p.dims)) q4_count += s.q4;
+    CHECK(q4_count == 5 * p.dims.layers);
+    CHECK(bytes > 1'680'000'000ull && bytes < 1'700'000'000ull);
+
+    // absent, a wrong shape, a missing tensor, a window of the context, a layer count that disagrees: refused or not present
+    CHECK(parse("null", p, err) && !p.present);
+    auto bad = tensors;
+    bad["3.mlp.up_proj.weight"].shape = {9216, 3071};
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
+    bad["0.self_attn.linear_gate.weight"].shape = {100, 3072};   // not a multiple of 256
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
+    bad["final_norm.weight"].shape = {0};
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    bad = tensors;
+    bad.erase("mtp_fusion.gate");
+    CHECK(parse(meta_text(bad), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
+    CHECK(!parse(meta_text(tensors).replace(meta_text(tensors).find("\"context_local_window\":0"), 24, "\"context_local_window\":64"), p, err));
+    std::string s = meta_text(tensors);
+    s.replace(s.find("\"layers\":5"), 10, "\"layers\":4");
+    CHECK(!parse(s, p, err));
+    s = meta_text(tensors);
+    s.replace(s.find("\"dtype\":\"BF16\""), 14, "\"dtype\":\"F32\"");
+    CHECK(!parse(s, p, err));
+}
+
 void test_draft_count() {
     DflyDims d;
     for (int rank : {0, 128}) {
@@ -199,19 +203,6 @@ void test_draft_count() {
         CHECK(d.draft_count(2, 60, 64) == 2);
         CHECK(d.draft_count(8, 60, 64) == 3);
         CHECK(d.draft_count(8, 63 - limit, 64) == limit);
-    }
-}
-
-void test_sampled_chance() {
-    CHECK(std::abs(dfly_sampled_chance(0.5f, 0.5f) - 0.2f) < 1e-6f);
-    for (float c : {0.f, 0.1f, 0.5f, 0.9f, 1.f}) {
-        float prev = 0.f;
-        for (float p : {0.f, 0.1f, 0.5f, 0.9f, 1.f}) {
-            const float q = dfly_sampled_chance(c, p);
-            CHECK(q > prev && q < 1.f);
-            CHECK(q == dfly_sampled_chance(p, c));
-            prev = q;
-        }
     }
 }
 
@@ -229,6 +220,19 @@ void test_source_row() {
     CHECK(dfly_source_row(100, hid, sel, 5, 200) == -1);
     CHECK(dfly_source_row(100, 0x3u, sel, 5, 103) == -1);  // no hidden state for row 2
     CHECK(dfly_source_row(-1, hid, sel, 5, 1) == -1);      // invalidated
+}
+
+void test_sampled_chance() {
+    CHECK(std::abs(dfly_sampled_chance(0.5f, 0.5f) - 0.2f) < 1e-6f);
+    for (float c : {0.f, 0.1f, 0.5f, 0.9f, 1.f}) {
+        float prev = 0.f;
+        for (float p : {0.f, 0.1f, 0.5f, 0.9f, 1.f}) {
+            const float q = dfly_sampled_chance(c, p);
+            CHECK(q > prev && q < 1.f);
+            CHECK(q == dfly_sampled_chance(p, c));
+            prev = q;
+        }
+    }
 }
 
 void test_draft_loop() {
@@ -512,10 +516,10 @@ void test_engram_bounds() {
 int main() {
     test_pack_record();
     test_logit_correction_record();
-    test_draft_count();
-    test_sampled_chance();
     test_engram_bounds();
+    test_draft_count();
     test_source_row();
+    test_sampled_chance();
     test_draft_loop();
     test_flags();
     test_exact_verify();

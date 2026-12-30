@@ -174,7 +174,7 @@ struct GemmArgs {
     int n, w_cols, half, row_tiles;
     float gate_softcap, up_softcap;
     bool gelu;
-    uint8_t* mx_codes;   // the plain product's squared-ReLU rows as MXFP8 planes (codes, then scales), in place of dst
+    uint8_t* mx_codes;   // fused MXFP8 activation planes (relu2_act on plain product, swiglu_act on SWIGLU) in place of dst
     uint8_t* mx_scales;
     float relu2_cap;
 };

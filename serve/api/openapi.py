@@ -28,6 +28,8 @@ def _err():
 
 
 def _schemas() -> dict:
+    effort = ("The model's effort tiers are listed highest first in `reasoning.supported_efforts` at `/v1/models`. "
+              "Depending on the model, `none` or `minimal` may still produce reasoning tokens.")
     text_part = {"type": "object", "properties": {"type": {"type": "string"}, "text": {"type": "string"}},
                  "required": ["type"]}
     image_part = {"type": "object", "properties": {"type": {"type": "string"},
@@ -48,10 +50,17 @@ def _schemas() -> dict:
         {"properties": {"type": {"enum": image_types}}, "required": ["type", "uuid"]},
         {"properties": {"type": {"enum": ["image_url", "input_image"]}, "image_url": {"type": "null"}},
          "required": ["type", "image_url"]}]}}
+    # A namespace member or a flat Chat tool can omit the type. Top-level Responses tools must name it.
+    flat_tool = {"type": "object", "properties": {
+        "type": {"type": "string", "enum": ["function", "custom"]},
+        "name": {"type": "string", "minLength": 1}, "description": {"type": "string"},
+        "parameters": {"type": "object"}, "strict": {"type": "boolean"},
+        "format": {"type": "object"}}, "required": ["name"]}
+    response_tools = {"type": "array", "items": _ref("ResponsesTool")}
     return {
         "Error": {"type": "object", "properties": {"error": {"type": "object", "properties": {
-            "message": {"type": "string"}, "type": {"type": "string"}, "param": {"type": "string"},
-            "code": {"type": "string"}}}}},
+            "message": {"type": "string"}, "type": {"type": "string"}, "param": {"type": ["string", "null"]},
+            "code": {"type": ["string", "null"]}}}}},
         "Usage": {"type": "object", "properties": {
             "prompt_tokens": {"type": "integer"}, "completion_tokens": {"type": "integer"},
             "total_tokens": {"type": "integer"},
@@ -102,12 +111,16 @@ def _schemas() -> dict:
                                   {"type": "null"}]},
             "name": {"type": "string"}, "tool_call_id": {"type": "string"},
             "tool_calls": {"type": "array", "items": {"type": "object"}},
-            "reasoning_content": {"type": "string"}}, "required": ["role"]},
-        "Tool": {"type": "object", "properties": {
-            "type": {"type": "string", "enum": ["function", "custom"]},
-            "name": {"type": "string"}, "description": {"type": "string"},
-            "parameters": {"type": "object"}, "strict": {"type": "boolean"},
-            "format": {"type": "object"}}, "required": ["type", "name"]},
+            "reasoning_content": {"type": "string"}, "reasoning": {"type": "string"}}, "required": ["role"]},
+        "Tool": {**flat_tool, "required": ["type", "name"]},
+        "ToolNamespace": {"type": "object", "required": ["type", "name"], "properties": {
+            "type": {"const": "namespace"}, "name": {"type": "string", "minLength": 1},
+            "description": {"type": ["string", "null"]}, "tools": {"type": "array", "items": flat_tool}}},
+        "ResponsesTool": {"oneOf": [
+            _ref("Tool"), _ref("ToolNamespace"),
+            {"type": "object", "required": ["type"], "properties": {
+                "type": {"const": "tool_search"}, "execution": {"const": "client"}, "name": {"const": "tool_search"},
+                "description": {"type": "string"}, "parameters": {"type": "object"}}}]},
         # Chat Completions names a function tool's shape inside "function"; Responses and the custom tools name
         # it on the tool itself
         "ChatTool": {"anyOf": [
@@ -118,12 +131,7 @@ def _schemas() -> dict:
                     "parameters": {"type": "object"}, "strict": {"type": "boolean"}},
                     "required": ["name"]}},
                 "required": ["type", "function"]},
-            {"type": "object", "properties": {
-                "type": {"type": "string", "enum": ["function", "custom"]},
-                "name": {"type": "string"}, "description": {"type": "string"},
-                "parameters": {"type": "object"}, "strict": {"type": "boolean"},
-                "format": {"type": "object"}},
-                "required": ["name"]}],
+            flat_tool],
             "additionalProperties": True},
         "CompletionRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
@@ -176,7 +184,7 @@ def _schemas() -> dict:
                 "type": {"type": "string", "enum": ["text", "json_object", "json_schema"]},
                 "json_schema": {"type": "object"}},
                 "description": "`json_object` and `json_schema` are held to their schema by the engine's grammar"},
-            "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
+            "reasoning_effort": {"type": "string", "description": effort},
             "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
             "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
             "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
@@ -203,26 +211,47 @@ def _schemas() -> dict:
                     "tool_calls": {"type": "array"}, "reasoning_content": {"type": ["string", "null"]}}},
                 "finish_reason": {"type": ["string", "null"]}}}},
             "usage": _ref("Usage")}},
+        "ResponsesContentPart": {"anyOf": [
+            {"allOf": [_ref("ContentPart"), without_uuid_images]},
+            _ref("ImageUploadPart"), _ref("ImageReferencePart")]},
         "ResponsesInputItem": {"oneOf": [
             {"type": "object", "properties": {"type": {"const": "message"}, "role": {"type": "string"},
                                               "content": {"oneOf": [{"type": "string"},
-                                                                    {"type": "array", "items": _ref("ContentPart")}]}}},
-            {"type": "object", "properties": {"type": {"const": "reasoning"}, "summary": {"type": "array"},
+                                                                    {"type": "array", "items": _ref("ResponsesContentPart")}]}}},
+            {"type": "object", "required": ["type"], "properties": {"type": {"const": "reasoning"}, "summary": {"type": "array"},
                                               "content": {"type": "array"}}},
-            {"type": "object", "properties": {"type": {"const": "function_call"}, "call_id": {"type": "string"},
-                                              "name": {"type": "string"}, "arguments": {"type": "string"}}},
-            {"type": "object", "properties": {"type": {"const": "function_call_output"}, "call_id": {"type": "string"},
-                                              "output": {}}}]},
+            {"type": "object", "required": ["type", "name"], "properties": {
+                "type": {"const": "function_call"}, "call_id": {"type": "string"}, "name": {"type": "string", "minLength": 1},
+                "namespace": {"type": ["string", "null"]}, "arguments": {"type": ["string", "object"]}}},
+            {"type": "object", "required": ["type", "name"], "properties": {
+                "type": {"const": "custom_tool_call"}, "call_id": {"type": "string"}, "name": {"type": "string", "minLength": 1},
+                "namespace": {"type": ["string", "null"]}, "input": {"type": "string"}}},
+            {"type": "object", "required": ["type"], "properties": {
+                "type": {"const": "tool_search_call"}, "call_id": {"type": "string"}, "execution": {"const": "client"},
+                "arguments": {"type": ["object", "string"]}}},
+            {"type": "object", "required": ["type"], "properties": {
+                "type": {"const": "tool_search_output"}, "call_id": {"type": "string"}, "execution": {"const": "client"},
+                "tools": {"oneOf": [{"type": "string"},
+                                    {"type": "array", "items": {"oneOf": [flat_tool, _ref("ToolNamespace")]}}]}}},
+            {"type": "object", "required": ["type", "tools"], "properties": {
+                "type": {"const": "additional_tools"}, "tools": response_tools}},
+            {"type": "object", "required": ["type"], "properties": {
+                "type": {"enum": ["function_call_output", "custom_tool_call_output"]}, "call_id": {"type": "string"},
+                "output": {"description": "Tool output may include input_image parts with UUIDs.",
+                           "anyOf": [{"type": "string"}, _ref("ResponsesContentPart"),
+                                     {"type": "array", "items": {"anyOf": [
+                                         {"type": "string"}, _ref("ResponsesContentPart")]}}]}}}]},
         "ResponsesRequest": {"type": "object", "properties": {
             "model": {"type": "string"},
             "input": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ResponsesInputItem")}]},
-            "instructions": {"type": "string"},
+            "instructions": {"oneOf": [{"type": "string"},
+                                       {"type": "array", "items": _ref("ResponsesContentPart")}]},
             "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides one channel: `reasoning_summary_text` when `reasoning.summary` asks for a summary, else `reasoning_text`"},
             "stream_options": {"type": "object"},
-            "tools": {"type": "array", "items": _ref("Tool")},
+            "tools": response_tools,
             "tool_choice": {"description": "as on Chat Completions"},
             "reasoning": {"type": "object", "properties": {
-                "effort": {"description": "the model's effort tiers; `none` leaves thinking off"},
+                "effort": {"description": effort},
                 "summary": {"type": ["string", "null"], "enum": ["auto", "concise", "detailed", "none", None], "description": "`auto`, `concise` or `detailed` sends the thinking only on the summary channel (the item's `summary`, the `response.reasoning_summary_*` events), the raw thinking whatever the level; omitted, `null` or `none` sends it only as `reasoning_text` (the item's `content`, the `response.reasoning_text.*` events)"}}},
             "text": {"type": "object", "properties": {"format": {"type": "object"}}},
             "max_output_tokens": {"type": "integer"},
@@ -237,7 +266,7 @@ def _schemas() -> dict:
             "required": ["input"], "additionalProperties": True},
         "ResponseObject": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "response"}, "created_at": {"type": "integer"},
-            "status": {"type": "string", "enum": ["completed", "failed", "in_progress"]},
+            "status": {"type": "string", "enum": ["completed", "failed", "in_progress", "incomplete"]},
             "error": {"type": ["object", "null"]}, "incomplete_details": {"type": ["object", "null"]},
             "model": {"type": "string"}, "output": {"type": "array", "items": {"type": "object"}},
             "usage": _ref("Usage"), "store": {"type": "boolean"}}},
@@ -248,7 +277,7 @@ def _schemas() -> dict:
             {"type": "object", "properties": {"type": {"const": "tool_use"}, "id": {"type": "string"},
                                               "name": {"type": "string"}, "input": {"type": "object"}}},
             {"type": "object", "properties": {"type": {"const": "tool_result"}, "tool_use_id": {"type": "string"},
-                                              "content": {}}}]},
+                                              "is_error": {"type": "boolean"}, "content": {}}}]},
         "MessagesInputBlock": {"anyOf": [
             {"allOf": [_ref("MessagesBlock"), without_uuid_images]}, *uuid_images]},
         "MessagesRequest": {"type": "object", "properties": {
@@ -271,7 +300,7 @@ def _schemas() -> dict:
             "model": {"type": "string"},
             "messages": {"type": "array", "items": {"type": "object", "properties": {
                 "role": {"type": "string", "enum": ["user", "assistant"]},
-                "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("MessagesBlock")}]}}},
+                "content": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("MessagesInputBlock")}]}}},
                 "required": ["role"]},
             "system": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "object"}}]},
             "tools": {"type": "array", "items": {"type": "object"}},
@@ -288,14 +317,35 @@ def _schemas() -> dict:
             "usage": {"type": "object", "properties": {"input_tokens": {"type": "integer"},
                                                        "output_tokens": {"type": "integer"},
                                                        "reasoning_wrap_up": _WRAP_UP}}}},
-        "Model": {"type": "object", "properties": {
+        "Model": {"type": "object", "required": ["id", "object", "created", "owned_by", "status", "meta"], "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
-            "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
+            "owned_by": {"type": "string"}, "source": {"type": "string"},
+            "status": {"type": "object", "required": ["value"], "properties": {
+                "value": {"type": "string", "enum": ["starting", "loading", "loaded", "unloaded", "failed"],
+                          "description": "starting while the server checks the model; loading while it loads or wakes"},
+                "error": {"type": "string", "description": "why the check or load failed"}}},
+            "asleep": {"type": "boolean"},
+            "parked_mib": {"type": ["integer", "null"], "description": "RAM held for a parked model, null if not parked"},
+            "running": {"type": "integer", "description": "requests granted to this model with max-loaded-models above one"},
+            "queued": {"type": "integer", "description": "requests waiting for this model with max-loaded-models above one"},
+            "basalt": {"type": "object", "properties": {
+                "gpus": {"type": "integer"}, "gpu_ids": {"type": "array", "items": {"type": "integer"}},
+                "kv": {"type": "string"}, "slots": {"type": "integer"}, "video": {"type": "boolean"}}},
+            "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
+            "meta": {"type": "object", "required": ["n_ctx"], "properties": {
+                "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
+            "architecture": {"type": "object", "required": ["input_modalities", "output_modalities"], "properties": {
+                "input_modalities": {"type": "array", "items": {"type": "string", "enum": ["text", "image", "video"]}},
+                "output_modalities": {"type": "array", "items": {"type": "string", "enum": ["text"]}}}},
+            "kv": {"type": "object", "properties": {
+                "supported": {"type": "array", "items": {"type": "string"}},
+                "default": {"type": "string"},
+                "experimental": {"type": "array", "items": {"type": "string"}}}},
             "parent": {"type": "string", "description": "an adapter entry: the id of the model whose engine it runs on"},
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
                 "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},
-        "ModelList": {"type": "object", "properties": {
+        "ModelList": {"type": "object", "required": ["object", "data", "models"], "properties": {
             "object": {"const": "list"}, "data": {"type": "array", "items": _ref("Model")},
             "models": {"type": "array", "items": _ref("Model")}}},
         "TokenizeRequest": {"type": "object", "properties": {
@@ -356,13 +406,12 @@ def _paths() -> dict:
         "/v1/completions/stream": {"post": {
             "tags": ["Chat"], "summary": "a streaming-input session: the body's lines feed it as it runs",
             "operationId": "createCompletionStream",
-            "requestBody": {"required": True, "content": {"application/x-ndjson": {
-                "schema": _ref("SessionRequest"),
+            "requestBody": {"required": True, "content": {"application/x-ndjson": {"schema": _ref("SessionRequest")}},
                 "description": "NDJSON: the first line is the request object (SessionRequest); every line after "
                                "is one input chunk, {\"prompt\": text} or {\"prompt_tokens\": [ids]}, optionally "
                                "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
                                "session's context. The body's end ends the session's input. Chunked or by "
-                               "Content-Length."}}},
+                               "Content-Length."},
             "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
                                                   "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "
                                                   "JSON object under \"stream\": false",
@@ -378,20 +427,24 @@ def _paths() -> dict:
                                                      "400": _err(), "401": _err()}})},
         "/v1/messages/count_tokens": {"post": post(
             "Messages", "countTokens", "the prompt's token count", "CountTokensRequest",
-            {"responses": {"200": {"description": "the token count",
+            {"parameters": [image_session_parameter],
+             "responses": {"200": {"description": "the token count", "headers": image_session_headers,
                                    "content": {"application/json": {"schema": _ref("CountTokensResponse")}}},
                            "400": _err(), "401": _err()}})},
         "/v1/responses": {"post": post("Responses", "createResponse", "one stateless response, streamed or not",
                                        "ResponsesRequest",
-                                       {"responses": {"200": {"description": "the response object, or `text/event-stream` events under `stream`",
+                                       {"parameters": [image_session_parameter],
+                                        "responses": {"200": {"description": "the response object, or `text/event-stream` events under `stream`",
+                                                              "headers": image_session_headers,
                                                               "content": {"application/json": {"schema": _ref("ResponseObject")},
                                                                           "text/event-stream": {"schema": {"type": "string"}}}},
                                                       "400": _err(), "401": _err()}})},
-        "/v1/models": {"get": {"tags": ["Models"], "summary": "the loaded models", "operationId": "listModels",
+        "/v1/models": {"get": {"tags": ["Models"], "summary": "the configured models and their status", "operationId": "listModels",
+                               "description": "Includes models still starting and those whose checks failed. Their capabilities are not yet known.",
                                "responses": {"200": {"description": "the list",
                                                      "content": {"application/json": {"schema": _ref("ModelList")}}},
                                              "401": _err()}}},
-        "/v1/models/{model}": {"get": {"tags": ["Models"], "summary": "one loaded model", "operationId": "getModel",
+        "/v1/models/{model}": {"get": {"tags": ["Models"], "summary": "one configured model by id and its status", "operationId": "getModel",
                                        "parameters": [{"name": "model", "in": "path", "required": True,
                                                        "schema": {"type": "string"}}],
                                        "responses": {"200": {"description": "the model",

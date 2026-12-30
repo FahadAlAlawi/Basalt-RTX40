@@ -49,7 +49,9 @@ __global__ void __launch_bounds__(32 * GP_S)
                                 const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
                                 int64_t T, int64_t K) {
     constexpr int GP_NF = 2 * GP_HV / 8;
-    __shared__ __align__(16) float part[GP_S][16][2 * GP_HV];   // 48 KiB
+    // gate and beta meet in the same buffer one half at a time, so the flat form's partial sums stay under sm_89's
+    // 48 KiB (the 64-head form's full 2 x GP_HV slice is 64 KiB, over the limit).
+    __shared__ __align__(16) float part[GP_S][16][GP_HV];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int rank = warp;
     const int64_t tile0 = (int64_t) blockIdx.x * 16, t0 = tile0;
@@ -126,21 +128,38 @@ __global__ void __launch_bounds__(32 * GP_S)
             }
         }
     }
+    // gate and beta in two passes: the gate half (heads 0 .. GP_HV - 1) writes, reduces and emits first, then the beta
+    // half reuses the same buffer. Each half sums its GP_S ranks in order, so the bits are the cluster form's.
 #pragma unroll
-    for (int j = 0; j < GP_NF; ++j) {
+    for (int j = 0; j < GP_NF / 2; ++j) {
         *reinterpret_cast<float2*>(&part[warp][g][8 * j + 2 * c]) = make_float2(acc[j][0], acc[j][1]);
         *reinterpret_cast<float2*>(&part[warp][g + 8][8 * j + 2 * c]) = make_float2(acc[j][2], acc[j][3]);
     }
     __syncthreads();
     for (int idx = tid; idx < 16 * GP_HV; idx += 32 * GP_S) {
         const int tl = idx / GP_HV, h = idx % GP_HV;
-        float a = 0.f, b = 0.f;
+        float a = 0.f;
 #pragma unroll
-        for (int q = 0; q < GP_S; ++q) { a += part[q][tl][h]; b += part[q][tl][GP_HV + h]; }
+        for (int q = 0; q < GP_S; ++q) a += part[q][tl][h];
         const int64_t t = tile0 + tl;
         if (t >= T) continue;
         const float v = a + dt[h];
         gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < GP_NF / 2; ++j) {
+        *reinterpret_cast<float2*>(&part[warp][g][8 * j + 2 * c]) = make_float2(acc[GP_NF / 2 + j][0], acc[GP_NF / 2 + j][1]);
+        *reinterpret_cast<float2*>(&part[warp][g + 8][8 * j + 2 * c]) = make_float2(acc[GP_NF / 2 + j][2], acc[GP_NF / 2 + j][3]);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < 16 * GP_HV; idx += 32 * GP_S) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        float b = 0.f;
+#pragma unroll
+        for (int q = 0; q < GP_S; ++q) b += part[q][tl][h];
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
 }
@@ -263,49 +282,62 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
     check("bf16_rows_dot");
 }
 
-void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
+namespace {
+template <typename W>
+void f32_rows_dot_impl(const float* x, const W* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
     // The larger tiles use grid.y for the token axis, with at most 65,535 blocks.
     if (K % 32 == 0 && T <= 128LL * 65535 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
         if (T < 1024) {
-            f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
+            f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6, W>
                 <<<dim3((unsigned) ((T + 15) / 16), (unsigned) ((N + 31) / 32)), 64, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         } else if (T < 3072) {
             // Adjacent blocks cover different outputs for the same activation rows.
-            f32_rows_dot_cpasync_kernel<64, 64, 16, 3, 16, 8, 3, true>
+            f32_rows_dot_cpasync_kernel<64, 64, 16, 3, 16, 8, 3, W, true>
                 <<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64)), 128, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         } else {
-            f32_rows_dot_cpasync_kernel<128, 64, 16, 3, 16, 16, 2, true>
+            f32_rows_dot_cpasync_kernel<128, 64, 16, 3, 16, 16, 2, W, true>
                 <<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((T + 127) / 128)), 256, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         }
     } else {
-        f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
-                              (cudaStream_t) stream>>>(x, w, y, T, N, K);
+        f32_rows_dot_kernel<W><<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
+                                 (cudaStream_t) stream>>>(x, w, y, T, N, K);
     }
     check("f32_rows_dot");
+}
+}  // namespace
+
+void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
+    f32_rows_dot_impl(x, w, y, T, N, K, stream);
+}
+
+void f32_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
+    f32_rows_dot_impl(x, w, y, T, N, K, stream);
 }
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
-    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
+    if ((HV != 48 && HV != 32 && HV != 64) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
     if (HV == 32) gating_launch<float, 32>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    else if (HV == 64) gating_launch<float, 64>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     else gating_launch<float, 48>(x, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     check("gdn_gating_proj");
 }
 void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,
                      int64_t T, int64_t HV, int64_t K, void* stream) {
     if (T <= 0) return;
-    if ((HV != 48 && HV != 32) || K % (32 * GP_AHEAD * GP_S) != 0) {
+    if ((HV != 48 && HV != 32 && HV != 64) || K % (32 * GP_AHEAD * GP_S) != 0) {
         basalt::log::error("basalt", "gdn_gating_proj: HV %lld K %lld", (long long) HV, (long long) K);
         std::exit(1);
     }
     const auto* xb = reinterpret_cast<const __nv_bfloat16*>(x);
     if (HV == 32) gating_launch<__nv_bfloat16, 32>(xb, w_ab, dt, ssm_a, gate, beta, T, K, stream);
+    else if (HV == 64) gating_launch<__nv_bfloat16, 64>(xb, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     else gating_launch<__nv_bfloat16, 48>(xb, w_ab, dt, ssm_a, gate, beta, T, K, stream);
     check("gdn_gating_proj");
 }

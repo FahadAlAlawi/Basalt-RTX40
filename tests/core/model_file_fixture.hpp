@@ -2,8 +2,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
-
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cstring>
 #include <filesystem>
 #include <fstream>

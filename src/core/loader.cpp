@@ -3,8 +3,10 @@
 #include "loader_runs.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -13,12 +15,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace basalt::core {
@@ -151,17 +153,25 @@ void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
     }
 }
 
-int LoadPlan::file(const std::string& path) {
+int LoadPlan::file(const std::string& path, const std::shared_ptr<const platform::OpenedFile>& owner) {
+    if (owner) return file_fd(owner->fd(), owner);
     for (size_t i = 0; i < files_.size(); ++i)
         if (files_[i].fd < 0 && files_[i].path == path) return (int) i;
     files_.push_back(File{path, -1});
     return (int) files_.size() - 1;
 }
 
-int LoadPlan::file_fd(int fd) {
-    for (size_t i = 0; i < files_.size(); ++i)
-        if (files_[i].fd == fd) return (int) i;
-    files_.push_back(File{std::string(), fd});
+int LoadPlan::file(const FileRange& range) {
+    return file(range.path, range.file);
+}
+
+int LoadPlan::file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner) {
+    for (size_t i = 0; i < files_.size(); ++i) {
+        if (files_[i].fd != fd) continue;
+        if (owner) files_[i].owner = std::move(owner);
+        return (int) i;
+    }
+    files_.push_back(File{std::string(), fd, std::move(owner)});
     return (int) files_.size() - 1;
 }
 
@@ -174,7 +184,7 @@ void LoadPlan::add(LoadItem it) {
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
-        if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.ready == it.ready) {
+        if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.span == it.span && p.ready == it.ready) {
             p.bytes += it.bytes;
             p.count += it.count;
             return;
@@ -190,7 +200,7 @@ void LoadPlan::append(const LoadPlan& other) {
     for (LoadItem it : other.items_) {
         if (it.from == nullptr) {
             const File& f = other.files_[(size_t) it.file];
-            it.file = f.fd >= 0 ? file_fd(f.fd) : file(f.path);
+            it.file = f.fd >= 0 ? file_fd(f.fd, f.owner) : file(f.path);
         }
         add(it);
     }
@@ -211,7 +221,7 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
         if (found == on_device.end()) {
             if (it.from == nullptr) {
                 const File& f = other.files_[(size_t) it.file];
-                it.file = f.fd >= 0 ? file_fd(f.fd) : file(f.path);
+                it.file = f.fd >= 0 ? file_fd(f.fd, f.owner) : file(f.path);
             }
             add(it);
             continue;
@@ -272,6 +282,7 @@ struct FileHandle {
     int direct = -1;     // reads around the file cache
     int buffered = -1;   // ordinary reads: the fallback
     bool owns_buffered = true;
+    std::shared_ptr<const platform::OpenedFile> owner;
 };
 
 // A staging buffer: read target and, for a conversion, its output; guarded by the copy that last read from it.
@@ -286,9 +297,6 @@ struct Worker {
     Slot slot[2];
 };
 
-
-
-
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
     cudaStream_t stream = nullptr;
@@ -299,7 +307,7 @@ struct DevState {
 
 struct Loader::Impl {
     int threads;
-    std::map<std::pair<std::string, bool>, FileHandle> files;   // path or "fd:<n>", and this run's direct I/O policy
+    std::map<std::tuple<std::string, int, bool, bool>, FileHandle> files;
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
     bool pinned_unavailable = false;
@@ -441,8 +449,7 @@ struct Loader::Impl {
     }
 
     bool open(const LoadPlan::File& file, bool allow_direct, FileHandle*& out, std::string& err) {
-        const std::string key = file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path;
-        const auto mode_key = std::make_pair(key, allow_direct);
+        const auto mode_key = std::make_tuple(file.path, file.fd, file.owner != nullptr, allow_direct);
         auto it = files.find(mode_key);
         if (it == files.end()) {
             FileHandle f;
@@ -450,12 +457,13 @@ struct Loader::Impl {
                 f.direct = allow_direct ? platform::open_unbuffered(file.fd) : -1;
                 f.buffered = file.fd;
                 f.owns_buffered = false;
+                f.owner = file.owner;
             } else {
                 f.direct = allow_direct ? platform::open_unbuffered(file.path) : -1;
                 f.buffered = platform::open_fd_utf8(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
-                err = "cannot open " + (file.fd >= 0 ? key : file.path);
+                err = "cannot open " + (file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path);
                 return false;
             }
             it = files.emplace(mode_key, f).first;
@@ -509,10 +517,16 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     if (file_bytes < kPageCacheMinBytes) return false;
     platform::HostMemory hm;
     if (!platform::host_available_memory(hm)) return false;
+    const uint64_t reserve = platform::ram_reserve();
     // cached file pages take RAM and no commit charge; the host buffers beside them take both
-    const uint64_t ram = hm.physical().available;
+    const uint64_t ram = platform::ram_usable(hm.physical(), reserve, /*pinned=*/false);
+    const uint64_t avail = platform::ram_usable(hm, reserve, /*pinned=*/false);
     if (available_bytes_out != nullptr) *available_bytes_out = ram;
-    return extra_host_bytes <= hm.available && page_cache_fits(file_bytes, extra_host_bytes, ram, hm.cgroup_limit);
+    const uint64_t cg_res = platform::cgroup_ram_reserve(reserve);
+    const uint64_t cg_lim = hm.cgroup_limit == ~uint64_t{0}
+                                ? hm.cgroup_limit
+                                : (hm.cgroup_limit > cg_res ? hm.cgroup_limit - cg_res : 0);
+    return extra_host_bytes <= avail && page_cache_fits(file_bytes, extra_host_bytes, ram, cg_lim);
 }
 
 namespace {
@@ -829,6 +843,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 convert(it.conv, it.from + t.off, t.len, it.host + out_off);
             } else if (it.host != nullptr) {
                 uint8_t* dst = it.host + out_off;
+                if (it.span && (dst = it.span->at(dst)) == nullptr) { fail("cannot allocate the host memory of a read"); break; }
                 const FileHandle& f = *handles[(size_t) it.file];
                 if (it.conv == Conv::Copy && pos % kAlign == 0 && (uintptr_t) dst % kAlign == 0 && t.len % kAlign == 0) {
                     if (!read_direct(f, dst, pos, t.len, m.buffered_bytes)) { fail("short read at file offset " + std::to_string(pos)); break; }
@@ -899,7 +914,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 const LoadItem& it = items[t.item];
                 const uint8_t* const from = src + (it.off + t.off - r.off);
                 if (it.host != nullptr) {
-                    std::memcpy(it.host + t.off, from, (size_t) t.len);
+                    // the span's backing thread may not have mapped this layer yet: wait for it before writing
+                    uint8_t* const dst = it.span != nullptr ? it.span->at(it.host + t.off) : it.host + t.off;
+                    if (dst == nullptr) { fail("cannot allocate the host memory of a read"); break; }
+                    std::memcpy(dst, from, (size_t) t.len);
                     if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) (*it.ready)();
                 } else {
                     DevState*& ds = devs[it.device];

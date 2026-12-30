@@ -366,6 +366,79 @@ int main() {
         CHECK(!state.active() && failed.joins == 1 && uploads == 0);
         CHECK(residency == std::vector<int32_t>(3, -1));
     }
+    // The return's initial order is based on the current prompt's histogram, with profile and expert ID breaking ties.
+    {
+        const int32_t count = (int32_t) (3 * kLoanReturnBatch + 2);
+        std::vector<LentEntry> entries;
+        std::vector<uint8_t> weights(count);
+        std::vector<const uint8_t*> blobs(count);
+        for (int32_t i = 0; i < count; ++i) {
+            entries.emplace_back(i, count - i - 1);
+            weights[i] = (uint8_t) i;
+            blobs[i] = &weights[i];
+        }
+        LoanReturnState state;
+        state.begin(entries, entries.size());
+        std::vector<int32_t> residency(count, -1), bytes(count, kBuffers);
+        auto fill = [&](int32_t expert, int32_t slot, const uint8_t* blob) {
+            CHECK(blob == &weights[expert]);
+            CHECK(bytes[slot] == kBuffers);
+            bytes[slot] = *blob;
+            return true;
+        };
+        auto upload = [] { return true; };
+        CHECK(state.copy_batch(blobs, fill));
+        // A server without adaptive usage counts keeps the initial order.
+        state.begin_window({});
+        state.end_window({});
+        CHECK(state.entries == entries);
+        FakeLoanEvents partial{{LoanEvent::Landed, LoanEvent::Pending, LoanEvent::Pending, LoanEvent::Pending}};
+        CHECK(!state.finish(false, partial, residency, upload));
+        std::vector<float> usage(entries.size(), 0.0f);
+        usage[count - 3] = 30.0f;   // frequent on an earlier request, unused now
+        state.begin_window(usage);
+        CHECK(state.copy_batch(blobs, fill));
+        usage[1] += 1;
+        usage[kLoanReturnBatch + 1] += 1;
+        usage[count - 2] += 0.5f;
+        usage[count - 1] += 0.5f;
+        state.end_window(usage);
+        for (size_t i = 0; i < 2 * kLoanReturnBatch; ++i) CHECK(state.entries[i] == entries[i]);
+        CHECK(state.entries[2 * kLoanReturnBatch] == entries[count - 2]);
+        CHECK(state.entries[2 * kLoanReturnBatch + 1] == entries[count - 1]);
+        CHECK(state.entries[2 * kLoanReturnBatch + 2] == entries[2 * kLoanReturnBatch]);
+        CHECK(state.reserves(count - 1) && residency.back() == -1);
+        // A later window takes precedence. Ties keep the earlier window's order.
+        state.begin_window(usage);
+        usage[count - 1] += 1;
+        state.end_window(usage);
+        CHECK(state.entries[2 * kLoanReturnBatch] == entries[count - 1]);
+        CHECK(state.entries[2 * kLoanReturnBatch + 1] == entries[count - 2]);
+        CHECK(state.copy_batch(blobs, fill));
+        partial.batches[1] = partial.batches[2] = LoanEvent::Landed;
+        CHECK(!state.finish(false, partial, residency, upload));
+        CHECK(residency.back() == 0 && residency[count - 3] == -1);
+        CHECK(state.copy_batch(blobs, fill));
+        CHECK(state.finish(true, partial, residency, upload) == entries.size());
+        for (const auto& [expert, slot] : entries)
+            CHECK(residency[expert] == slot && bytes[slot] == weights[expert]);
+    }
+    // A copy failure stops submission immediately. Even a successful copy in that batch
+    // has no completion event and must stay unpublished.
+    {
+        LoanReturnState state;
+        state.begin({{2, 0}, {0, 1}, {1, 2}}, 3);
+        std::vector<const uint8_t*> blobs(3);
+        int copies = 0;
+        CHECK(!state.copy_batch(blobs, [&](int32_t, int32_t, const uint8_t*) { return ++copies != 2; }));
+        CHECK(copies == 2);
+        FakeLoanEvents failed{{}, true};
+        std::vector<int32_t> residency(3, -1);
+        int uploads = 0;
+        CHECK(state.finish(false, failed, residency, [&] { ++uploads; return true; }) == 0);
+        CHECK(!state.active() && failed.joins == 1 && uploads == 0);
+        CHECK(residency == std::vector<int32_t>(3, -1));
+    }
     // settling: landed trades swap the two entries; a move given up turns only the cold ones into misses
     {
         int32_t table[2 * 4] = {0, 1, 9, 8, 2, 3, 7, 6};   // layer 0 then layer 1, slots 0-9 (the tail from 6)
@@ -510,6 +583,13 @@ int main() {
     // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
     // wraps
     {
+        CHECK(own_headroom(0, 4190, 4352) == (128ull << 20));
+        CHECK(own_headroom(1, 4190, 4352) == (128ull << 20));
+        CHECK(own_headroom(1, 11264, 11264) == (128ull << 20));
+        CHECK(own_headroom(1, 11265, 11264) == (1ull << 30));
+        CHECK(own_headroom(1, 33322, 11264) == (1ull << 30));
+        CHECK(own_headroom(0, 33322, 11264) == (1ull << 30));
+        CHECK(own_headroom(2, 4190, 4352) == (1ull << 30));
         CHECK(own_buffers_fit(1000, 100, 500));   // room to spare
         CHECK(own_buffers_fit(1000, 100, 900));   // exactly fits: need == free - reserve
         CHECK(!own_buffers_fit(1000, 100, 901));  // one byte over

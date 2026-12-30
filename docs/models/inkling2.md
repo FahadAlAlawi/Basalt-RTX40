@@ -46,12 +46,96 @@ the text model.
 
 ## Memory
 
-All experts spilled from the main card need page-locked physical RAM at load.
+All experts spilled from the main card need physical RAM at load.
 There is no file-backed fallback for that allocation. The GPU plan checks the
-spill against available RAM when known. CUDA may still refuse a smaller allocation
-because the driver limits pinned pages. Increasing a page file adds commit capacity
-but does not increase physical RAM. Freeing VRAM can reduce the spill.
+spill against available RAM when known. Basalt tries page-locked RAM first and
+falls back to 4 KiB-aligned pageable RAM if CUDA refuses pinning. Increasing a
+page file adds commit capacity, not physical RAM; freeing VRAM reduces the spill.
 
+- **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
+  embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
+- **Context:** `--max-context` from 1,024 to 1,048,576, default 8,192.
+- **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 18 KiB with `--kv int8`, 16 KiB
+  with `--kv fp8`, or 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
+  normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), plus the drafter's
+  full layer (4 KiB fp16 with `--kv fp16`, 2.06 KiB int8 with the others); the window layers' rings do not grow.
+- **What the plan charges beside the experts:** the card's spare (1 GiB, or `--vram-reserve-mib N`, less the image
+  encoder's modules), each slot's own buffers, and what the slots share: 768 MiB for the prompt path and the kernels'
+  books, the batch-width scratch (128 MiB at a window of 320 rows, scaled down to the rows a lone slot can hold), the
+  drafter's tap and the sampler's list, plus a VMM margin of 16 MiB and 2% of the bytes the pool backs, capped at
+  128 MiB. Lowering `--vram-reserve-mib` trades the spare for context one for one, and a context refused for want of
+  room names the largest one that fits.
+- **Startup reconciliation:** with automatic expert placement on one card, a KV-budget shortfall after mapping the
+  experts triggers up to three replans. Each releases the rejected expert placement, reads free memory again and
+  moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
+  error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
+- **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
+  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into RAM (page-locked, or pageable if pinning fails), just enough,
+  and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
+  those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
+  while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits
+  with no RAM pairs skip the hand-off, and the watchdog can release a stalled wait. The
+  full visits' caches and the drafter's full layer back their positions from the card's KV pool as prompts need them, and
+  the experts planned into RAM are copied back to the card while the caches leave room. A conversation that starts over, or
+  resumes needing at most half the positions the caches back (a compacted one, or another on a shared prefix), trims them
+  to what its prompt needs and copies experts back into the memory freed; a conversation's own turns never trim. A short chat at
+  `--max-context 1048576 --kv fp8` keeps every expert on the card. The copies leave the card's spare
+  free: 1 GiB at the start, and after a cache grow a counted headroom for what loads later that placement does not
+  count. That headroom is a target built from estimates, not a bound: one slot's 16 window graphs at an estimated
+  10 MiB each, a batch's graphs at an estimated 3 MiB each (16 a slot up to 128, with two slots or more), and 32 MiB for kernels at their
+  first launch, over the free VRAM below which the driver pages GPU memory (128 MiB on native Linux, 256 MiB on Windows
+  and WSL2): 320 MiB on native Linux and 448 MiB on Windows and WSL2 with one slot; with two or more, 48 MiB more for each slot, 704 and 832 MiB from 8 slots. Each slot
+  that takes a conversation beside another one counts its own window graphs (160 MiB) while it holds it, and drops them
+  when its conversation leaves the card, so the start's placement does not depend on how many slots it made.
+  `--vram-reserve-mib N` sets both (a smaller value is raised to that floor); with the flag they also leave 256 MiB for what loads after
+  them (kernels at their first launch, the windows' graphs), a promotion policy of the flag alone. The flag is a
+  load-time promise, not just a runtime floor: the load sizes the sessions and the spill so the card holds the asked
+  reserve after loading — the fit check refuses a `--max-context` that cannot leave it room, and a load that still
+  leaves less than the asked reserve is refused with an error naming the knobs (lower `--max-context` or `--spec`, or
+  use a bigger card) — so a reserve that cannot be met is never silently served at a smaller one. The spare is where the
+  copies stop, not a floor: a cache grow with no copy left to send back, or
+  another program, can take it. Placement counts the card's free memory itself: it reads it when the copies are first
+  placed, once more before the first request (the server's own buffers, such as the checkpoint spare, are in place
+  then), at a VRAM resize and at a wake, and counts every map and release of the copies and the caches after that (what
+  loads later comes out of the spare and the 256 MiB). A grow or a copy that cannot map what was counted (another
+  program took the memory, or graphs and modules needed more than the spare) reads the card again, sends copies back for it
+  and goes on; a grow that does not fit even then refuses its request, as when the context does not fit. The log says
+  `placement changed by a memory shortage at` the position (or the start, wake or resize) where it happened. The copies
+  lie back to back in one address range; a demote packs the survivors together so whole pages go back. A slot keeps the
+  graphs of its 16 most recently run window shapes: the least recently run goes before the next is captured. A window whose
+  graph finds no device memory lets one more go and tries once again, then runs direct, and windows of its shape keep
+  running without a graph (no copy moves); a batched
+  window's graph has no such fallback. A VRAM resize the copies cannot meet is refused before any copy moves. A
+  copy table update, a copy's upload, or a map or cache backing that fails for any reason but a clean lack of memory (a
+  CUDA failure) stops the engine: every later request is refused. With one session, a refused decode window ends its
+  request with an error and the engine serves the next. Nothing changes when everything fits.
+- **Which experts get a copy:** the profile's order until the session has looked experts up, then the lookups of the rows its
+  windows keep (rejected drafts do not count), decayed over 320 kept rows, discounted by the visits of the expert's layer: a
+  visit waits for its RAM experts only while the CPU's share outlasts the card's, so a looped layer's counts are divided by
+  its three visits to the power 0.75. The least looked up give way first when the caches
+  grow. With one session and a spill, at a request's start and every 256 decode positions after it, up to 64 copies
+  move to clearly hotter RAM experts of the same size.
+- **Prompt loan:** with a spill, one session and one card, the prompt path's device memory that decode leaves idle (the
+  chunk buffers' arena and the experts' prompt staging) holds copies of the next highest-ranked RAM experts, chosen after the
+  turn's first decode window. Their uploads run beside the next windows, a bounded part after each, and the copies are used
+  from 32 positions after that first window (that window waits for an upload still running), except those a copy of the
+  card's own reached first. A prompt read through the staging takes the memory
+  back first; a read through the decode path leaves the loan in place. Loaned copies use the card's arithmetic
+  ([precision](../precision/inkling2.md)).
+- **Same tokens on every run:** with one session, placement follows the token stream and the start state unless the log
+  shows `placement changed by a memory shortage`: it only changes at positions the requests fix (a request's start, the
+  rebalances, the loan, a cache grow) and by counted memory, and a decode window never crosses such a position, so the
+  same greedy requests give the same tokens run to run whatever the windows' widths. The log's `copy set` names the copied
+  experts after each change. A different free VRAM at start, a VRAM command, a sleep, a conversation restored from the
+  parked store or several sessions decoding together can give a different placement.
+- **Sleep and lending:** `--idle-sleep` and `POST /v1/vram` ([running](../running.md#sleep---idle-sleep)) use the same copies.
+  At a sleep the card's copies of the RAM experts go back to RAM (the CPU computes them) and the driver moves the rest
+  of the GPU state to host memory; the wake takes the copies back while the card has room. `reserve_mib` resizes them the
+  same way: copies go back when the card has less than that free, return when it has more. Only the copies are lendable:
+  the experts a pack keeps on the card have no RAM copy, so a reserve above what the copies free is refused (`400`), and an
+  engine with every expert on the card gives nothing back before the driver moves it. No `--vram-elastic` (Flash-Next's
+  segmented cache) is needed or accepted. At `--max-context 1048576 --kv fp8` on a 32 GB card with images on the card holds
+  28.4 GB awake and 20 MiB asleep; the wake takes about 2 s and every token after it equals the one before.
 
 ## Two cards
 
@@ -77,7 +161,7 @@ On when the pack has the DSpark drafter. One block pass drafts up to seven token
 mask rows, reading keys and values made from the target's visits 5, 23 and 41 and its final state, then a recurrent Markov
 head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
 tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 16; 8, the last accepted
-token plus the block, with `--suffix-draft 0`); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
+token plus the block, with `--suffix-draft 0`). The target checks every draft. Turning drafting off with `--spec 1` frees VRAM and can [change expert placement and greedy output](../precision/inkling2.md#drafting).
 A window also takes a draft copied from an earlier repeat of at least `--suffix-draft` tokens (default 3) of the context when
 the policy expects more from it than from the block: a 2,405-token copy prompt decodes 13 % faster.
 

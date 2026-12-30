@@ -36,6 +36,7 @@ namespace {
 namespace xt = basalt::kernels::xt;
 
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
+constexpr int kOrnWidth = 3072, kOrnFf = 1024;   // Ornith-1.5-122B (NVFP4 only)
 [[maybe_unused]] constexpr int kMaxTileDevs = 64;
 
 void check_err(cudaError_t e, const char* what) {
@@ -56,8 +57,8 @@ __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __
     }
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
-    const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+    const size_t col = xt::xh_pair_first(i);
+    const __half2 h = __floats2half2_rn(x[col], x[col + 8]);
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -67,8 +68,8 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
     pdl_launch_dependents();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
-    const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+    const size_t col = xt::xh_pair_first(i);
+    const __nv_bfloat162 h = __floats2bfloat162_rn(x[col], x[col + 8]);
     xh[i] = *reinterpret_cast<const uint32_t*>(&h);
 }
 
@@ -164,15 +165,15 @@ void ensure_smem(const void* kern, size_t smem) {
     set_kerns.emplace_back(kern, dev);
 }
 
-// Launches a kernel in the mode matching the PDL launch state: only the PDL instantiation emits griddepcontrol.wait /
-// launch_dependents, while the plain instantiation avoids wait overhead when PDL is off.
-template<typename KT, typename KF, typename... Args>
-void launch_kernel_mode(bool pdl, KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+// Launches a kernel in the mode matching the PDL launch state; the kernel's last argument is that mode: launched plain
+// it reaches neither the wait nor the trigger.
+template<auto Kernel, typename... Args>
+void launch_kernel_mode(bool pdl, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
     if (pdl)
-        launch_pdl(kt, grid, block, smem, s, args...);
+        launch_pdl(Kernel, grid, block, smem, s, args..., true);
     else {
         (void) pdl_consume_plain();   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
-        kf<<<grid, block, smem, s>>>(args...);
+        Kernel<<<grid, block, smem, s>>>(args..., false);
     }
 }
 
@@ -205,25 +206,25 @@ bool compact_sm() {
 
 #endif  // BASALT_CUDA_CC >= 90
 
-template<typename KT, typename KF, typename... Args>
-void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
-    const bool pdl = pdl_will_launch((const void*) kt);
-    ensure_smem(pdl ? (const void*) kt : (const void*) kf, smem);
-    launch_kernel_mode(pdl, kt, kf, grid, block, smem, s, args...);
+template<auto Kernel, typename... Args>
+void launch_tile(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+    const bool pdl = pdl_will_launch((const void*) Kernel);
+    ensure_smem((const void*) Kernel, smem);
+    launch_kernel_mode<Kernel>(pdl, grid, block, smem, s, args...);
 }
 
 template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
-    launch_tile(xt::gate_up_kernel<xt::kMxfp8, kHidden, C, true>, xt::gate_up_kernel<xt::kMxfp8, kHidden, C, false>,
-                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+    launch_tile<xt::gate_up_kernel<xt::kMxfp8, kHidden, C>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
 template<int K, class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_tile(xt::down_kernel<xt::kMxfp8, K, C, NoFinish, true>, xt::down_kernel<xt::kMxfp8, K, C, NoFinish, false>,
-                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
+    launch_tile<xt::down_kernel<xt::kMxfp8, K, C, NoFinish>>(
+        dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
 #if BASALT_CUDA_CC >= 90
@@ -428,10 +429,12 @@ __global__ void __launch_bounds__(256, 1) down_plain(xt::Plan P, NativeExpertLay
 #endif  // BASALT_CUDA_CC >= 90
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups ||
-        p.pairs > kPlanMaxPairs || (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
+    const bool qwen = e.hidden == kHidden && (e.ff == kFf || e.ff == 256) && (e.type == xt::kNvfp4 || e.type == xt::kMxfp8);
+    const bool ornith = e.hidden == kOrnWidth && e.ff == kOrnFf && e.type == xt::kNvfp4;
+    if (!(qwen || ornith) || e.n_expert <= 0 || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs) {
         basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d/256, "
-                           "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
+                           "and NVFP4 %d x %d, %d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf,
+                           kOrnWidth, kOrnFf, xt::kMaxGroups);
         std::abort();
     }
 }
@@ -455,18 +458,21 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     }
 #if BASALT_CUDA_CC >= 90
     const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
-    if (p.pairs < kWideGateUp && !small_bulk) {
+    if (p.pairs < kWideGateUp && !small_bulk && !p.packed_xh) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
-        launch_rows_f16(x, rows, xh, s);
+        if (!p.packed_xh) launch_rows_f16(x, rows, xh, s);
         if (p.pairs <= kBulkGateUp) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
         else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
     }
 #else
-    // the f16 rows at every pair count: the pipelined shapes' FP32 stage packs the same words rows_kernel does
-    const int words = rows * kHidden / 2;
-    launch_pdl(rows_kernel<true>, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+    // the f16 rows at every pair count: the pipelined shapes' FP32 stage packs the same words rows_kernel does.
+    // With --packed-xh the paired router already wrote xh in this exact order.
+    if (!p.packed_xh) {
+        const int words = rows * e.hidden / 2;
+        launch_pdl(rows_kernel<true>, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+    }
     const int tiles = xt::max_tiles(p.pairs, e.n_expert, kTt);
     launch_pdl(gate_up_plain, dim3((unsigned) tiles, (unsigned) ((e.ff + kBlockRows - 1) / kBlockRows)), dim3(256), 0, s,
                plan_of(p), layout_of(e), xh, h);
@@ -523,7 +529,7 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     }
 #else
     const int tiles = xt::max_tiles(p.pairs, e.n_expert, kTt);
-    launch_pdl(down_plain, dim3((unsigned) tiles, kHidden / kBlockCh), dim3(256), 0, (cudaStream_t) stream, plan_of(p),
+    launch_pdl(down_plain, dim3((unsigned) tiles, e.hidden / kBlockCh), dim3(256), 0, (cudaStream_t) stream, plan_of(p),
                layout_of(e), h, y);
 #endif
     check("moe down_tile");
@@ -548,14 +554,14 @@ template<int TY, int KH, int KF, class C>
 void layout_gate_up_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                         cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (2 * KF / C::ROWS);
-    launch_tile(xt::gate_up_kernel<TY, KH, C, true>, xt::gate_up_kernel<TY, KH, C, false>, dim3((unsigned) items),
+    launch_tile<xt::gate_up_kernel<TY, KH, C>>(dim3((unsigned) items),
                 dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
 }
 
 template<int TY, int KH, int KF, class C>
 void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (KH / C::ROWS);
-    launch_tile(xt::down_kernel<TY, KF, C, NoFinish, true>, xt::down_kernel<TY, KF, C, NoFinish, false>,
+    launch_tile<xt::down_kernel<TY, KF, C, NoFinish>>(
                 dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
 }
 
@@ -594,13 +600,13 @@ __global__ void rows_xh_copy_kernel(const float* __restrict__ x, int words, unsi
     }
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= words) return;
-    const int g = i >> 3, j = i & 7;
+    const size_t col = xt::xh_pair_first(i);
     uint32_t v;
     if constexpr (BF) {
-        const __nv_bfloat162 h = __floats2bfloat162_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+        const __nv_bfloat162 h = __floats2bfloat162_rn(x[col], x[col + 8]);
         v = *reinterpret_cast<const uint32_t*>(&h);
     } else {
-        const __half2 h = __floats2half2_rn(x[(size_t) g * 16 + j], x[(size_t) g * 16 + j + 8]);
+        const __half2 h = __floats2half2_rn(x[col], x[col + 8]);
         v = *reinterpret_cast<const uint32_t*>(&h);
     }
     xh[i] = v;

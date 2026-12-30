@@ -1,14 +1,16 @@
 // src/program/serve/slot_window.cpp - a batch slot's window: its begin, finish, accept, emit and end, and the slot's end and drop.
 #include "slot_window.hpp"
 #include "batch_plan.hpp"
+#include "err_line.hpp"
 #include "logprobs.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"
 #include "window_guards.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/log_text.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
@@ -24,6 +26,27 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
+    if (sl.gate) {   // a quality gate's forced rows: the gate's tokens at the slot's position, scored as they are fed
+        const int64_t remaining = sl.gate->end() - sl.p;
+        w.reading = true;
+        w.from_sfx = false;
+        w.from_grammar = false;
+        w.n_neural = 0;
+        w.match = 0;
+        w.T = (int) std::min<int64_t>({(int64_t) sl.gate_t, remaining, (int64_t) s.max_window(),
+                                       (int64_t) (slot_context(b) - sl.p)});
+        if (w.T < 1) w.T = 1;
+        w.win.assign((size_t) w.T, 0);
+        w.out.assign((size_t) w.T, -1);
+        for (int i = 0; i < w.T; ++i) w.win[(size_t) i] = sl.gate->token(sl.p + i);
+        w.history.clear();
+        w.d = {};
+        w.d.tokens = w.win.data();
+        w.d.n_tokens = w.T;
+        w.d.pos = sl.p;
+        w.d.next_token = &w.out[(size_t) w.T - 1];
+        return;
+    }
     w.headless = w.reading && s.prompt_fold_headless();
     if (w.reading) {   // forced rows as the solo request reads them (SessionRequest::read_windows): the anchor and the next ones
         const int fold_rows = s.prompt_fold_rows() > 0 ? s.prompt_fold_rows() : s.max_window();
@@ -51,8 +74,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
-    const int policy_w = sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
-                                     : bpolicy->window(sl.dprob, sl.n_dr);
+    const int policy_w = w.packed_rows ? w.packed_rows
+                         : sampled_req ? bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr)
+                                       : bpolicy->window(sl.dprob, sl.n_dr);
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : policy_w, most));
     w.from_sfx = false;
     w.from_grammar = false;
@@ -63,7 +87,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int widest = s.max_lookup_window();
+        const int widest =
+            greedy && !constrained && !sl.script_guard.on ? s.max_greedy_lookup_window() : s.max_lookup_window();
         // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
         int copy_cap = 0, series_cap = 0;
         if ((!greedy || constrained) && widest > most && available > most) {
@@ -162,7 +187,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     basalt::model::ModelSession* s = &slot_session(b);
     const Clock::time_point kept0 = Clock::now();
     if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return false;
     }
     gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
@@ -176,7 +201,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return false;
         }
         w.drafting = r.ok();
@@ -186,6 +211,38 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
 
 // The window's accepted drafts, grammar, logprobs and tokens; the rows it keeps (w.kept); whether drafts follow (w.want).
 bool Runtime::slot_window_accept(int b, SlotWin& w) {
+    {
+        BSlot& sl = bs[(size_t) b];
+        if (sl.gate) {   // every fed row stays; scored rows go to the gate before the position moves
+            basalt::model::ModelSession& s = slot_session(b);
+            const int T = w.T;
+            if (sl.gate_score) {
+                std::vector<float> lg((size_t) n_vocab);
+                for (int t = 0; t < T; ++t) {
+                    if (const basalt::model::Result r = s.copy_logits(t, lg.data()); !r.ok()) {
+                        emit_err("%s", r.message.c_str());
+                        return false;
+                    }
+                    std::string gerr;
+                    if (!sl.gate->score(sl.p + t, std::vector<float>(lg), gerr)) {
+                        emit_err("%s", gerr.c_str());
+                        return false;
+                    }
+                }
+            }
+            sl.ids.insert(sl.ids.end(), w.win.begin(), w.win.end());
+            sl.p += T;
+            sl.produced += T;
+            sl.x = sl.p < sl.gate->end() ? sl.gate->token(sl.p) : w.win.back();
+            w.kept = T;
+            w.a = 0;
+            w.line.clear();
+            w.fin = nullptr;
+            w.want = 0;
+            w.drafting = false;
+            return true;
+        }
+    }
     if (w.reading) {   // every row stays; the slot's next token is the prompt's next one
         BSlot& sl = bs[(size_t) b];
         const int T = w.T;
@@ -206,7 +263,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<float> lp_rows;   // a logprobs slot's kept rows (row_logprobs)
     bool grammar_dead = false;    // the grammar allowed no token: the slot ends as an error after this window
     const auto failed = [&](const std::string& m) {
-        std::printf("ERR %s\n", m.c_str());
+        emit_err("%s", m.c_str());
         return false;
     };
     BSlot& sl = bs[(size_t) b];
@@ -354,6 +411,18 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     const int T = w.T, a = w.a;
     const char* fin = w.fin;
     if (w.reading) {   // the prompt read: its turn checkpoint, as the solo request takes it
+        if (sl.gate && (sl.p >= sl.gate->end() || sl.p >= slot_context(b))) {   // the gate's stream is fed whole, or the slot's context ends it as a solo gate's does: flush its rows and end the slot
+            std::string gerr;
+            const bool ok = sl.gate->finish(gerr);
+            sl.gate.reset();
+            if (!ok) {
+                emit_err("%s", gerr.c_str());
+                return false;
+            }
+            sl.gap_armed = false;
+            end_slot(b, "length");
+            return true;
+        }
         auto& first = sl.first_token_timing;
         if (first && !first->emitted) {
             if (w.round0 >= first->last) first->mark(FirstTokenTiming::Other, w.round0);
@@ -362,7 +431,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         if (sl.p == sl.pend_check) {
             if (!slot_turn_checkpoint(b)) {
-                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                emit_err("saving a conversation checkpoint failed: %s", err.c_str());
                 return false;
             }
             // The reply header can advance the same state on a different stream. Let the snapshot land first.
@@ -417,7 +486,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
         const Clock::time_point draft0 = Clock::now();
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return false;
         }
         sl.n_dr_neural = sl.n_dr;
@@ -466,8 +535,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
     }
-    if (!basalt::core::diagnostics().draft_log.empty()) {
-        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
+    if (!basalt::core::diagnostic_names().draft_log.empty()) {
+        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostic_names().draft_log, "a");
         if (f != nullptr) {
             const auto msd = [](Clock::time_point x, Clock::time_point y) {
                 return std::chrono::duration<double, std::milli>(y - x).count();
@@ -491,6 +560,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    if (sl.gate) sl.gate.reset();   // a gate stream that did not finish whole (cancelled): its scored rows are already written
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot

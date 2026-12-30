@@ -23,6 +23,7 @@
 // SOFTWARE.
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include "basalt/throw.hpp"
 #include "cache_rows.cuh"
 #include "mqa_tc_helpers.cuh"
 
@@ -31,8 +32,6 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -41,7 +40,7 @@ using mqa_tc::e4m3x2_to_h2;
 using mqa_tc::fp4x8_to_h8;
 using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
-using mqa_tc::mma16816_hacc;
+using mqa_tc::mma16816_facc;
 
 constexpr int kMmaCells = 32;
 constexpr int kLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for ldmatrix)
@@ -69,7 +68,7 @@ __device__ __forceinline__ void rotate_pair(float& x0, float& x1, float pos, flo
 // - 2 blocks per token (32 heads/block, 16 warps = 512 threads): eliminates o_part global write/read, mqa_tc_merge,
 //   and redundant Q reloads (1x Q load instead of 10x).
 // - 16 threads/key coalesced 128-bit loads directly from FP8 window (528 B) and FP4 compressed (288 B) rows.
-// - 2x-rate FP16-accumulate MMA (mma.m16n8k16.f16.f16.f16.f16) flushed to FP32 per 32-dim pair (QK^T) and per 32-key
+// - FP16 operands, FP32 MMA sums per 32-dim pair (QK^T) and per 32-key
 //   tile (PV), hardware __expf softmax, and fused in-register inverse RoPE on dims 448..511.
 template <bool kPacked>
 __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bool sparse) {
@@ -126,7 +125,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
     const uint8_t* comp_base = static_cast<const uint8_t*>(a.comp);
 
     auto run_mma_tile = [&]() {
-        // S = Q K^T (2x-rate FP16 MMA per 32-dim pair, flushed to FP32 every kk for <3e-4 accuracy).
+        // S = Q K^T (FP32 MMA sums per 32-dim pair).
         {
             float cf[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -136,12 +135,10 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 ldsm4(b, ks + (cp * 8 + r8) * kLd + kb + id * 8);
                 ldsm4(ah0, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + (id >> 1) * 8);
                 ldsm4(ah1, qh + (rg * 16 + (id & 1) * 8 + r8) * kLd + kb + 16 + (id >> 1) * 8);
-                uint32_t ch[2] = {0u, 0u};
-                mma16816_hacc(ch, ah0, b[0], b[1]);
-                mma16816_hacc(ch, ah1, b[2], b[3]);
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&ch[0]));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&ch[1]));
-                cf[0] += f0.x; cf[1] += f0.y; cf[2] += f1.x; cf[3] += f1.y;
+                float ch[4] = {};
+                mma16816_facc(ch, ah0, b[0], b[1]);
+                mma16816_facc(ch, ah1, b[2], b[3]);
+                for (int k = 0; k < 4; ++k) cf[k] += ch[k];
             }
             const int row = rg * 16 + (lane >> 2);
             const int col = cp * 8 + (lane & 3) * 2;
@@ -177,7 +174,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
         }
         __syncthreads();
 
-        // O = O * alpha + P V (2x-rate FP16 MMA per 32-key tile -> FP32 acc[]).
+        // O = O * alpha + P V (FP32 MMA sums per 32-key tile).
         {
             const float a0 = alpha_s[rg * 16 + (lane >> 2)], a1 = alpha_s[rg * 16 + (lane >> 2) + 8];
 #pragma unroll
@@ -185,9 +182,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 acc[j][0] *= a0; acc[j][1] *= a0;
                 acc[j][2] *= a1; acc[j][3] *= a1;
             }
-            uint32_t d[8][2];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) d[j][0] = d[j][1] = 0u;
+            float d[8][4] = {};
 #pragma unroll
             for (int s2 = 0; s2 < 2; ++s2) {
                 uint32_t ah[4];
@@ -196,16 +191,13 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
                 for (int jj = 0; jj < 4; ++jj) {
                     uint32_t b[4];
                     ldsm4t(b, ks + (s2 * 16 + (id & 1) * 8 + r8) * kLd + dq * 64 + jj * 16 + (id >> 1) * 8);
-                    mma16816_hacc(d[2 * jj], ah, b[0], b[1]);
-                    mma16816_hacc(d[2 * jj + 1], ah, b[2], b[3]);
+                    mma16816_facc(d[2 * jj], ah, b[0], b[1]);
+                    mma16816_facc(d[2 * jj + 1], ah, b[2], b[3]);
                 }
             }
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&d[j][0]));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&d[j][1]));
-                acc[j][0] += f0.x; acc[j][1] += f0.y;
-                acc[j][2] += f1.x; acc[j][3] += f1.y;
+                for (int k = 0; k < 4; ++k) acc[j][k] += d[j][k];
             }
         }
     };
@@ -337,7 +329,7 @@ __global__ void __launch_bounds__(kThreads, 1) mqa_tc_fused_kernel(MqaArgs a, bo
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 template <bool kPacked>
@@ -360,7 +352,7 @@ void sparse_mqa_tc(const MqaArgs& a, float* workspace, void* stream) {
     const bool packed = a.win_type == LatentType::Fp8;
     if (a.n_tokens < 1 || a.n_sel > 512 || a.n_sel < 0 || (a.win_type != LatentType::Fp8 && a.win_type != LatentType::F16) ||
         (a.sel && a.n_sel > 0 && a.comp_type != (packed ? LatentType::Fp4 : LatentType::F16)))
-        throw std::invalid_argument("sparse_mqa_tc: arguments");
+        basalt::throw_invalid("sparse_mqa_tc: arguments");
     cudaStream_t s = (cudaStream_t) stream;
     const bool sparse = a.sel != nullptr && a.n_sel > 0;
     if (packed) launch_fused<true>(a, sparse, s);

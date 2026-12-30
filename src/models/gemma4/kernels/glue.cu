@@ -4,13 +4,16 @@
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/doorbell.cuh"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/throw.hpp"
 
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-#include <string>
+#include <cmath>
 
 namespace basalt::models::gemma4 {
 namespace {
@@ -22,7 +25,7 @@ constexpr int kEndThreads = 1024;   // ffn_end: one block per row reads its k ex
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("gemma4 %s: %s", what, cudaGetErrorString(e));
 }
 
 // The block's sum of v (every thread gets it), in a fixed order.
@@ -112,6 +115,128 @@ __global__ void __launch_bounds__(kThreads) gelu_mul_kernel(const float* g, cons
     const int64_t i = (int64_t) blockIdx.x * kThreads + threadIdx.x;
     if (i >= ld) return;
     out[r * ld + i] = i < n ? gelu_tanh(g[r * ld_gu + i]) * u[r * ld_gu + i] : 0.f;
+}
+
+constexpr int kQuantThreads = 512;   // gelu_quantize: a thread takes runs of 16 values and holds their products between the
+constexpr int kQuantRuns = 3;        // row's maximum and their rounding, at most this many runs (rows of up to 24,576)
+constexpr int kTokenTile = 256;      // the FP4 products' activation scales: tiles of 256 tokens x 16 scales
+
+// The block's largest v (every thread gets it; v is not negative).
+template <int T>
+__device__ float block_max(float v) {
+    __shared__ float part[T / 32];
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < T / 32; ++i) v = fmaxf(v, part[i]);
+    return v;
+}
+
+// E2M1 rounding exactly as prefill/fp4_dense.cu's quantize_kernel does it on this architecture. From sm_100 that kernel
+// uses the cvt.rn.satfinite.e2m1x2 instruction and kv4_e2m1_code reproduces it (bit 3 is the sign of the float, so a
+// negative value that rounds to magnitude 0 keeps a set sign bit). Below sm_100 quantize_kernel falls back to the manual
+// thresholds, whose sign is `val < 0 && code` and so drops the sign of a value that rounds to magnitude 0; the fused path
+// must match that to stay bitwise equal to the two-kernel reference on those architectures.
+__device__ __forceinline__ uint32_t quant_e2m1_code(float val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    return bk::kv4_e2m1_code(val);
+#else
+    const float a = fabsf(val);
+    const uint32_t code = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3
+                        : a <= 2.5f  ? 4 : a < 3.5f  ? 5 : a <= 5.0f  ? 6 : 7;
+    return code | (val < 0.0f && code ? 8u : 0u);
+#endif
+}
+
+// One block a row: gelu_mul's products held in registers, the row's maximum, then the products rounded with the scales
+// that prefill/fp4_dense.cu's quantize_kernel (FP4) or prefill/fp8_gemm.cu's takes from it, the same expressions in the same
+// order. quant_e2m1_code rounds as that kernel does on this architecture. `gs`: the rows' fp32 scales; `scales` (FP4): the
+// scales of 16 values. g and u are the kernel before's output, so they are not __restrict__: no load of theirs may move
+// above pdl_wait.
+template <bool FP4>
+__global__ void __launch_bounds__(kQuantThreads) gelu_quantize_kernel(const float* g, const float* u, int n, int cols, int rows,
+                                                                      uint8_t* __restrict__ codes, uint8_t* __restrict__ scales,
+                                                                      float* __restrict__ gs) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x, tid = threadIdx.x, runs = cols / 16;
+    // FP4: the scales of the row's token tile, its 16-scale piece kt at kt * kTokenTile * 16
+    uint8_t* srow = scales + (FP4 ? ((size_t) (r / kTokenTile) * (cols / 256) * kTokenTile + r % kTokenTile) * 16 : 0);
+    if (FP4 && r >= rows) {   // a padding row of the last token tile: zero scales, no codes
+        for (int kt = tid; kt < cols / 256; kt += kQuantThreads)
+            *reinterpret_cast<uint4*>(srow + (size_t) kt * kTokenTile * 16) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    const float* gr = g + (size_t) r * cols;
+    const float* ur = u + (size_t) r * cols;
+    float4 v[kQuantRuns][4];
+    float m[kQuantRuns], amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < kQuantRuns; ++j) {
+        const int b = j * kQuantThreads + tid;
+        m[j] = 0.f;
+        if (b < runs) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int c = 16 * b + 4 * i;
+                const float4 x = *reinterpret_cast<const float4*>(gr + c), y = *reinterpret_cast<const float4*>(ur + c);
+                const float4 p = make_float4(c < n ? gelu_tanh(x.x) * y.x : 0.f, c + 1 < n ? gelu_tanh(x.y) * y.y : 0.f,
+                                             c + 2 < n ? gelu_tanh(x.z) * y.z : 0.f, c + 3 < n ? gelu_tanh(x.w) * y.w : 0.f);
+                m[j] = fmaxf(m[j], fmaxf(fmaxf(fabsf(p.x), fabsf(p.y)), fmaxf(fabsf(p.z), fabsf(p.w))));
+                v[j][i] = p;
+            }
+            amax = fmaxf(amax, m[j]);
+        }
+    }
+    amax = block_max<kQuantThreads>(amax);
+    if constexpr (FP4) {
+        const float q = amax * (1.0f / (6.0f * 448.0f));
+        if (tid == 0) gs[r] = q;
+        const float raw_inv_q = q > 0.0f ? 1.0f / q : 0.0f;
+        const float inv_q = isfinite(raw_inv_q) ? raw_inv_q : 0.0f;
+#pragma unroll
+        for (int j = 0; j < kQuantRuns; ++j) {
+            const int b = j * kQuantThreads + tid;
+            if (b < runs) {
+                const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m[j] * inv_q * (1.0f / 6.0f), __NV_SATFINITE, __NV_E4M3);
+                const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+                const float sd_q = sd * q;
+                const float raw_inv = sd_q > 0.0f ? 1.0f / sd_q : 0.0f;
+                const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+                uint32_t w[2] = {0u, 0u};   // value i in nibble i
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float4 p = v[j][i];
+                    const uint32_t four = quant_e2m1_code(p.x * inv) | (quant_e2m1_code(p.y * inv) << 4) |
+                                          (quant_e2m1_code(p.z * inv) << 8) | (quant_e2m1_code(p.w * inv) << 12);
+                    w[i >> 1] |= four << (16 * (i & 1));
+                }
+                *reinterpret_cast<uint2*>(codes + (size_t) r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
+                srow[(size_t) (b / 16) * kTokenTile * 16 + (b & 15)] = (uint8_t) sb;
+            }
+        }
+    } else {
+        if (tid == 0) gs[r] = amax / 448.0f;
+        const float raw_inv = amax > 0.0f ? 448.0f / amax : 0.0f;
+        const float inv = isfinite(raw_inv) ? raw_inv : 0.0f;
+#pragma unroll
+        for (int j = 0; j < kQuantRuns; ++j) {
+            const int b = j * kQuantThreads + tid;
+            if (b < runs) {
+                uint32_t w[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float4 p = v[j][i];
+                    const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(p.x * inv, p.y * inv), __NV_SATFINITE, __NV_E4M3);
+                    const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(p.z * inv, p.w * inv), __NV_SATFINITE, __NV_E4M3);
+                    w[i] = (uint32_t) lo | ((uint32_t) hi << 16);
+                }
+                *reinterpret_cast<uint4*>(codes + (size_t) r * cols + 16 * b) = make_uint4(w[0], w[1], w[2], w[3]);
+            }
+        }
+    }
 }
 
 // One row: the experts' sum (slot order) and the MLP output normed and added, the sum normed, the residual and the scalar.
@@ -242,7 +367,7 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 
 void moe_inputs(const float* x, const float* w, float eps, int rows, int width, float* xr, void* xq, void* stream) {
     if (rows <= 0) return;
-    if (width % 32) throw std::invalid_argument("gemma4 moe_inputs: a width not a multiple of 32");
+    if (width % 32) basalt::throw_invalid("gemma4 moe_inputs: a width not a multiple of 32");
     const int slices = (width / 32 + kThreads / 32 - 1) / (kThreads / 32);
     bk::launch_pdl(moe_inputs_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, w, eps,
                    width, xr, (bk::Q81Fm*) xq);
@@ -263,6 +388,32 @@ void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, in
     check("gelu_mul");
 }
 
+bool gelu_quantize_fits(int64_t ld, bool fp4) {
+    return ld >= 16 * kQuantThreads && ld <= 16 * kQuantThreads * kQuantRuns && ld % (fp4 ? 256 : 64) == 0;
+}
+
+void gelu_quantize(const float* g, const float* u, int rows, int n, int64_t ld, void* act, float* gs, void* stream) {
+    if (rows <= 0) return;
+    const bool fp4 = gs != nullptr;
+    if (ld <= 0 || ld > 16 * kQuantThreads * kQuantRuns || ld % (fp4 ? 256 : 64))
+        basalt::throw_invalid("gemma4 gelu_quantize: a width it does not take");
+    if ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(u) | reinterpret_cast<uintptr_t>(act)) & 15)
+        basalt::throw_invalid("gemma4 gelu_quantize: rows not 16-byte aligned");
+    const cudaStream_t st = (cudaStream_t) stream;
+    uint8_t* codes = static_cast<uint8_t*>(act);
+    if (fp4) {   // the grid covers the last token tile's padding rows, whose scales the product reads
+        uint8_t* scales = codes + (size_t) rows * (size_t) (ld / 2);
+        const int padded = (rows + kTokenTile - 1) / kTokenTile * kTokenTile;
+        bk::launch_pdl(gelu_quantize_kernel<true>, dim3((unsigned) padded), dim3(kQuantThreads), 0, st, g, u, n, (int) ld, rows,
+                       codes, scales, gs);
+    } else {     // the row scales follow the codes, on a 16-byte boundary
+        float* row_scales = reinterpret_cast<float*>(codes + (((size_t) rows * (size_t) ld + 15) & ~(size_t) 15));
+        bk::launch_pdl(gelu_quantize_kernel<false>, dim3((unsigned) rows), dim3(kQuantThreads), 0, st, g, u, n, (int) ld, rows,
+                       codes, (uint8_t*) nullptr, row_scales);
+    }
+    check("gelu_quantize");
+}
+
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (rows <= 0) return;
     const size_t smem = (size_t) 2 * width * sizeof(float);
@@ -281,7 +432,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
               int layer, float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream) {
     if (rows <= 0) return;
     if (rows > kBatchRows || rows * k > kMoePairs || layer < 0 || layer > 0xff)
-        throw std::invalid_argument("gemma4 moe_ring: rows, pairs or layer");
+        basalt::throw_invalid("gemma4 moe_ring: rows, pairs or layer");
     if (rows <= 32)
         bk::launch_pdl(moe_ring_kernel<uint32_t>, dim3(1), dim3(kRingThreads), 0, (cudaStream_t) stream, ids, rows, k, tab, xr, w, width, layer,
                        x_m, ids_m, bell, seq);
@@ -294,7 +445,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out, int width,
                MoeBell* bell, const uint32_t* seq, void* stream) {
     if (rows <= 0) return;
-    if (rows * k > kMoePairs) throw std::invalid_argument("gemma4 moe_merge: pairs");
+    if (rows * k > kMoePairs) basalt::throw_invalid("gemma4 moe_merge: pairs");
     bk::launch_pdl(moe_merge_kernel, dim3((unsigned) (rows * k)), dim3(kMergeThreads), 0, (cudaStream_t) stream, ids, tab, host_rows,
                    out, width, bell, seq);
     check("moe_merge");

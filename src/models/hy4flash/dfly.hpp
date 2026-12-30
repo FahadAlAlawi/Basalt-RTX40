@@ -14,7 +14,7 @@
 // Instead of adding a hidden residual, it scales a rank-128 correction by slot, projects it onto the vocabulary and
 // adds it to the target head's logits before argmax. Confidence reads the hidden row concatenated with the scaled vector.
 //
-// The forward. A block is the anchor `a` at position `pos` and n (1..5) mask tokens, rows at pos .. pos + n; `s` = pos - 1 is
+// DFly2 forward. A block is the anchor `a` at position `pos` and n (1..5) mask tokens, rows at pos .. pos + n; `s` = pos - 1 is
 // the source row, the target row whose output chose `a`; e() is the target's token embedding.
 //   1. Gated Fusion, row 0 only: x0 = e(a) + gate * eh_proj(enorm(e(a)) :: hnorm(h_s)), h_s the target's last-layer hidden
 //      state at row s after the output norm. Rows 1..n: e(mask).
@@ -24,10 +24,10 @@
 //      nope + 64 rope; latent kv_a_ln(kv_a(y)[:512]), rope part kv_a(y)[512:]; interleaved-pair rope at the target sparse layers'
 //      base, position pos + r; kv_b rows per head are 192 key rows then 256 value rows, used absorbed; scale 1/sqrt(256);
 //      the sink adds exp(sink) to the softmax denominator; the output is gated by sigmoid(linear_gate(y)), then o_proj.
-//      KV Share: the keys and values are target layer kv_layers[i]'s cache rows (FP8 rows decoded exactly under --kv fp8).
+//      KV Share: the keys and values are target layer kv_layers[i]'s cache rows (packed rows decoded to fp16).
 //      Index Share: the rows are the cells target layer idx_layers[i] selected for row s (every position before pos while its
 //      indexer keeps them all), the same for every block row; block row r also attends the block's rows 0..r, whose K/V come
-//      from the drafter's own kv_a and live in scratch (rounded to FP8 rows first under --kv fp8). Nothing is written into
+//      from the drafter's own kv_a and live in scratch (rounded like the target's rows). Nothing is written into
 //      the target's cache.
 //   4. Hidden-Correction, in order, draft j = 0..n-1 from row j + 1 and the token before it (a, then draft j - 1):
 //      c = hidden_norm(z[j+1]) :: embed_norm(e(prev)), h' = z[j+1] + down(silu(gate(c)) * up(c)).
@@ -43,6 +43,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
@@ -61,7 +62,7 @@ struct Pack;
 constexpr int kDflyBlock = 6;       ///< rows of a full block: the anchor and five masks
 constexpr int kDflyDrafts = kDflyBlock - 1;
 constexpr int kDflyMaxDrafts = 7;   ///< DFly2.1 predicts from the anchor and six mask rows
-constexpr int kDflyMaxWindow = 8;   ///< widest decode window the model verifies (prompt lookup may exceed kDflyBlock)
+constexpr int kDflyMaxWindow = kMaxWindow;   ///< prompt lookup may exceed kDflyBlock
 constexpr int kDflyTapRows = 16;    ///< rows of a window the tap keeps (the draft policy's widest window)
 constexpr int kDflyMaxLayers = 8;
 
@@ -125,8 +126,8 @@ struct DflyLayer {
 };
 
 /// The drafter's weights on the main card: its projections rounded as they load (so the expert tier is sized after the
-/// smaller drafter), the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0, kv_b in BF16 as stored, FP32
-/// vectors, and the 2-bit copy of the target's head that screens the drafts.
+/// smaller drafter), the attention's gate and output and the MLP to Q4_0 and the rest to Q8_0, kv_b in BF16 as stored and
+/// FP32 vectors. Only DFly2 allocates the 2-bit copy of the target's head that screens its drafts.
 class DflyWeights {
 public:
     ~DflyWeights();
@@ -211,22 +212,22 @@ public:
         int device = -1;
         std::function<bool(int32_t, float*)> embed;              ///< a token's embedding row (E floats, host)
         int sel_cap = 2056;                                      ///< cells of a selection
-        bool fp8 = false;                                        ///< the target's caches hold --kv fp8 rows (kFp8RowBytes)
+        KvRow row = KvRow::Fp16;                                ///< target sparse cache storage
     };
     static std::unique_ptr<DflyRunner> create(const Env& env, std::string& err);
     ~DflyRunner();
 
-    /// Enqueues the block of `n` drafts (1..5) after `anchor` at `pos` on `stream`: the target's caches `cache[i]` (draft
-    /// layer i's: fp16 rows of 576, or FP8 rows with Env::fp8) and the tap's row `row`. Nothing is read from the host but the
-    /// embeddings. With FP8 caches the block's own rows are rounded to FP8 rows too, as the target's would be. `rope_pos`: the
+    /// Enqueues `n` drafts (up to 5 for DFly2 or 7 for DFly2.1) after `anchor` at `pos`: the target's caches `cache[i]` (draft
+    /// layer i's: fp16 rows of 576, or packed rows) and the tap's row `row`. Nothing is read from the host but the
+    /// embeddings. With packed caches the block's own rows are rounded as the target's would be. `rope_pos`: the
     /// rotary position of cell `pos` (< 0: `pos`); after a picture the text runs behind the cells (vision.hpp).
     bool begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, int row, const void* const* cache, void* stream,
                std::string& err, int64_t rope_pos = -1);
     /// Runs the heads over the block begin() made, in order, each with the token before it: the `made` drafts (the
     /// block's n, or fewer with `need`) and each one's estimated chance of acceptance. `on_row(j, token)`, when set, is
     /// called in head step j >= 1 once the step is queued on the card, with window row j's token (draft j - 1): host work
-    /// there runs while the card computes the step. `need(conf, j)`, when set, is asked with draft j's chance before its
-    /// head runs: false ends the block before draft j.
+    /// there runs while the card computes the step. It precedes `need(conf, j)`, which can stop before picking token j.
+    /// DFly2.1 computes all base logits together once the first slot passes this check.
     bool finish(int32_t* ids, float* conf, int& made, void* stream, std::string& err,
                 const std::function<void(int, int32_t)>& on_row = nullptr,
                 const std::function<bool(const float*, int)>& need = nullptr, bool sampled_chance = false);
@@ -248,9 +249,9 @@ public:
     /// `w` null: no drafter. `ctx` the context in positions.
     /// `dump` (--diag-dump's directory, may be empty): each block's inputs (the source row's hidden state, the cache rows it attends)
     /// are written there for the first few blocks, to compare with a reference.
-    /// `fp8`: the target's sparse caches hold --kv fp8 rows.
+    /// `row`: the target's sparse cache format.
     bool init(const DflyWeights* w, int sel_cap, int64_t ctx, std::function<bool(int32_t, float*)> embed,
-              const std::string& dump, bool fp8, std::string& err);
+              const std::string& dump, KvRow row, std::string& err);
     void release() { tap_.reset(); runner_.reset(); row0_ = -1; pending_ = 0; }
     bool on() const { return runner_ != nullptr; }
     void begin_window(int64_t pos0) { if (tap_) tap_->begin_window(pos0); }
@@ -282,8 +283,11 @@ private:
     std::function<void(int, int32_t)> on_row_;
     std::string dump_;
     int64_t ctx_ = 0;
-    bool fp8_ = false;
+    KvRow row_ = KvRow::Fp16;
 };
+
+/// Estimate sampled acceptance from the confidence head and the top token's probability. Affects window size only.
+float dfly_sampled_chance(float confidence, float top_prob);
 
 /// The drafts of a block in order, `step(j, previous)` giving draft j after the token before it (the anchor first), or
 /// ending the block before it (`go` false): `made` drafts. The loop DflyRunner::finish runs, apart from the device, so a
@@ -292,11 +296,8 @@ bool dfly_draft_loop(int n, int32_t anchor,
                      const std::function<bool(int j, int32_t previous, int32_t& token, float& conf, bool& go)>& step,
                      int32_t* ids, float* conf, int& made);
 
-/// Estimate sampled acceptance from the confidence head and the top token's probability. Affects window size only.
-float dfly_sampled_chance(float confidence, float top_prob);
-
-/// With the pack's `dfly` section present --spec defaults to the whole block (6), else 0; a --spec of 2 or more without a
-/// drafter or an oracle file is dropped with a warning.
+/// Prompt lookup defaults to eight rows. Without lookup, default to the pack's whole block
+/// (six rows for DFly2, eight for DFly2.1) or zero if there is no drafter.
 void dfly_finish_flags(program::CommonOptions& o);
 
 }  // namespace basalt::models::hy4flash

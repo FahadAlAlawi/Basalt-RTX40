@@ -1,9 +1,10 @@
 """--dfly FILE --into PACK.basalt: the DFly2 drafter joins a hy4flash pack as the `dfly` section.
 
-FILE is a safetensors file holding the drafter's tensors (`model.dfly_layers.*`, 87 BF16 tensors, 1.69 GB): the last shard of
-tencent/Hy4-flash, or the side file extracted from the checkpoint. It is stored whole; meta.dfly2 records where each tensor
-lies (offsets from the start of the section), the drafter's settings from the pack's own meta.hf_config (config.json
-`dfly_*` keys) and the shapes the engine checks. Tensors of the file that are not the drafter's are left unread.
+FILE holds the drafter's BF16 tensors (`model.dfly_layers.*`, 87 for DFly2 or 91 for DFly2.1) in the last shard of
+Hy4-flash or Hy4.1-flash, or an extracted side file. It is stored whole; meta.dfly2 records where each tensor
+lies (offsets from the start of the section), the drafter's settings and the shapes the engine checks. With
+--hf-dir the matching BF16 shard's config supplies DFly2.1's head settings (DFly2 has none: the pack's own config
+describes it). The target's meta.hf_config stays intact.
 Like --dspark: no other section moves, and --roll-back restores the pack bit for bit.
 """
 from __future__ import annotations

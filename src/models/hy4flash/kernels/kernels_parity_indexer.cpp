@@ -21,17 +21,17 @@ namespace hy4flash_kernels_parity_detail {
 
 // A tiny score change at the cutoff can swap four attention cells. Compare the actual
 // selected cells as well as scores when the same queries run alone and in a verify window.
-void test_indexer_windows(const IndexerArgs& a, const uint16_t* keys) {
+static void test_indexer_windows(const IndexerArgs& a, const uint16_t* keys) {
     constexpr int N = 256, K = 511, longest = 14163;
     const int stride = ((longest + N - 1) / a.pool + 3) & ~3;
     const int cols = a.heads * a.dim, cells = (K + 1) * a.pool;
     const auto saved = rng;
     for (int start : {4108, longest}) {
         // Seeds whose scores have a close pair at the last selected pool.
-        rng.seed(start == longest ? 23u : 9u);
-        float *q = dev(randn((size_t) N * cols)), *w = dev(randn((size_t) N * a.heads, 0.05f)), *scores = devf((size_t) N * stride);
+        rng.seed(start == longest ? 23 : 9);
+        float *q = dev(randn(N * cols)), *w = dev(randn(N * a.heads, 0.05f)), *scores = devf(N * stride);
         rng = saved;
-        int32_t* picks = dev(std::vector<int32_t>((size_t) N * cells));
+        int32_t* picks = dev(std::vector<int32_t>(N * cells));
         std::vector<int32_t> meta;
         for (int pos = start; pos < start + N; ++pos)
             meta.insert(meta.end(), {pos / a.pool, pos - pos % a.pool, pos % a.pool + 1});
@@ -40,26 +40,26 @@ void test_indexer_windows(const IndexerArgs& a, const uint16_t* keys) {
         std::vector<int32_t> selected;
         for (int width = 1; width <= kMaxWindow; ++width) {
             // A skipped row must not inherit a previous window's correct result.
-            cudaMemset(scores, 0xff, (size_t) N * stride * sizeof(float));
-            cudaMemset(picks, 0xff, (size_t) N * cells * sizeof(int32_t));
+            cudaMemset(scores, 0xff, N * stride * sizeof(float));
+            cudaMemset(picks, 0xff, N * cells * sizeof(int32_t));
             for (int i = 0; i < N; i += width) {
-                const int n = std::min(width, N - i), pools = meta[(size_t) 3 * (i + n - 1)];
-                idx_scores_rows(q + (size_t) i * cols, w + (size_t) i * a.heads, keys, dm + (size_t) i * 3, pools, n, a,
-                                scores + (size_t) i * stride, stride, nullptr);
-                idx_select_rows(scores + (size_t) i * stride, stride, dm + (size_t) i * 3, n, K, a.pool, picks + (size_t) i * cells, cells, nullptr);
+                const int n = std::min(width, N - i), pools = meta[3 * (i + n - 1)];
+                idx_scores_rows(q + i * cols, w + i * a.heads, keys, dm + i * 3, pools, n, a,
+                                scores + i * stride, stride, nullptr);
+                idx_select_rows(scores + i * stride, stride, dm + i * 3, n, K, a.pool, picks + i * cells, cells, nullptr);
             }
             if (width == 1) {
-                single = host(scores, (size_t) N * stride);
-                selected = host(picks, (size_t) N * cells);
+                single = host(scores, N * stride);
+                selected = host(picks, N * cells);
                 continue;
             }
-            const auto batch = host(scores, (size_t) N * stride);
-            const auto actual = host(picks, (size_t) N * cells);
+            const auto batch = host(scores, N * stride);
+            const auto actual = host(picks, N * cells);
             int drift = 0, swaps = 0;
             for (int i = 0; i < N; ++i) {
-                drift += std::memcmp(&single[(size_t) i * stride], &batch[(size_t) i * stride], meta[(size_t) 3 * i] * sizeof(float)) != 0;
-                const int count = K * a.pool + meta[(size_t) 3 * i + 2];
-                swaps += std::memcmp(&selected[(size_t) i * cells], &actual[(size_t) i * cells], (size_t) count * sizeof(int32_t)) != 0;
+                drift += std::memcmp(&single[i * stride], &batch[i * stride], meta[3 * i] * sizeof(float)) != 0;
+                const int count = K * a.pool + meta[3 * i + 2];
+                swaps += std::memcmp(&selected[i * cells], &actual[i * cells], count * sizeof(int32_t)) != 0;
             }
             std::printf("idx window pos=%d width=%d rows=%d score drift=%d cell changes=%d\n", start, width, N, drift, swaps);
             failures += drift || swaps;

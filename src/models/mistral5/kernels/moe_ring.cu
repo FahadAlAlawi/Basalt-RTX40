@@ -5,6 +5,7 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/throw.hpp"
 
 #include "peer_flags.cuh"
 
@@ -12,9 +13,6 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
-#include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -23,7 +21,7 @@ namespace bk = basalt::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 constexpr int kRingThreads = 256;
@@ -304,7 +302,7 @@ __global__ void local_ids_kernel(const int32_t* ids, const unsigned long long* t
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
     if (rows <= 0) return;
-    if (rows > 32) throw std::runtime_error("mistral5 moe_plan_q8: rows > 32");
+    if (rows > 32) basalt::throw_runtime("mistral5 moe_plan_q8: rows > 32");
     const auto launch = [&](auto kernel, int warps) {
         const int blocks = 1 + (rows * 24 + warps - 1) / warps;
         bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
@@ -337,7 +335,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, const uint8_t* peer_has) {
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
-        throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
+        basalt::throw_runtime("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (cudaStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
                                                                    peer_only ? 3u : 1u, peer_only ? nullptr : peer_has);
     check("moe_ring");
