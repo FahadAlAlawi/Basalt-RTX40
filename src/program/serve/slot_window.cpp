@@ -41,7 +41,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.tokens = w.win.data();
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
-        w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
+        if (w.T > 1 && s.prompt_fold_row_picks()) w.d.row_tokens = w.out.data();
+        else w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
         return;
     }
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];

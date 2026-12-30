@@ -144,6 +144,11 @@ Flow Request::read_prompt() {
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
     stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
+    // Going on with a read given up part-way: no stop before the one it was read toward (another prompt's cut may be new).
+    const int read_slot = std::max(slot_b, 0);
+    stops.erase(std::remove_if(stops.begin(), stops.end(), [&](int64_t s) {
+                    return s > at && s < n - 1 && !runtime_.slot_session(read_slot).can_resume(at, s);
+                }), stops.end());
     // the last window of the last windowed part carries the last prompt token too: the first generated
     // token is sampled from it, and the draft layer takes its rows like any accepted window
     fold_p0 = n - 1;

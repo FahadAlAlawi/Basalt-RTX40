@@ -26,6 +26,8 @@ std::vector<model::ModelSession::CardExperts> tier_cards(Tiers tiers);
 bool tier_map(Tiers tiers, int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed);
 /// `expert_slots=N expert_slots_primary=N ram_experts_mib=N <kv> spill_experts=N spill_total=N spill_bytes=N` over
 /// the tiers, `kv` being the session's cache word; empty when the session has no tier.
-std::string tier_info_words(Tiers tiers, const std::string& kv);
+/// A paired cache holds the same logical experts on both ranks. Its RAM tier's
+/// staging slots do not count as additional resident experts.
+std::string tier_info_words(Tiers tiers, const std::string& kv, int64_t paired_slots = -1);
 
 }  // namespace basalt::core

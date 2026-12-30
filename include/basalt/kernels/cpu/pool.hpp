@@ -385,6 +385,7 @@ private:
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
+    std::chrono::steady_clock::time_point gate_t0_{};
     std::unique_ptr<sectors::Plan[]> sector_plans_;
     bool sector_plans_tried_ = false;
     std::vector<SplitBufMulti> split_multi_;

@@ -838,6 +838,7 @@ struct mmq_args {
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
     const char * const * x_ptrs = nullptr; // optional per-expert device pointer array
+    bool half_output = false;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -856,10 +857,17 @@ static void mul_mat_q_raise_smem(const int nbytes_shared) {
 template <ggml_type type, int J, bool fallback, bool has_x_ptrs>
 static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
     const int id = ggml_cuda_get_device();
-    const int nsm = ggml_cuda_info().devices[id].nsm;
+    const int sms = ggml_cuda_info().devices[id].nsm;
     const int warp_size = ggml_cuda_info().devices[id].warp_size;
 
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback);
+    // The contiguous Q-B halves divide the outermost tile dimension in two.
+    // With an even planning SM count, block b on rank r owns exactly the K
+    // interval of block b + r*sms/2 of the full matrix, including fixups.
+    // Keep all other products and devices on the ordinary launch policy.
+    const int nsm = type == GGML_TYPE_Q8_0 && !has_x_ptrs && args.half_output &&
+                    args.nchannels_y == 1 && args.nsamples_y == 1 && args.nrows_x % config.I == 0 &&
+                    sms % 2 == 0 ? sms / 2 : sms;
     GGML_ASSERT(config.nthreads % warp_size == 0);
     const int nwarps = config.nthreads / warp_size;
     const int nbytes_shared = mmq_get_nbytes_shared(config);

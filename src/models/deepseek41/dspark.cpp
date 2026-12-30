@@ -110,11 +110,15 @@ const std::string& DsparkDrafter::kept() const { return p_->kept_note; }
 int DsparkDrafter::open_window() { return p_->opened < (int) p_->ring_pos.size() ? p_->opened++ : -1; }
 
 void DsparkDrafter::forget_from(int w, int64_t pos) {
+    p_->discard(w,pos);
     for (int64_t& rp : p_->ring_pos[(size_t) w])
         if (rp >= pos) rp = -1;
 }
 
-void DsparkDrafter::reset(int w) { std::fill(p_->ring_pos[(size_t) w].begin(), p_->ring_pos[(size_t) w].end(), -1); }
+void DsparkDrafter::reset(int w) {
+    p_->discard(w,0);
+    std::fill(p_->ring_pos[(size_t) w].begin(), p_->ring_pos[(size_t) w].end(), -1);
+}
 
 bool DsparkDrafter::inject(int w, int64_t pos0, int n_rows, const float* features, std::string& err) {
     core::OnDevice g(p_->device);
@@ -185,6 +189,7 @@ bool DsparkDrafter::stage(int w, int64_t pos0, int n_rows, const float* features
     Impl& d = *p_;
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev != d.device || n_rows < 1 || n_rows > kInjectRows) return false;
+    d.group_size=0;
     // the staging reuses the block's scratch: it starts after the drafter stream's last work
     if (cudaEventRecord(d.ev_free, d.st) != cudaSuccess || cudaStreamWaitEvent(d.stage_st, d.ev_free, 0) != cudaSuccess ||
         cudaStreamWaitEvent(d.stage_st, (cudaEvent_t) ready, 0) != cudaSuccess) {
@@ -211,15 +216,97 @@ bool DsparkDrafter::stage(int w, int64_t pos0, int n_rows, const float* features
     return true;
 }
 
+bool DsparkDrafter::stage_group(const FeatureRow* rows,int count,void* ready,bool check,std::string& err) {
+    Impl& d=*p_;
+    int dev=-1;
+    if (!d.group_rows || !rows || !ready || count<2 || count>Impl::GroupCapacity ||
+        cudaGetDevice(&dev)!=cudaSuccess || dev!=d.device || !kernels::native_mmvq_multi_exact()) return false;
+    for (int i=0;i<count;++i) {
+        if ((size_t)rows[i].window>=d.ring_pos.size() || rows[i].pos<0 || !rows[i].features) return false;
+        for (int j=0;j<i;++j) if (rows[i].window==rows[j].window) return false;
+    }
+    d.group_size=0;
+    d.staged_w=-1;
+    const auto s=d.stage_st;
+    if (cudaEventRecord(d.ev_free,d.st)!=cudaSuccess || cudaStreamWaitEvent(s,d.ev_free,0)!=cudaSuccess ||
+        cudaStreamWaitEvent(s,(cudaEvent_t)ready,0)!=cudaSuccess) {
+        err="dspark: cannot order grouped features";
+        return false;
+    }
+    constexpr size_t stride=kStages*kLatent;
+    const auto ff=feature_floats();
+    const auto bytes=kernels::native_q8_1_bytes(ff,1);
+    try {
+        for (int base=0;base<count;base+=kInjectRows) {
+            const int n=std::min(kInjectRows,count-base);
+            for (int i=0;i<n;++i) {
+                const auto& row=rows[base+i];
+                dspark_fill_positions(d.s_pos+i,row.pos,1,s);
+                kernels::native_quantize_q8_1(row.features,(uint8_t*)d.xq+i*bytes,ff,1,s);
+            }
+            kernels::native_mmvq(d.fc.type,d.fc.p,d.xq,d.mainx,ff,kN,n,s);
+            rms_norm_rows(d.mainx,d.enc_norm,n,kN,kEps,d.mainxn,s);
+            kernels::native_quantize_q8_1(d.mainxn,d.xq,kN,n,s);
+            for (int l=0;l<kStages;++l) {
+                const auto& a=d.stage[l];
+                kernels::native_mmvq(a.wkv.type,a.wkv.p,d.xq,d.kvraw,kN,kLatent,n,s);
+                for (int i=0;i<n;++i)
+                    dspark_kv_rope(d.kvraw+i*kLatent,a.kv_norm,d.s_pos+i,1,kEps,d.freq,nullptr,
+                                   d.group_rows+(base+i)*stride+l*kLatent,1,s);
+            }
+        }
+        // Once per shape in a private run, verify every fp16 value before
+        // admitting any of these rows to a real conversation ring.
+        if (check && !(d.checked_widths & (1u<<count))) {
+            std::vector<uint16_t> expected(stride),got(count*stride);
+            if (cudaStreamSynchronize(s)!=cudaSuccess ||
+                cudaMemcpy(got.data(),d.group_rows,got.size()*2,cudaMemcpyDeviceToHost)!=cudaSuccess)
+                throw std::runtime_error("grouped projection readback");
+            for (int j=0;j<count;++j) {
+                uint16_t* dst[kStages]={d.staged,d.staged+kLatent,d.staged+2*kLatent};
+                dspark_fill_positions(d.s_pos,rows[j].pos,1,s);
+                d.project(rows[j].features,d.s_pos,1,dst,1,s);
+                if (cudaStreamSynchronize(s)!=cudaSuccess ||
+                    cudaMemcpy(expected.data(),d.staged,stride*2,cudaMemcpyDeviceToHost)!=cudaSuccess ||
+                    std::memcmp(expected.data(),got.data()+stride*j,stride*2))
+                    throw std::runtime_error("grouped features disagree");
+            }
+            d.checked_widths|=1u<<count;
+            basalt::log::info("basalt pilot","TP features exact %d values %zu",count,stride*count);
+        }
+    } catch (const std::exception& e) {
+        err=std::string("dspark group: ")+e.what();
+        return false;
+    }
+    if (cudaEventRecord(d.ev_staged,s)!=cudaSuccess || cudaStreamWaitEvent(d.st,d.ev_staged,0)!=cudaSuccess) {
+        err="dspark: cannot join grouped features";
+        return false;
+    }
+    for (int i=0;i<count;++i) d.group[i]={rows[i].window,rows[i].pos};
+    d.group_size=count;
+    d.staging_used=true;
+    return true;
+}
+
 bool DsparkDrafter::commit(int w, int64_t pos0, int n_rows, std::string& err) {
     core::OnDevice g(p_->device);
     Impl& d = *p_;
-    if (d.staged_w != w || d.staged_pos0 != pos0 || n_rows > d.staged_n) return false;
-    d.staged_w = -1;
+    auto* src=d.staged;
+    int slots=kInjectRows;
+    if (d.staged_w==w && d.staged_pos0==pos0 && n_rows<=d.staged_n) {
+        d.staged_w=-1;
+    } else {
+        int i=0;
+        while (i<d.group_size && (d.group[i].window!=w || d.group[i].pos!=pos0)) ++i;
+        if (i==d.group_size || n_rows>1) return false;
+        d.group[i].window=-1;
+        src=d.group_rows+(size_t)i*kStages*kLatent;
+        slots=1;
+    }
     if (n_rows < 1) return true;
     std::vector<int64_t>& ring_pos = d.ring_pos[(size_t) w];
     try {
-        dspark_commit_rows(d.staged, kInjectRows, d.ring_of(w, 0), d.ring_of(w, 1), d.ring_of(w, 2), kWindowSlots, pos0,
+        dspark_commit_rows(src, slots, d.ring_of(w, 0), d.ring_of(w, 1), d.ring_of(w, 2), kWindowSlots, pos0,
                            n_rows, d.st);
     } catch (const std::exception& e) {
         err = std::string("dspark commit: ") + e.what();

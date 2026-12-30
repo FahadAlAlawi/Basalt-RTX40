@@ -49,6 +49,20 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
     return remaining >= floor;
 }
 
+// A queue of single-chunk prompts can otherwise keep the server out of
+// batch_round for the sum of all their read times. Count the initial raw token
+// as an emit: a newly admitted slot has no window timestamp until its first round.
+template <class Slots, class Time>
+bool short_admission_due(const Slots& slots, Time now, int wait_ms) {
+    if (wait_ms <= 0) return false;
+    for (const auto& s : slots) {
+        if (!s.active || s.swapped || s.stop || s.produced >= s.max_new) continue;
+        const auto last = s.gap_armed ? s.last_emit : s.t0;
+        if (now - last >= std::chrono::milliseconds(wait_ms)) return true;
+    }
+    return false;
+}
+
 /// True when a read that gave way resumes and the slots admitted meanwhile should take a bounded first turn before it. A model that
 /// yields inside a chunk always gives it. Any other model parks only at a chunk's end (BYIELD); its resumed read is then like a
 /// fresh one: the turn pays off on the same terms (prompt_first_windows_before_read), not beside a read or before a short rest.
@@ -106,12 +120,13 @@ inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_
 
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
 template <class Clock, class Ready, class Next>
-bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
+bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next, int limit = 0) {
     const auto start = Clock::now();
     const auto budget = (start - chunk_start) / 2;
     do {
         if (!ready()) break;
         if (!next()) return false;
+        if (limit > 0 && --limit == 0) break;
     } while (Clock::now() - start < budget);
     return true;
 }

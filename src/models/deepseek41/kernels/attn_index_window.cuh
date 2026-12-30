@@ -225,7 +225,7 @@ __global__ void kv_window_batch_kernel(const float* __restrict__ raw, const floa
 
 // One block, 512 threads (a channel each); tokens run in order so a group closed inside the call sees the rows of
 // the call and of earlier calls alike.
-__global__ void compress_kernel(const float* __restrict__ ckv, const float* __restrict__ csc,
+__device__ __forceinline__ void compress_rows(const float* __restrict__ ckv, const float* __restrict__ csc,
                                 const int32_t* __restrict__ pos, int n_tokens, int ratio, float eps,
                                 const float* __restrict__ norm_w, const float* __restrict__ freq,
                                 float* __restrict__ state_kv, float* __restrict__ state_score,
@@ -278,6 +278,21 @@ __global__ void compress_kernel(const float* __restrict__ ckv, const float* __re
         state_kv[kLatent + c] = kv[1];
         state_score[kLatent + c] = sc[1];
     }
+}
+
+__global__ void compress_kernel(const float* ckv, const float* csc, const int32_t* pos, int n_tokens,
+                                int ratio, float eps, const float* norm_w, const float* freq,
+                                float* state_kv, float* state_score, uint8_t* comp_kv, float* pre,
+                                int32_t* row_of, bool packed) {
+    compress_rows(ckv, csc, pos, n_tokens, ratio, eps, norm_w, freq, state_kv, state_score, comp_kv, pre, row_of, packed);
+}
+
+__global__ void compress_writers_kernel(const float* ckv, const float* csc, const int32_t* pos,
+                                       int ratio, float eps, const float* norm_w, const float* freq,
+                                       WriterTile tile, float* pre, int32_t* row_of) {
+    const int t = blockIdx.x, off = t * kLatent;
+    compress_rows(ckv + off, csc ? csc + off : nullptr, pos + t, 1, ratio, eps, norm_w, freq,
+                  tile.state[t], tile.score[t], tile.kv[t], pre + off, row_of + t, true);
 }
 
 constexpr int kKeyBlocks = 8;                     // a cluster per token
@@ -361,14 +376,18 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
 // index_key_kernel without a cluster, for compute capability under 9.0: a block per token whose warps take the
 // projection's rows in turn (index_key_row), then the same finish. Each row is one warp's sum in the same order, and
 // block_sum's extra warps add zeros, so the key has the cluster form's bits.
+template<class Dest>
 __global__ void __launch_bounds__(256)
 index_key_block_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                        const int32_t* __restrict__ pos, int ratio, float eps,
                        const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
-                       const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+                       const float* __restrict__ freq, Dest dest, bool packed) {
     const int t = blockIdx.x;
     const int row = row_of[t];
     if (row < 0) return;
+    uint8_t* comp_ik;
+    if constexpr (std::is_same_v<Dest, WriterTile>) comp_ik = dest.key[t];
+    else comp_ik = dest;
     __shared__ float x[kLatent];
     __shared__ float y[kIdxDim];
     __shared__ float red[32];

@@ -40,6 +40,10 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Experts and placement
 
+- **[Experimental compact TP2](../deepseek41-tp-fp16.md).** With `BASALT_DS41_TP_FP16_DECODE=1`,
+  supported 1214 routed decode products use FP16 activations and the same FP32 reduction order on both tiers.
+  Prompt groups keep the existing MMQ path. The expert fixture checks joined decode products;
+  it cannot establish equal end-to-end probabilities or answer quality.
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
   On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission.
@@ -103,7 +107,8 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 - The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
 - In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
-- State is saved or resumed only at a read's end.
+- After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
+  that gave way sooner can go on only to that end or a later one.
 
 ## Verify windows
 

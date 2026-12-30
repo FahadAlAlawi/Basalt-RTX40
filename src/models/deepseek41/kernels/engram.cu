@@ -30,6 +30,21 @@ namespace {
 
 constexpr int kThreads = 256;
 
+// The standalone table interleaves one E8M0 scale with each warp's codes.
+// Match engram_row_f32, including signed zero, the two invalid E4M3 codes,
+// scale 255 (zero) and scale 0 (2^-127, even when compiled with FTZ).
+__global__ void engram_mxfp8_kernel(const uint8_t* __restrict__ raw, float* __restrict__ out) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
+    const uint8_t* block = raw + (i >> 5) * 33;
+    const unsigned s = block[0], b = block[1 + (threadIdx.x & 31)], mag = b & 127;
+    const unsigned scale = s == 255 ? 0 : s == 0 ? 0x00400000u : s << 23;
+    const unsigned fp = mag < 8 ? __float_as_uint(float(mag) * (1.f / 512.f)) : (mag << 20) + (120u << 23);
+    const unsigned value = mag == 127 ? 0 : fp | ((b & 128u) << 24);
+    float result;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(__uint_as_float(value)), "f"(__uint_as_float(scale)));
+    out[i] = result;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
@@ -87,6 +102,13 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 }
 
 }  // namespace
+
+void engram_mxfp8_expand(const uint8_t* raw, size_t rows, float* out, void* stream) {
+    if (!rows) return;
+    if (!raw || !out || rows > 0x7fffffffu) throw std::invalid_argument("deepseek41 engram_mxfp8_expand: rows");
+    engram_mxfp8_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(raw, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
 
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream) {

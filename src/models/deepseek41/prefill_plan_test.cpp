@@ -95,6 +95,31 @@ static void early_experts() {
 
 int main() {
     early_experts();
+    CHECK(index_partner(0, 0, -1, -1) == -1);
+    CHECK(index_partner(0, 0, 0, -1) == -1);
+    CHECK(index_partner(0, 0, 1, -1) == 1);
+    CHECK(index_partner(1, 0, 1, -1) == -1);
+    CHECK(index_partner(0, 0, -1, 1) == 1);
+    CHECK(index_partner(1, 1, -1, 0) == 0);
+    CHECK(index_partner(1, 0, -1, 1) == -1);
+    CHECK(idle_grid(true, true, false) == 16384);
+    CHECK(idle_grid(true, false, true) == 16384);
+    CHECK(idle_grid(true, false, false) == 8192);
+    CHECK(idle_grid(false, false, true) == 8192);
+    {
+        const std::vector<int> ram{5,4,3,2}, hot{0,1};
+        std::vector<uint8_t> away{0,0,0,0,1,1};
+        balance_rows({10,60,9,18,1,2}, ram, hot, 2, 36, away);
+        CHECK((away == std::vector<uint8_t>{1,0,1,1,0,0}));
+        auto unchanged = away;
+        balance_rows({0,0,0,0,0,0}, ram, hot, 2, 36, away);
+        CHECK(away == unchanged);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(peer_percent((i+1)*8192,8192,39,true) == peer_percent((8-i)*8192,8192,39,true));
+            CHECK(peer_percent(i*8192,8192,39,false) == 39);
+        }
+        CHECK(peer_percent(256,256,900,true) == 0);
+    }
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.
@@ -144,10 +169,15 @@ int main() {
         // saves and resumes: at the stop and past it, not inside the part
         CHECK(may_save(kStop, whole) && may_save(kStop + 7, whole) && may_save(whole, whole));
         CHECK(!may_save(whole - 1, whole) && !may_save(cut, whole) && !may_save(cut - 1, whole));
-        CHECK(may_resume(kStop, kStop, whole) && may_resume(whole, kStop, whole));
-        CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
+        const auto resumes = [&](int64_t pos, int64_t held, int64_t stop) { return may_resume(pos, held, stop, whole, kWin); };
+        CHECK(resumes(kStop, kStop, kStop + 1) && resumes(whole, kStop, kStop));
+        CHECK(!resumes(whole - 1, kStop, kStop) && !resumes(cut, kStop, kStop) && !resumes(1, kStop, kStop));
         // forward through the part, and a new sequence, need nothing behind them
-        CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
+        CHECK(resumes(cut, cut, kStop) && resumes(0, kStop, 1));
+        // a read given up at 8192 goes on to its own stop or a later one; a sooner stop and a decode step need the rows left short
+        CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
+        CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
+        CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
@@ -172,6 +202,24 @@ int main() {
         const auto budget = workspace_bytes(flash, 8192) + kMargin;
         CHECK(plan_chunk(flash, budget, kMargin, 32000).chunk == 8192);
         CHECK(plan_chunk(flash, budget - 1, kMargin, 32000).chunk == 4096);
+        flash.expert_blob_bytes = 16404480;
+        Dims paired = flash;
+        paired.paired_routes = true;
+        CHECK(ahead_bytes(paired) == 0 && ahead_bytes(flash) > 0);
+        CHECK(per_token_bytes(flash) - per_token_bytes(paired) == 5120 * 36 / 32 + 6 * 8);
+        CHECK(per_token_bytes(paired) >= 4 * (11 + 6) * 5120);
+        const auto full = workspace_bytes(paired, kMaxChunk);
+        CHECK(chunk_bytes(paired, kMaxChunk, 32768) == full);
+        CHECK(chunk_bytes(flash, kMaxChunk, 32768) > full + 4 * GiB);
+        CHECK(paired_owner_keep(paired, 0) == paired_owner_keep(paired, kMargin));
+        for (const auto floor : {kMargin, 8 * GiB, 16 * GiB}) {
+            const auto keep = paired_owner_keep(paired, floor);
+            CHECK(keep == floor + full + (1536ull << 20));
+            CHECK(plan_chunk(paired, keep - (1536ull << 20), floor, 1048576).chunk == kMaxChunk);
+            CHECK(plan_chunk(paired, full + floor, floor, 32768).chunk == kMaxChunk);
+            CHECK(plan_chunk(paired, full + floor - 1, floor, 32768).chunk == kHomeChunk);
+            CHECK(plan_chunk(paired, floor, floor, 32768).chunk == 0);
+        }
     }
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
     // the start's prompt floor is the least chunk's workspace plus the margin, not the grid chunk's

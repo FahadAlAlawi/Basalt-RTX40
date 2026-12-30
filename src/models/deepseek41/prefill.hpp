@@ -43,7 +43,7 @@ public:
         (void) allow_skip;
     }
     /// Closes any temporary split-mode PeerShare helpers so decode keeps 100% of VRAM.
-    virtual void close_split_shares() {}
+    virtual void close_split_shares(bool /*idle*/ = false) {}
     /// Token capacity this workspace was allocated for.
     virtual int capacity() const = 0;
     /// Rebinds this workspace to another session's LayerOps and streams without reallocating device memory.

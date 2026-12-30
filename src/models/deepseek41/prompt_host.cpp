@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <numeric>
 #include <type_traits>
 
@@ -110,6 +111,16 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
+    }
+    // Optional: move pinning the two helpers' host buffers out of admission.
+    // Size the RAM tier beside the actual allocation. Device buffers remain transient.
+    const char* pin_mib = std::getenv("BASALT_DS41_PIN_MIB");
+    if (m.cards() == 2 && !has_stq && pin_mib) {
+        const size_t bytes = (size_t) std::clamp(std::atoi(pin_mib), 0, 512) << 20;
+        for (auto& arena : split_arena) {
+            arena = prefill::PeerShare::reserve_host(bytes);
+            if (arena) pinned_ += bytes;
+        }
     }
     bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
     // pages written once now, so the free memory the tier reads already lacks them

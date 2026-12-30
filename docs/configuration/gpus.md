@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Mistral 5 Nano, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor` (two cards: Qwen4-35B-A3B, Mistral 5 Nano, experimental DeepSeek 1214), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 The start prints this line before the load and each card's part after it. The direct engine's `--gpu-plan` checks the model's modes,
@@ -123,13 +123,13 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
   experts of a mixture of experts, read the last layers of a long prompt, or both.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
-- **tensor:** every layer sharded across two cards, each holding half of every weight; both cards compute every token
+- **tensor:** work within layers is partitioned across two cards; the model chooses which weights to shard
   ([tensor mode](#tensor-mode)).
 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
+| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | [2 cards, experimental](../models/deepseek41.md#experimental-tensor-mode) |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md#memory-and-cards) | up to 4 cards: experts and prompt layers | up to 8 cards | 2 cards |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
@@ -261,6 +261,9 @@ shares, before any weight is placed; every card holds only the dense weights of 
 model's experts or caches.
 
 ## Tensor mode
+
+DeepSeek V4.1 Flash 1214 has an [experimental two-card path](../models/deepseek41.md#experimental-tensor-mode)
+with bidirectional peer access. Its KV cache stays on the first card.
 
 Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
 expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two

@@ -463,6 +463,8 @@ endif()
 
 if(BASALT_MODEL_DEEPSEEK41)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp src/models/deepseek41/places.cpp
+  src/models/deepseek41/tp_cache.cpp src/models/deepseek41/tp_decode.cpp src/models/deepseek41/tp_prompt.cpp
+  src/models/deepseek41/model_attach.cpp src/models/deepseek41/prefill_split.cpp
   src/models/deepseek41/model.cpp src/models/deepseek41/memory_plan.cpp src/models/deepseek41/session.cpp src/models/deepseek41/session_batch.cpp src/models/deepseek41/session_decode.cpp src/models/deepseek41/session_prompt.cpp
   src/models/deepseek41/session_state.cpp src/models/deepseek41/session_step.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/ops_kernels_attn.cpp src/models/deepseek41/ops_kernels_routed.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
@@ -651,6 +653,14 @@ if(BUILD_TESTING)
   target_link_libraries(ds41_prefill_ffn_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
   basalt_gpu_test(NAME ds41_prefill_ffn_parity COMMAND ds41_prefill_ffn_parity)
   set_tests_properties(ds41_prefill_ffn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # Manual real-weight checks; these require a compatible pack and two peer-accessible devices.
+  foreach(probe IN ITEMS ds41_tp_pair_parity ds41_tp_shard_parity ds41_tp_writers_parity ds41_tp_mixed_parity
+                         ds41_tp_index_parity ds41_tp_compact_parity ds41_tp_wide_parity ds41_tp_policy_parity
+                         ds41_tp_fp16_parity)
+    add_executable(${probe} EXCLUDE_FROM_ALL tests/kernels/${probe}.cpp)
+    target_include_directories(${probe} PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(${probe} PRIVATE model_deepseek41 ${_gpu_runtime_target})
+  endforeach()
 endif()
 include(src/models/deepseek41/vision/vision.cmake)
 endif()

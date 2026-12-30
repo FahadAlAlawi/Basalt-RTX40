@@ -257,7 +257,7 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
         const typename F::Block* wb = wg + (size_t) row * blocks_per_row + kbx;
 #pragma unroll
         for (int t = 0; t < NT; ++t)
-            tmp[t] += F::dot(wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
+            tmp[t] += F::dot(wb, x + (size_t) (t * gridDim.y + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
     }
     __shared__ float partial[WARPS - 1][NT][WARP];
     if (threadIdx.y > 0) {
@@ -271,13 +271,13 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
 #pragma unroll
         for (int l = 0; l < WARPS - 1; ++l) tmp[t] += partial[l][t][threadIdx.x];
         tmp[t] = warp_sum(tmp[t]);
-        if (threadIdx.x == 0) y[(size_t) t * (kAttnGroups * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp[t];
+        if (threadIdx.x == 0) y[(size_t) t * (gridDim.y * kAttnOutRank) + (size_t) g * kAttnOutRank + row] = tmp[t];
     }
 }
 
 template <typename F>
-void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStream_t s) {
-    const dim3 grid(kAttnOutRank, kAttnGroups), block(WARP, WARPS);
+void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStream_t s, int groups = kAttnGroups) {
+    const dim3 grid(kAttnOutRank, groups), block(WARP, WARPS);
     const auto* w = static_cast<const typename F::Block*>(wo_a);
     const auto* x = static_cast<const Q81Block*>(xq);
     switch (n_tokens) {
@@ -293,6 +293,13 @@ void launch(const void* wo_a, const void* xq, float* oa, int n_tokens, cudaStrea
 }
 
 }  // namespace
+
+void tp_four_groups(const void* w, const void* x, float* y, int rows, void* st) {
+    for (int t = 0; t < rows; t += 8)
+        launch<Q8Fmt>(w, static_cast<const Q81Block*>(x) + t * 4 * (kAttnGroupIn / 32),
+                      y + t * 4 * kAttnOutRank, rows-t < 8 ? rows-t : 8, (cudaStream_t) st, 4);
+    if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("tp_four_groups: launch failed");
+}
 
 bool wo_a_grouped(int type, const void* wo_a, const void* xq, float* oa, int n_tokens, void* stream) {
     if (type == 46) {

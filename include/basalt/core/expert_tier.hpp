@@ -55,6 +55,7 @@ struct ExpertTierSpec {
         /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
+        int fp16_split = 0;  ///< model-supplied split of an FP16-activation down product; 0 keeps native dots
         bool has_per_expert() const { return !expert_bytes.empty(); }
     };
     std::string area;   ///< log area, "basalt <model>"
@@ -278,6 +279,17 @@ public:
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
     /// copied before it returns. Homes stay.
     void lend_all();
+    /// A separate tensor-parallel cache owns all device products. Keep the
+    /// complete, frozen RAM tier and its CPU pool, retire only duplicate copies.
+    bool retire_frozen_copies() {
+        if (!s_.diag_tier_frozen || tier_failed_ || !peers_.empty() || homes_.main || homes_.file ||
+            homes_.ram!=n_expert_ || exact_per_layer_>0 || lent_per_layer_ || lent_bytes_) return false;
+        lend_all();
+        if (cache_.valid() || slots()!=0 || tier_failed_) return false;
+        lent_per_layer_=planned_per_layer_=ext_n_=0;
+        for (auto& layer:recall_) layer.clear();
+        return true;
+    }
     /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).

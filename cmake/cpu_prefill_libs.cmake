@@ -99,6 +99,14 @@ foreach(_isa avx2 avx512)
 endforeach()
 # part of kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
 # one-pass static linking has no cycle to resolve)
+target_sources(kernels_cpu PRIVATE src/kernels/cpu/fp16_split.cpp)
+if(NOT BASALT_ARM64)
+  if(MSVC)
+    set_source_files_properties(src/kernels/cpu/fp16_split.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags};/fp:strict")
+  else()
+    set_source_files_properties(src/kernels/cpu/fp16_split.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags};-ffp-contract=off")
+  endif()
+endif()
 target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                          src/kernels/cpu/iq_novbmi_avx512.cpp
                                          src/kernels/cpu/nvfp4_avx512.cpp

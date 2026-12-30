@@ -35,6 +35,23 @@ size_t indexer_batch_workspace_bytes(int max_tokens, int max_comp);
 
 /// indexer_select() for any number of tokens per call (same arguments and results).
 void indexer_select_batch(const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos, int n_tokens,
-                          void* workspace, void* stream);
+                          void* workspace, void* stream, unsigned plan = 0);
+
+// Bit 0: register-held query; bit 1: parallel selection; bit 2: compact
+// full-attention scratch; bit 3: four-token CTA with a register-held query.
+inline int index_batch_rows(size_t bytes, size_t rows, int limit, unsigned plan, IndexMode mode) {
+    const size_t stride = ((plan & 4) && mode == IndexMode::Full) ? 5 : 9;
+    size_t n = (bytes - 4096) / ((kIdxHeads * kIdxDim + kIdxHeads) * 4 + rows * stride);
+    if ((plan & 4) && n >= 16) n -= n % 8;
+    return n < 16 ? 16 : n > (size_t) limit ? limit : (int) n;
+}
+
+// Optional helper for a verified, symmetric peer pair. Each query and its entire
+// selection stay on one card. Only the packed keys and input/output rows cross.
+struct IndexPeer;
+IndexPeer* open_index_peer(int device, int peer);
+void close_index_peer(IndexPeer* p);
+void indexer_select_pair(IndexPeer& p, const IndexerArgs& a, const float* qr, const float* x, const int32_t* pos,
+                         int p0, int tokens, int step, void* local_ws, void* stream, unsigned plan, bool new_layer);
 
 }  // namespace basalt::models::deepseek41

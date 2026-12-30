@@ -1,6 +1,7 @@
 ﻿// src/kernels/cpu/pool.cpp - the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/tp_busy.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/kernels/cpu/cpu_quota.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -641,7 +642,17 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     // ALU-bound STQ/EXL3 on hybrid P+E cores benefits from finer work-stealing slices so P-cores absorb more
     // chunks and E-core stragglers do not stall the per-layer barrier.
-    const int tpt = any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    // Small decode windows need every worker on a single expert. When there are
+    // already many independent experts, test fewer claims and aligned ranges.
+    // Keep one gate/up counter per expert and the same dot product for every row.
+    static const int policy = [] {
+        const char* p = std::getenv("BASALT_DS41_POOL");
+        return p && *p >= '1' && *p <= '3' && !p[1] ? *p - '0' : 0;
+    }();
+    const unsigned test = nb >= 6 && !any_exl3 && !f.down_sectors && !f.sparse_down && n_groups_ == 0 ? policy : 0;
+    const bool aligned = core::tp_busy::wide_cpu_cuts && nb>=4 && !any_exl3 && !f.down_sectors &&
+                         !f.sparse_down && !n_groups_ && f.n_embd==5120 && f.n_ff==2304;
+    const int tpt = aligned ? 12 : test == 1 ? 4 : test == 2 ? 20 : any_exl3 ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -652,6 +663,13 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     fused_gu_gran_ = 1;
     fused_d_gran_ = 1;
+    if ((test == 3 || aligned) && f.n_ff % 16 == 0 && f.n_embd % 16 == 0) {
+        // Split on cache lines so adjacent workers never write the same line.
+        fused_tail_ = 0;
+        fused_gu_gran_ = fused_d_gran_ = 16;
+        fused_gu_parts_ = std::min(fused_gu_parts_, (int) f.n_ff / 16);
+        fused_d_parts_ = std::min(fused_d_parts_, (int) f.n_embd / 16);
+    }
     if (f.down_sectors) {
         // Each dot product writes one 32-row tile. Share whole tiles between workers.
         fused_d_gran_ = 32;
@@ -723,15 +741,35 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     if (n <= 0) return false;
     // Hold the gate through finish, or until this call completes the entire layer.
     // Clear pend_tasks_ only after acquiring the gate so the other driver keeps its count.
+    static const bool trace = std::getenv("BASALT_DS41_TRACE") != nullptr;
+    const auto before = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     batch_gate_.acquire();
+    if (trace) {
+        gate_t0_ = std::chrono::steady_clock::now();
+        static thread_local int calls = 0, experts = 0, slow = 0;
+        static thread_local double waited = 0., peak = 0.;
+        const double ms = std::chrono::duration<double, std::milli>(gate_t0_ - before).count();
+        waited += ms;
+        peak = std::max(peak, ms);
+        experts += n;
+        slow += ms > .1;
+        if (++calls == 512) {
+            basalt::log::info("basalt pool", "gate 512 experts %d over100us %d sum %.3f max %.3f", experts, slow, waited, peak);
+            calls = experts = slow = 0;
+            waited = peak = 0.;
+        }
+    }
     pend_tasks_ = 0;
     batch_held_.store(true, std::memory_order_release);
     if (n > kMaxSplitMulti) {
         // the whole layer runs here (no start/finish split), so this is where the host drains its share
         core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
         run_split_multi_native_locked(f, jobs, n);
+        const auto acquired = gate_t0_;
         batch_held_.store(false, std::memory_order_release);
         batch_gate_.release();
+        if (trace) basalt::log::info("basalt pool", "gate synchronous experts %d held %.3f", n,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - acquired).count());
         return false;
     }
     pend_t0_ = std::chrono::steady_clock::now();
@@ -775,6 +813,11 @@ void ExpertPool::finish_split_multi_native() {
     // Only the driver whose start returned true owns the gate. Skip timing and release on a stray finish.
     if (!batch_held_.load(std::memory_order_acquire)) return;
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
+    static const bool trace = std::getenv("BASALT_DS41_TRACE") != nullptr;
+    const auto entered = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool completed = trace && done_.load(std::memory_order_acquire) == (uint32_t) pend_tasks_;
+    const auto acquired = gate_t0_, started = pend_t0_;
+    const int jobs = pend_n_;
     if (pend_tasks_ > 0) {
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
@@ -787,6 +830,26 @@ void ExpertPool::finish_split_multi_native() {
         if (tune_low_ > 0) tune_step(ms, (double) pend_n_ * (double) nfmt_->bytes);
     }
     if (batch_held_.exchange(false, std::memory_order_acq_rel)) batch_gate_.release();
+    if (trace) {
+        // Snapshot all batch state before releasing the gate. The other driver may already own it.
+        const auto released = std::chrono::steady_clock::now();
+        static thread_local int count = 0, experts = 0, ready = 0;
+        static thread_local double held = 0., overlap = 0., drain_ms = 0., peak = 0.;
+        using Ms = std::chrono::duration<double, std::milli>;
+        const double span = Ms(released - acquired).count();
+        held += span;
+        peak = std::max(peak, span);
+        overlap += Ms(entered - started).count();
+        drain_ms += Ms(released - entered).count();
+        ready += completed;
+        experts += jobs;
+        if (++count == 512) {
+            basalt::log::info("basalt pool", "hold 512 experts %d ready %d sum %.3f driver %.3f drain %.3f max %.3f",
+                              experts, ready, held, overlap, drain_ms, peak);
+            count = experts = ready = 0;
+            held = overlap = drain_ms = peak = 0.;
+        }
+    }
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, bool decode, const AfterDown* after) {

@@ -22,6 +22,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -81,6 +82,17 @@ void gu_rows_mixed(Rows rows, const NativeFmt& f, const uint8_t* blob, const voi
 bool kq256_kquant(int type) noexcept {
     return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
            type == GGML_TYPE_Q6_K;
+}
+
+// The exact rows share the multi-token implementation. Restrict the
+// singleton shortcut to the measured clamped 1214 shapes on AVX2.
+bool singleton_1214(const NativeFmt& f,int nt,bool avx2,bool avx512,bool vnni) {
+    static const bool enabled=[] {
+        const char* s=std::getenv("BASALT_DS41_TP_SINGLE");
+        return s && !std::strcmp(s,"1");
+    }();
+    return enabled && nt==1 && avx2 && !avx512 && !vnni && !f.tail && f.n_embd==5120 &&
+           f.n_ff==2304 && f.swiglu_limit>0 && f.gu_type==f.up_type;
 }
 
 bool kq256_use_type(int type, int nt, bool avx2, bool avx512, bool avxvnni, bool avxvnni_int8) noexcept {
@@ -352,7 +364,31 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
 
 }  // namespace
 
+namespace fp16 {
+void pack(const float*, void*, int);
+void gu(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int);
+void down(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int);
+}
+
+bool native_fp16_split(NativeFmt& f, int split, std::string& err) {
+    if (!cpu_avx2_ok() || f.n_embd != 5120 || f.n_ff != 2304 || f.n_ffk != 2304 || f.gu_type != f.up_type ||
+        f.tail || f.gelu || f.relu2_cap || f.gate_softcap || f.up_softcap || !(f.swiglu_limit > 0) ||
+        f.down_sectors || f.sparse_down || (split != 1024 && split != 1280) ||
+        !(f.gu_type == GGML_TYPE_Q3_K || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS ||
+          f.gu_type == GGML_TYPE_IQ3_XXS || f.gu_type == GGML_TYPE_IQ2_S) ||
+        !(f.d_type == GGML_TYPE_Q3_K || f.d_type == GGML_TYPE_IQ3_S || f.d_type == GGML_TYPE_MXFP4)) {
+        err = "unsupported FP16 split expert layout or missing AVX2/FMA/F16C";
+        return false;
+    }
+    f.fp16_split = split;
+    f.gu_act = f.d_act = kNativeActF16;
+    f.act_bytes = f.n_embd * sizeof(uint16_t);
+    f.h_bytes = f.n_ff * sizeof(uint16_t);
+    return true;
+}
+
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.fp16_split) return fp16::pack(x,dst,(int) f.n_embd);
     if (f.gu_act == kNativeActF32) {   // EXL3: transformed per expert, inside the row kernels
         std::memcpy(dst, x, f.act_bytes);
         return;
@@ -361,6 +397,7 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.fp16_split) return fp16::pack(h,dst,(int) f.n_ff);
     if (f.d_act == kNativeActF32) {
         std::memcpy(dst, h, f.h_bytes);
         return;
@@ -377,6 +414,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.fp16_split) return fp16::gu(f,blob,act,nt,ff,r0,r1);
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;
@@ -457,7 +495,9 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
+    const bool single_iq=singleton_1214(f,nt,avx2,avx512,avxvnni) &&
+        (f.gu_type==GGML_TYPE_IQ2_XS || f.gu_type==GGML_TYPE_IQ3_XXS);
+    if (!avx512 && avx2 && f.tail == 0 && (nt >= 2 || single_iq) && f.n_embd > 0 && f.n_embd % 256 == 0 && iq256_supported(f.gu_type)) {
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -538,6 +578,7 @@ BASALT_NOINLINE static void sector_fallback(const NativeFmt& f, const uint8_t* p
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.fp16_split) return fp16::down(f,blob,hq,nt,out,r0,r1);
     if (f.down_sectors) {
         for (int t = 0; t < nt; ++t) sector_fallback(f, blob + f.down_off, hq[t], out[t], r0, r1);
         return;
@@ -564,10 +605,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // On AVX2 without VNNI, single-token IQ1_S and selected IQ2 formats benefit from the existing kernels.
-    // IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, and IQ1_M remain on the scalar path at nt=1.
+    // The 1214 trial also enables the IQ3_S down projection for a single row.
     const bool single_token_iq1s = nt == 1 && !avxvnni && f.d_type == GGML_TYPE_IQ1_S;
+    const bool single=singleton_1214(f,nt,avx2,avx512,avxvnni);
     const bool single_token_iq256 = nt == 1 && !avxvnni &&
-        (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS);
+        (f.d_type == GGML_TYPE_IQ2_XXS || f.d_type == GGML_TYPE_IQ2_XS || (single && f.d_type==GGML_TYPE_IQ3_S));
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
     if (kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni, avxvnni_int8)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
