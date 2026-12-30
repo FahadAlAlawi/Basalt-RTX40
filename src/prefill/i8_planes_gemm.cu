@@ -33,6 +33,7 @@ void ck(const char* what) {
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 __device__ __forceinline__ float i8_value(int acc, float sa, float swv) { return __fmul_rn(__fmul_rn((float) acc, sa), swv); }
@@ -89,6 +90,7 @@ __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned by
         asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                      ::"r"(su(dst)), "l"(src), "r"(bytes), "r"(su(bar)) : "memory");
 }
+#endif
 
 template <class C>
 __device__ __forceinline__ void consumers_sync() {
@@ -98,7 +100,10 @@ __device__ __forceinline__ void consumers_sync() {
 template <int BT_, int BR_, int WT_, int WR_>
 struct PCfg {
     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, NT = WT * WR * 32 + 32, ST = 2;
-    static constexpr int WTOK = BT / WT, WROW = BR / WR, MT = WTOK / 16, MR = WROW / 8;
+    static constexpr int WTOK = BT / WT, WROW = BR / WR, MR = WROW / 8;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    static constexpr int MT = WTOK / 16;
+#endif
     static constexpr int ACT = ST * BT * BK, WGT = ST * BR * basalt::kernels::i8p::kGroup, SMEM = ACT + WGT + 4 * ST * 8;
     static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && MR % 2 == 0 && BR == 2 * basalt::kernels::i8p::kSuperRows &&
                   NT - 32 == 256 && SMEM <= 99 * 1024);

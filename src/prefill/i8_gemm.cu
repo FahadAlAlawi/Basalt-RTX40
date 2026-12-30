@@ -83,7 +83,7 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
     *o = v;
 }
 // a quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q
-__device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
+[[maybe_unused]] __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 #pragma unroll
     for (int x = 2; x >= 1; x >>= 1)
 #pragma unroll
@@ -654,7 +654,7 @@ Raster raster_group_cfg() {
     }
     return cfg;
 }
-int raster_group(int tok_tiles) {
+[[maybe_unused]] int raster_group(int tok_tiles) {
     const int g = raster_group_cfg().group;
     return g < 0 || g > tok_tiles ? tok_tiles : g;
 }
