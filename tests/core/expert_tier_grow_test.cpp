@@ -28,17 +28,7 @@
 
 using namespace basalt;
 
-#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
-// Report a failed completion after the real sync drains the work, without poisoning the CUDA context for the retry.
-static std::atomic_bool fail_bulk_sync = false;
-extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t stream);
-extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
-    const cudaError_t result = __real_cudaStreamSynchronize(stream);
-    if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
-    return result;
-}
-#endif
-
+#include "expert_tier_fail_hooks.inc"
 static int g_fail = 0;
 #define CHECK(c)                                                              \
     do {                                                                      \
@@ -216,6 +206,65 @@ int main() {
             CHECK(std::memcmp(visits.host_blob(0, good), data.data() + offset + good * blob, blob) == 0);
         }
     }
+
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+    // Two promotions land in one lookup and the wait for the second fails: neither may be served, then or after a settle.
+    {
+        auto spec = make_spec(0, false, "test-failed-landing");
+        spec.n_layers = 1;
+        spec.layers.resize(1);
+        spec.diag_tier_vram = kBaseTarget;
+        spec.admit_uses = 1;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (!open) return 1;
+        const int ids[2] = {kExperts - 2, kExperts - 1};
+        core::ExpertTier::Lookup lk;
+        tier.begin_token();
+        CHECK(tier.lookup(0, ids, 2, lk, err) && !lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1]);
+        tier.promote(0, lk);
+        tier.pump(-1, core::ExpertTier::kAllPieces);
+        const auto served = [&] { return tier.residency_table()[(size_t) ids[0]] >= 0 || tier.residency_table()[(size_t) ids[1]] >= 0; };
+        CHECK(!served());
+        fail_event_sync = 2;
+        CHECK(!tier.lookup(0, ids, 2, lk, err));
+        CHECK(fail_event_sync == 0 && tier.tier_failed() && !served());
+        tier.settle();
+        CHECK(!served());
+        fail_event_sync = 0;
+        err.clear();
+    }
+    // A fetch whose copy is refused at submission keeps the expert on the CPU, and the slot is never served.
+    {
+        auto spec = make_spec(0, false, "test-refused-fetch");
+        spec.n_layers = 1;
+        spec.layers.resize(1);
+        spec.diag_tier_vram = kBaseTarget;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (!open) return 1;
+        const int ids[2] = {kExperts - 2, kExperts - 1};
+        core::ExpertTier::Lookup lk;
+        tier.begin_token();
+        CHECK(tier.lookup(0, ids, 2, lk, err) && !lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1]);
+        fail_h2d = 1;
+        tier.fetch(0, lk);
+        CHECK(fail_h2d == 0 && tier.tier_failed());
+        CHECK(!lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1] && !lk.fetched[0] && !lk.fetched[1]);
+        const auto served = [&] { return tier.residency_table()[(size_t) ids[0]] >= 0 || tier.residency_table()[(size_t) ids[1]] >= 0; };
+        CHECK(!tier.lookup(0, ids, 2, lk, err) && !served());
+        tier.settle();
+        CHECK(!served());
+        fail_h2d = 0;
+        err.clear();
+    }
+#endif
 
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
     // pool the default RAM floor would be charged on top, leaving no room even for one slot.
