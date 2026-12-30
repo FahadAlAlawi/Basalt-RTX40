@@ -669,6 +669,15 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         attn_prompt(a, rows, st);
         if (used_prefetch) start_prefetch(next_global(l + 1));
+        if (g.native) {
+            quant_product(w.o, att_, tmp_, E, rows, st);
+            add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+            bk::rms_norm_rows(x_, w.ffn_norm, native_x_, rows, E, g.rms_eps, st);
+            quant_product(w.gate, native_x_, gate_, F, rows, st);
+            quant_product(w.up, native_x_, up_, F, rows, st);
+            prefill::mmq::swiglu_clamped_quantize(gate_, up_, q8_, w.down.type, rows, F, 0.f, st, nullptr, true);
+            quant_product(w.down, nullptr, mlp_, E, rows, st);
+        } else {
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             dense_or_run(w.o, mxa_, out, E);
@@ -706,6 +715,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
         } else {
             throw std::runtime_error("museglimmer prompt: mixed STQ and NVFP4 within one layer's MLP is not supported");
+        }
         }
         const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
         FfnEnd fe;
