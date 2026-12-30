@@ -98,6 +98,9 @@ slot by the longest shared prefix, then the least recently used; an empty slot c
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first, then an empty idle slot before displacing one of its own conversations.
+With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
+If RAM permits, give displaced conversations a [RAM budget](configuration/index.md#conversation-cache) with `--conversation-cache-mib` (default 0, off).
+The server warns at startup when more than one conversation runs and the cache is off.
 
 ### Prompts beside decoding slots
 
