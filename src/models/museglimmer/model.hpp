@@ -31,6 +31,7 @@ constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 
 constexpr int64_t kDefaultContext = 8192;
 constexpr int kCheckpointGrid = 2048;
+constexpr int kNativeChunk = 512;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
 constexpr int prompt_grid(int64_t interval, int chunk) {
     return interval % chunk ? kCheckpointGrid : chunk;

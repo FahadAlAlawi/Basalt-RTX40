@@ -672,6 +672,10 @@ void stq_prompt_mxfp8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
     run_single_mxfp8(m, a_codes, a_scales, w_pool, w_pool_bytes, y, ld_y, M, st);
 }
 
+[[noreturn]] void mxfp8_unavailable(const char* what) {
+    basalt::throw_runtime(std::string("STQ MXFP8 prompt path is not built for this target: ") + what);
+}
+
 void stq_prompt_mxfp8_swiglu(const StqDenseMat&, const StqDenseMat&, const void*, bool, float*,
                              uint16_t*, int, const StqPromptScratch&, cudaStream_t) {
     mxfp8_unavailable("stq_prompt_mxfp8_swiglu");
