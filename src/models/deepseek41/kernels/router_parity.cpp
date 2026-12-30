@@ -70,6 +70,29 @@ int main(int argc, char** argv) {
     Verdict v;
     RouterArgs a;
 
+    // These logits all gave zero with logf(1 + expf(x)). Use a bias to
+    // select the last six and check the actual normalised mixture.
+    {
+        std::vector<float> logits(NE, -40.f), offset(NE, 0.f);
+        double sum = 0, score[K];
+        for (int i = 0; i < K; ++i) {
+            logits[NE - 1 - i] = -20.f - i;
+            offset[NE - 1 - i] = float(K - i);
+            score[i] = std::sqrt(std::log1p(std::exp(-20.0 - i)));
+            sum += score[i];
+        }
+        Dev<float> x(logits), b(offset), weights(K);
+        Dev<int32_t> ids(K);
+        router_select(x.p, b.p, 1, a, ids.p, weights.p, nullptr);
+        const auto got = ids.down();
+        const auto w = weights.down();
+        for (int i = 0; i < K; ++i) {
+            const double expected = a.weight_scale * score[i] / sum;
+            v.expect(got[i] == NE - 1 - i, "tiny score with bias");
+            v.expect(std::abs(w[i] - expected) < 1e-5 * expected, "tiny score lost before normalisation");
+        }
+    }
+
     // ---- random inputs vs the double reference
     auto gate_h = randn((size_t) NE * ND, 1, 0.02f);
     auto bias_h = randn(NE, 2, 0.05f);
@@ -214,10 +237,10 @@ int main(int argc, char** argv) {
         v.expect(bad == 0 && moved > 0 && worst < 1e-4, "route-prior against the reference");
     }
 
-    // ---- frozen: the ids and weights of many tokens hash to the bits of the kernel the selection replaced, here and
+    // ---- frozen: compare all ids and weights for the original experts and
     // with every expert twinned (ties everywhere)
     {
-        const uint64_t kFrozen = frozen_for_device(0x3634b0999cf64e2aull, 0xf4ec7c76f483174cull);
+        uint64_t kFrozen = frozen_for_device(0x3634b0999cf64e2aull, 0xf4ec7c76f483174cull);
         uint64_t h = 1469598103934665603ull;
         const auto fnv = [&](const void* p, size_t n) {
             const uint8_t* b = static_cast<const uint8_t*>(p);
@@ -231,6 +254,14 @@ int main(int argc, char** argv) {
         }
         Dev<float> tg(twin_g), tb(twin_b);
         const auto xs = randn((size_t) 64 * ND, 9);
+        // normal_distribution is library-specific. Identify known draws by the inputs,
+        // never by the measured answer. Other fixtures keep the device-specific check.
+        fnv(gate_h.data(), gate_h.size() * sizeof(float));
+        fnv(bias_h.data(), bias_h.size() * sizeof(float));
+        fnv(xs.data(), xs.size() * sizeof(float));
+        if (h == 0x07c8c3918beaca19ull) kFrozen = 0x31d25074337e72e8ull;  // MSVC
+        if (h == 0x0aa2db1abca175d4ull) kFrozen = 0x11d46ab9fc3c2499ull;  // libstdc++
+        h = 1469598103934665603ull;
         for (int twin = 0; twin < 2; ++twin) {
             Out o = run(twin ? tg : gate, twin ? tb : bias, xs, 64, a);
             fnv(o.ids.data(), o.ids.size() * 4);
