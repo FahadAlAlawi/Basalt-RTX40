@@ -29,6 +29,9 @@ namespace basalt::models::museglimmer {
 
 constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 
+// Dense GGUF matrices keep their GGML block alignment inside one allocation.
+inline uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
+
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;

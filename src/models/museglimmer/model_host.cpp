@@ -8,10 +8,6 @@
 #include <cuda_runtime.h>
 
 namespace basalt::models::museglimmer {
-namespace {
-uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
-}  // namespace
-
 uint64_t native_other_bytes(const Pack& pack, bool draft) {
     uint64_t size = 0;
     for (const auto& [name, t] : pack.tensors) {
