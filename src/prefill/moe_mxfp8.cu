@@ -559,10 +559,8 @@ __global__ __launch_bounds__(kThreads, W4 && BASALT_CUDA_CC >= 100 ? 2 : 1) void
                     const float pair_amax = fmaxf(amax, half_amax[slot ^ 1]);
                     float inv;
                     const uint8_t sb = block_scale(pair_amax, inv);
-                    const unsigned p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(
-                        make_float2(v[0] * inv, v[1] * inv), __NV_SATFINITE, __NV_E4M3);
-                    const unsigned p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(
-                        make_float2(v[2] * inv, v[3] * inv), __NV_SATFINITE, __NV_E4M3);
+                    const unsigned p0 = code2(v[0] * inv, v[1] * inv);
+                    const unsigned p1 = code2(v[2] * inv, v[3] * inv);
                     // Transpose 4 lanes x 2 uint16_t pairs -> 1 coalesced 4B store per lane (16B half-block).
                     const bool odd = (tig & 1) != 0;
                     const unsigned peer = __shfl_xor_sync(0xffffffffu, odd ? p0 : p1, 1);
