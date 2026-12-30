@@ -1,6 +1,5 @@
 # cmake/tests_runs_kernels.cmake - tests (BUILD_TESTING): real-engine runs on a model pack, and the GPU kernel parity programs.
 # Included from the top-level CMakeLists.txt at its place in the order.
-
 find_package(Python3 3.12 COMPONENTS Interpreter QUIET)
 
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
