@@ -8,6 +8,7 @@
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 
+#include <string>
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 
