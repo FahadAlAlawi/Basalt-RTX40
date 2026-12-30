@@ -13,6 +13,8 @@ check that both pages still render.
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
+- When the engine reports timings, `/v1/responses` includes `timings` next to `usage` in a plain reply.
+  In a stream, `timings` sits next to `response` on the `response.completed` or `response.incomplete` event.
 - On `/v1/responses`, replay a `custom_tool_call` with its text `input` and return a `custom_tool_call_output`
   with the same `call_id`. For client-side tool search, replay the `tool_search_call` and a `tool_search_output`
   listing the tools or namespaces found. Keep `tool_search` in `tools` to make discovered functions available
@@ -76,11 +78,15 @@ check that both pages still render.
   # the chunks continue the session either way. A client that streams the body (chunked) instead
   # feeds the session while it runs - the route reads both encodings alike.
   ```
-- A streamed tool call that never gets its end keeps its arguments as far as they came, so they do not parse as JSON.
-  Check the finish reason before running a tool; the arguments may already be valid JSON when the stream ends before
-  the call's closing marker. When `max_tokens` cut it off, the reply ends with `length` (`max_tokens` on
-  `/v1/messages`, `incomplete` on `/v1/responses`). Without streaming such a call is left out of the reply.
-- Authentication follows the server's `--api-key`: `Authorization: Bearer *** or `x-api-key`. The document and
+- When `max_tokens` cuts off a tool call, the server leaves partial streamed arguments open. Check the finish reason
+  before running a tool. The arguments may already be valid JSON when the stream ends before the call's closing marker.
+  A truncated reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`).
+  A non-streaming reply omits the unfinished call.
+- On `/v1/chat/completions`, check `finish_reason` even when there are no `tool_calls`. A reply ending in
+  `"length"` can describe the next step and run out of tokens before the call starts. Treat that step as incomplete.
+  If `fit-max-tokens` shortened the output cap, compact the conversation before retrying. If the requested
+  `max_tokens` was too small, raise it within the available context. Keep the results of tools already run.
+- Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
 - On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
   name a `uuid`. On Responses use `input_image` in a message or in a function or custom tool's output.

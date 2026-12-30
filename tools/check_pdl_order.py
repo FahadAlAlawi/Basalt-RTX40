@@ -180,10 +180,13 @@ def scan_file(path, cuobjdump):
     """(mangled name, [(address, roots, whether a wait can follow)]) for every PDL function in the file's SASS with loads before its wait."""
     proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                             errors='replace')
-    results, name, lines = [], None, []
+    results, name, lines, waits = [], None, [], 0
 
     def flush():
+        nonlocal waits
         if name is not None:
+            if any('ACQBULK' in l for l in lines):
+                waits += 1
             r = scan_function(name, lines)
             if r:
                 results.append((name, r))
@@ -196,7 +199,7 @@ def scan_file(path, cuobjdump):
             lines.append(line)
     flush()
     proc.wait()
-    return results
+    return results, waits
 
 
 def load_allow(path):
@@ -241,14 +244,19 @@ def main():
     with ProcessPoolExecutor(max_workers=a.jobs) as ex:
         per_file = list(ex.map(functools.partial(scan_file, cuobjdump=a.cuobjdump), sorted(files)))
     funcs = {}
-    for res in per_file:
+    audited = 0
+    for res, waits in per_file:
+        audited += waits
         for name, loads in res:
             funcs[name] = loads
     names = sorted(funcs)
-    if not names:   # no SASS at all (cuobjdump missing, objects without device code) passes nothing
-        print('check_pdl_order: no function with a load before ACQBULK in %d file(s): is %s working?' %
+    if not names and not audited:   # no SASS at all (cuobjdump missing, objects without device code) passes nothing
+        print('check_pdl_order: no function with an ACQBULK wait in %d file(s): is %s working?' %
               (len(files), a.cuobjdump), file=sys.stderr)
         return 1
+    if not names:                    # PDL kernels exist and none loads before its wait: clean
+        print('check_pdl_order: %d PDL function(s) audited, no load before ACQBULK' % audited)
+        return 0
     fams = dict(zip(names, (family(d) for d in demangle(names))))
     if a.list:
         seen = {}

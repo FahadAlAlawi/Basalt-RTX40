@@ -117,16 +117,10 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // scratch comes later, within the tier's reserve)
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
-        uint64_t dsp = 0;
-        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) {
-            // the start leaves a default drafter off on one card when it does not fit beside the least prompt floor;
-            // the dry run mirrors that (an explicit --spec N keeps it and lets the plan report the refusal)
-            bool fit = true;
-            if (!req.spec_given && req.gpus.mode == program::GpuMode::One) {
-                const uint64_t keep = c.reserve + prefillp::start_keep_bytes(m.prompt_dims()) + (256ull << 20);
-                fit = free_w >= dsp + keep;
-            }
-            if (fit) c.weights += dsp;
+        uint64_t dsp = 0, dsp_host = 0;
+        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err, &dsp_host)) {
+            c.weights += dsp;
+            p.host.pinned += dsp_host;
         }
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
@@ -176,7 +170,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
-    t.host_buffers = p.host.ple;
+    t.host_buffers = p.host.ple + p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;

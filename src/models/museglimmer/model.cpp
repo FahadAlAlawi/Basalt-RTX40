@@ -1,12 +1,10 @@
 // src/models/museglimmer/model.cpp - loads the pack's matrices as stored and widens BF16 norms to fp32.
 // The context is sized from what the weights leave, the sessions' caches from the KV pool.
 #include "models/museglimmer/model.hpp"
-
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/model_shared.hpp"
-
 #include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -23,17 +21,13 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-
 #include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
 namespace basalt::models::museglimmer {
-
 namespace {
 uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
@@ -484,6 +478,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
         const uint64_t n_sess_l = (uint64_t) std::max(req.sessions, 1);
         const int rows_l = museglimmer::verify_rows(pack_, req, false);
+        {
+            const uint64_t reserve_b = (uint64_t) res_l.mib * kMiB;
+            const uint64_t vision_b = vision_room(pack_, req.vision, has_drafter());
+            const uint64_t slab_b = core::cuda_malloc_bytes(ls.slab_bytes);
+            pack_.geo.chunk = prompt_chunk_for_layers(pack_, req, want, kv_, rows_l, (int) n_sess_l, kv_host_vmm_, free_l,
+                                                       reserve_b, vision_b, slab_b, shared_slack);
+        }
         const uint64_t conv_l = shared_bytes(g, want, kv_, (int) n_sess_l, has_drafter(), pack_.has_stq, pack_.mx8, rows_l,
                                              kv_host_vmm_, -1, false, false, shared_slack) +
                                 (uint64_t) res_l.mib * kMiB + vision_room(pack_, req.vision, has_drafter()) + kSessionOwn +
@@ -769,21 +770,34 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
     if (kv_auto) {
-        const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
-        const uint64_t workspace = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0);
-        const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
-        if (defer_embd) {   // the table leaves the card before any global layer does
+        const auto pick_chunk = [&] {
+            pack_.geo.chunk = auto_chunk(pack_, req, want, kv_, gran, verify_rows(), spare, free_b);
+            vision_extra = vision_room(pack_, req.vision, has_drafter());
+            pool_spares_ = {spare + vision_extra};
+        };
+        // Whether every cell fits in VRAM with `free` bytes there, beside the chunk's buffers and rings.
+        const auto all_fit = [&](uint64_t free) {
+            return device_kv_fits(kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran), kv_floor_,
+                                  shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0),
+                                  spare + vision_extra, kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows()), free);
+        };
+        pick_chunk();
+        if (defer_embd) {   // the table leaves the card before the larger chunk does, and that before any global layer
             const TensorRef* t = pack_.find("token_embd.weight");
             const uint64_t table = t ? core::cuda_malloc_bytes(t->bytes) + kAutoTableSlack : 0;
-            if (t && !device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b > table ? free_b - table : 0)) {
+            if (t && !all_fit(free_b > table ? free_b - table : 0)) {
                 if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
                 placement.try_map_embedding(*t, host_pinnable);
             }
             if (!load_embd()) return fail(err);
             if (auto r = measure(); !r.ok()) return r;
             defer_embd = false;
+            pick_chunk();   // the table may have had to stay on the card
         }
-        if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b)) {
+        if (g.chunk != kChunk)
+            basalt::log::info("basalt museglimmer", "prompt chunks of %d rows: the buffers of %d would push global layers off the card",
+                              g.chunk, kChunk);
+        if (!all_fit(free_b)) {
             // host staging widens the prompt path's planes, which then lend the image encoder more of its region
             kv_host_vmm_ = true;
             vision_extra = vision_room(pack_, req.vision, has_drafter(), want);
@@ -981,4 +995,6 @@ uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_
     const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells, pack.mx8, 0, split);
     return region > lent ? region - lent : 0;
 }
+
+
 }  // namespace basalt::models::museglimmer

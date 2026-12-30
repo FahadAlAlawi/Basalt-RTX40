@@ -197,7 +197,7 @@ bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
     const size_t min_b = host_vmm_alias_bytes(g, context, kv);
     const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
     const size_t stage_bytes =
-        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
+        std::max({(size_t) g.chunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b <= stage_bytes;
@@ -258,6 +258,20 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
+}
+
+int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
+               uint64_t free_b) {
+    Pack p = pack;
+    const bool drafter = req.draft && p.geo.draft.layers > 0;
+    const int n = std::max(req.sessions, 1);
+    const auto fits = [&](int chunk) {
+        p.geo.chunk = chunk;
+        return device_kv_fits(kv_floor_shape(p, kv, want, n, drafter, rows, gran), req.kv_floor,
+                              shared_bytes(p.geo, want, kv, n, drafter, p.has_stq, p.mx8, rows, false, 0),
+                              spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows), free_b);
+    };
+    return !fits(kChunk) && fits(kSmallChunk) ? kSmallChunk : kChunk;
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,
@@ -376,6 +390,32 @@ int assign_host_vmm_layers(const Pack& pack, int64_t want, KvType kv, bool has_d
         floor_extra = laid[0].extra;
     }
     return vram_globals;
+}
+
+
+int prompt_chunk_for_layers(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, int rows, int n_sess,
+                            bool kv_host_vmm, uint64_t free_l, uint64_t reserve_b, uint64_t vision_b, uint64_t slab_b,
+                            uint64_t shared_slack) {
+    const Geometry& g = pack.geo;
+    if (g.native || g.chunk != kChunk) return g.chunk;
+    const bool drafter = req.draft && g.draft.layers > 0;
+    const auto count_at = [&](int chunk) {
+        Geometry gx = g;
+        gx.chunk = chunk;
+        const uint64_t conv_x = shared_bytes(gx, want, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, -1,
+                                             false, false, shared_slack) +
+                                reserve_b + vision_b + kSessionOwn + conv_bytes(gx, want, kv, drafter, rows, kv_host_vmm);
+        if ((uint64_t) g.n_layers * slab_b + conv_x <= free_l) return (int) g.n_layers;
+        const uint64_t margin = 16 * kMiB;
+        const uint64_t keep = free_l > conv_x + slab_b + margin ? free_l - conv_x - slab_b - margin : 0;
+        return (int) std::min<uint64_t>((uint64_t) g.n_layers, keep / slab_b);
+    };
+    const int large = count_at(kChunk), small = count_at(kSmallChunk);
+    if (small <= large) return kChunk;
+    basalt::log::info("basalt museglimmer",
+                      "prompt chunks of %d rows: the buffers of %d would keep %d instead of %d layers on the card", kSmallChunk,
+                      kChunk, small, large);
+    return kSmallChunk;
 }
 
 }  // namespace basalt::models::museglimmer

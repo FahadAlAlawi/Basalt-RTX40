@@ -110,6 +110,33 @@ class Spec(unittest.TestCase):
         self.assertNotIn("reasoning_budget_tokens", chat["required"])
         self.assertNotIn("default", budget)  # sending zero would opt out of the answer reserve
 
+    def test_raw_completion_advertises_only_its_own_stream_controls(self):
+        schemas = openapi.spec()["components"]["schemas"]
+        raw = schemas["CompletionRequest"]
+        chat = schemas["ChatRequest"]["properties"]
+        for key in ("logprobs", "top_logprobs", "stream_options"):
+            self.assertNotIn(key, raw["properties"])
+            self.assertIn(key, chat)
+        self.assertIn("usage", raw["properties"]["stream"]["description"])
+        self.assertTrue(raw["additionalProperties"])   # existing clients may still send extra fields
+
+    def test_response_timings_match_the_engine_fields(self):
+        from jsonschema import Draft202012Validator
+        from serve.service_core import request_timings
+
+        spec = openapi.spec()
+        response = spec["components"]["schemas"]["ResponseObject"]
+        self.assertNotIn("timings", response.get("required", []))
+        self.assertEqual(response["properties"]["timings"]["$ref"], "#/components/schemas/ResponseTimings")
+        field = spec["components"]["schemas"]["ResponseTimings"]
+        last = {"prompt_ms": 0, "reused": 8, "read_ms": 0, "drafts_offered": 3, "drafts_accepted": 2}
+        timing = request_timings(8, 0, last, windows=1, window_tokens=3)
+        self.assertEqual(set(field["properties"]), set(timing))
+        Draft202012Validator(field).validate(timing)
+        Draft202012Validator(field).validate(request_timings(8, 4, {"prompt_ms": 10, "decode_ms": 20}))
+        content = spec["paths"]["/v1/responses"]["post"]["responses"]["200"]["content"]
+        self.assertIn("beside `response`", content["text/event-stream"]["schema"]["description"])
+
     def test_the_schemas_hold_what_the_server_accepts(self):
         # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a
         # chat tool names its function inside "function"
