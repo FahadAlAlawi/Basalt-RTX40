@@ -109,7 +109,7 @@ std::vector<uint64_t> kv_page_bytes(const QsaShapes& s, const KvPlan& p, bool hy
 bool kv_elastic_index_layout(const QsaShapes& s, const KvPlan& p) {
     return p.mode == 1 && s.idx_block > 0 && s.page_size % s.idx_block == 0;
 }
-bool kv_elastic_index(const QsaShapes& s, const KvPlan& p) { return g_kv_elastic > 0 && kv_elastic_index_layout(s, p); }
+[[maybe_unused]] bool kv_elastic_index(const QsaShapes& s, const KvPlan& p) { return g_kv_elastic > 0 && kv_elastic_index_layout(s, p); }
 // A whole-in-VRAM state's page table is the identity (logical page p at p * page_mul) and nothing writes it: one table per
 // (device, pages, multiplier) serves every such state of the process, so a session's layers and all its slots read one
 // table and a long context does not cost a table per layer of every slot.  Null when the device has no memory for it.

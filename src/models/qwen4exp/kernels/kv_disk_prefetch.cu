@@ -188,6 +188,7 @@ __device__ void score_hist_thresh_stage(const KvDiskPrefetchDev& pf, const float
 
     alignas(16) __shared__ int32_t sq[NT * 8][kSqStride];
     alignas(16) __shared__ int32_t s_a[kSaW][kSaR][kSaC];
+    if constexpr (!kUseMma) (void) s_a;
     __shared__ float sqs[NT * 8];
     __shared__ uint32_t s_hist[NQ][kKvDiskPfHistBins];
     __shared__ uint8_t s_buf[NQ][kPfWarps][32];

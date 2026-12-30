@@ -36,6 +36,7 @@ constexpr int kListCap = 1024;      // rows per block of the exact pass over a l
 // Screen: 3 stages x 24 KiB (2 K-groups of hi6 for 32 rows) + 16 KiB sx in SMEM (88 KiB total).
 // Exact:  3 stages x 16 KiB (1 K-group: 12 KiB hi6 + 4 KiB low for 32 rows) + 16 KiB sx in SMEM (64 KiB total).
 constexpr int kTcCW = 2, kTcWarps = kTcCW + 1, kTcNT = kTcWarps * WARP;
+#if BASALT_CUDA_CC >= 90
 constexpr int kSxBytes = i8p::kBlocks * kCols * 8 * 4;                          // 16384 B: sx[64][8][8]
 constexpr int kScreenStages = 3;
 constexpr int kScreenStageBytes = 2 * i8p::kSuperGroupHiBytes;                  // 24576 B (24 KiB: 2 K-groups)
@@ -43,6 +44,7 @@ constexpr int kScreenSmem = kScreenStages * kScreenStageBytes + kSxBytes;       
 constexpr int kExactStages = 3;
 constexpr int kExactStageBytes = i8p::kSuperGroupHiBytes + i8p::kSuperGroupLowBytes;  // 16384 B (16 KiB: 1 K-group)
 constexpr int kExactSmem = kExactStages * kExactStageBytes + kSxBytes;          // 65536 B (64 KiB)
+#endif
 
 struct VScratch {   // the screen's last block clears the histogram and the counter for the next call
     unsigned hist[kCols][VHIST];
@@ -53,6 +55,7 @@ struct VScratch {   // the screen's last block clears the histogram and the coun
 // prefill/i8_gemm's epilogue (i8_value): the int32 sum, then the token's scale, then the row's
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
@@ -93,6 +96,8 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, ui
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+
+#endif
 
 // lane L's blocks of row `row` (L and L + 32): contiguous 1536 B hi6 + 512 B low per row
 template <bool Low, bool Stream>
