@@ -13,11 +13,9 @@
 // Exit 77 without a GPU. Below sm_100 the products run on the int8 tensor cores (mx8_dense_ada.cuh), and only the paired layout is refused.
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
-
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -27,25 +25,20 @@
 #include <random>
 #include <string>
 #include <vector>
-
 namespace mx = basalt::prefill::mxfp8;
-
 namespace {
 inline size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
-
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         std::fprintf(stderr, "mx8_dense_test: CUDA error (%s): %s\n", what, cudaGetErrorString(e));
         std::exit(1);
     }
 }
-
 struct Shape {
     const char* name;
     int64_t K;
     std::vector<int64_t> N;
 };
-
 // Fitting dense shapes ((3072, 768) is explicitly tested in fits_cases() as refused)
 // plus a 5-output (kDenseMaxOut) multi-output fusion case.
 const std::vector<Shape> kShapes = {
@@ -58,7 +51,6 @@ const std::vector<Shape> kShapes = {
     {"K512", 512, {3072}},
     {"5 outputs", 2048, {2048, 512, 512, 1024, 256}},
 };
-
 void fill_blocks(std::vector<uint8_t>& b, std::mt19937& rng) {
     for (size_t i = 0; i < b.size() / 132; ++i) {
         uint8_t* blk = b.data() + i * 132;
@@ -71,7 +63,6 @@ void fill_blocks(std::vector<uint8_t>& b, std::mt19937& rng) {
         }
     }
 }
-
 void fill_x(std::vector<uint16_t>& x, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (size_t i = 0; i < x.size(); i += 32) {
@@ -83,7 +74,6 @@ void fill_x(std::vector<uint16_t>& x, std::mt19937& rng) {
         }
     }
 }
-
 struct Bufs {
     std::vector<uint8_t*> w;
     uint16_t* x = nullptr;
@@ -91,7 +81,6 @@ struct Bufs {
     int32_t* bounds = nullptr;
     std::vector<void*> y_n1, y_tma;
 };
-
 void per_output(const Shape& s, const Bufs& b, int64_t T, int64_t pad, const std::vector<void*>& y) {
     const int32_t hb[2] = {0, (int32_t) T};
     ck(cudaMemcpy(b.bounds, hb, 8, cudaMemcpyHostToDevice), "bounds");
@@ -112,18 +101,15 @@ void per_output(const Shape& s, const Bufs& b, int64_t T, int64_t pad, const std
         mx::run(p, nullptr);
     }
 }
-
 void tma_path(const Shape& s, const Bufs& b, int64_t T, bool bf16, int64_t pad, const std::vector<void*>& y) {
     mx::DenseOut o[mx::kDenseMaxOut];
     for (size_t i = 0; i < s.N.size(); ++i) o[i] = {b.w[i], s.N[i], y[i], s.N[i] + pad};
     mx::dense(o, (int) s.N.size(), s.K, b.act, T, bf16, nullptr);
 }
-
 struct Cmp {
     int64_t bad = 0, total = 0;
     double maxd = 0.0;
 };
-
 uint16_t bf16_rne(float f) {
     uint32_t u;
     std::memcpy(&u, &f, 4);
@@ -142,7 +128,6 @@ uint32_t bits(const std::vector<uint8_t>& v, size_t i, size_t esz, bool bf16) {
     return bf16 ? bf16_rne(as_f32(u)) : u;
 }
 float value(uint32_t b, bool bf16) { return bf16 ? as_f32(b << 16) : as_f32(b); }
-
 void compare(const Shape& s, const std::vector<void*>& ya, bool a_f32, const std::vector<void*>& yb, int64_t rows,
              bool bf16, int64_t pad, Cmp& c) {
     const size_t ea = a_f32 || !bf16 ? 4 : 2, eb = bf16 ? 2 : 4;
@@ -163,7 +148,6 @@ void compare(const Shape& s, const std::vector<void*>& ya, bool a_f32, const std
             }
     }
 }
-
 double e4m3(uint8_t c) {
     return (double) __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) c, __NV_E4M3)));
 }
@@ -175,7 +159,6 @@ double act_value(uint8_t c) { return e4m3(c); }
 double weight_value(uint8_t c) { return e4m3(c); }
 #endif
 double ue8m0(uint8_t e) { return e == 0xFF ? 0.0 : std::ldexp(1.0, (int) e - 127); }
-
 bool reference_fp64(const Shape& s, const std::vector<std::vector<uint8_t>>& hw, const Bufs& b, int64_t T) {
     const int64_t K = s.K;
     std::vector<int64_t> toks;
@@ -216,7 +199,6 @@ bool reference_fp64(const Shape& s, const std::vector<std::vector<uint8_t>>& hw,
                 max_abs, rel, ok ? "OK" : "FAIL");
     return ok;
 }
-
 int fits_cases() {
     alignas(16) static uint8_t w[16], y[64];
     const auto one = [&](int64_t K, int64_t N, const void* wp, void* yp, int64_t ld) {
@@ -256,7 +238,6 @@ int fits_cases() {
                 f6 ? "accept" : "refuse", f5 && !f6 ? "OK" : "FAIL");
     return fails;
 }
-
 template <class Clear>
 int special_values(const Shape& s, const Bufs& b, std::vector<uint16_t> hx, const Clear& clear) {
     const int64_t T = 1857;
