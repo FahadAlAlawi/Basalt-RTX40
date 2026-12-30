@@ -509,7 +509,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     draft_reset(pos + n_rows);   // pictures have no draft projection, even when replacing text
     std::string err;
     const int E = g_.n_embd;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.flags().prompt_cache_every, g_.chunk);
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int step = g_.native ? kNativeChunk : grid;
