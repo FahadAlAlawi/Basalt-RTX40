@@ -4,8 +4,8 @@
 // 512-value K-groups per stage) feeding two independent consumer warps (16 rows each, int8 m16n8k32 tensor cores from
 // decoded plane words in registers and activations in shared memory), skipping each superblock's trailing 16 KiB low
 // plane. Full-head exact passes stream one 512-value K-group per stage (12 KiB hi6 + 4 KiB low) through a 3-stage
-// bulk-copy ring with the same two independent consumer warps. Sparse listed rows and screening survivors use the
-// warp-per-row exact pass.
+// bulk-copy ring with the same two independent consumer warps. Explicitly listed rows use the warp-per-row exact pass. Screen survivors
+// reuse the integer upper sum and need only the low plane.
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/i8p.cuh"
@@ -49,55 +49,14 @@ constexpr int kExactSmem = kExactStages * kExactStageBytes + kSxBytes;          
 struct VScratch {   // the screen's last block clears the histogram and the counter for the next call
     unsigned hist[kCols][VHIST];
     float thr[kCols];
+    int high[kCols];   // upper contribution of the unknown two bits, 3 sum_{x>0} x
     unsigned done;
 };
 
 // prefill/i8_gemm's epilogue (i8_value): the int32 sum, then the token's scale, then the row's
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-__device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
-
-__device__ __forceinline__ uint64_t evict_first_policy() {
-    uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-    return p;
-}
-
-__device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
-}
-
-__device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
-    asm volatile("{\n.reg .pred done;\nwait_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
-                 : "memory");
-}
-
-__device__ __forceinline__ void bar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
-}
-
-__device__ __forceinline__ void bar_expect_arrive(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
-}
-
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-
-__device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
-                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
-}
-
-__device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
-                                       uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-#endif
+#include "i8p_head_helpers_sm90.cuh"
 
 // lane L's blocks of row `row` (L and L + 32): contiguous 1536 B hi6 + 512 B low per row
 template <bool Low, bool Stream>
@@ -167,9 +126,29 @@ __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&
     }
 }
 
-// The exact pass. Every row (k null or 0): one resident wave walks the rows (ids[i], or i), a warp a row, the next row
-// loaded while this one is computed. Otherwise a slice of rows per block: the (row, column) pairs whose upper edge in y
-// reaches the column's threshold, a warp per listed row.
+// The screen leaves each upper integer sum in the destination. Only the low
+// plane is still unknown for surviving rows.
+template <int NC>
+__device__ __forceinline__ void low_sums(const uint8_t* w, int r, const int4 (&sx)[kCols][2][i8p::kBlocks],
+                                        int lane, int (&s)[NC]) {
+    uint32_t q[2][8];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint2 b = __ldg(reinterpret_cast<const uint2*>(w + i8p::low_at(r, lane + i * 32)));
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            q[i][j] = ((j < 4 ? b.x : b.y) >> (2 * (j & 3))) & 0x03030303u;
+    }
+#pragma unroll
+    for (int j = 0; j < NC; ++j) {
+        int v = dot_block(q[0], sx[j][0][lane], sx[j][1][lane], 0);
+        v = dot_block(q[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
+        s[j] = __reduce_add_sync(0xffffffffu, v);
+    }
+}
+
+// A listed or unscreened pass streams full rows. After a screen, distribute runs of 32 consecutive rows
+// over the grid to balance the surviving work. Each block sees at most ceil(per_block / 32) runs.
 template <int NC>
 __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                   const int8_t* x, const float* xs, float* __restrict__ y, int n_rows,
@@ -192,12 +171,13 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
         if (tid < NC) sa[tid] = xs[tid];
         __syncthreads();
         for (int i = row0; i < n_rows; i += stride) {
-            const int r = ids != nullptr ? max(ids[i], 0) : i;
             if (i + stride < n_rows) {
                 const int rn = ids != nullptr ? max(ids[i + stride], 0) : i + stride;
                 if (ids != nullptr) load_row<true, false>(w, rn, lane, nxt);
                 else load_row<true, true>(w, rn, lane, nxt);
             }
+            // Start the next weight load before looking up the current scale row to shorten its live range.
+            const int r = ids != nullptr ? max(ids[i], 0) : i;
             int s[NC];
             row_sums<NC>(cur, sx, lane, s);
             const float swr = __ldg(sw + r);
@@ -210,7 +190,10 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
         return;
     }
     pdl_wait();
-    const int r0 = blockIdx.x * per_block, r1 = min(n_rows, r0 + per_block);
+    static_assert(kListCap % WARP == 0);
+    const int warp_start = blockIdx.x * WARP;
+    const int stride = gridDim.x * WARP;
+    auto row_at = [&](int i) { return warp_start + (i / WARP) * stride + i % WARP; };
     load_x<NC>(x, sx);
     if (tid < NC) sa[tid] = xs[tid];
     if (tid == 0) cnt = 0;
@@ -219,29 +202,36 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
         float thr[NC];
 #pragma unroll
         for (int j = 0; j < NC; ++j) thr[j] = __ldcg(&vs->thr[j]);
-        for (int i = tid; i < r1 - r0; i += blockDim.x) {
+        for (int i = tid; i < per_block + WARP - 1; i += blockDim.x) {
+            const int row = row_at(i);
+            if (row >= n_rows) break;
             uint32_t m = 0u;
+            const float swr = __ldg(sw + row);
 #pragma unroll
-            for (int j = 0; j < NC; ++j)
-                if (!(__ldcg(y + (size_t) j * ld + r0 + i) < thr[j])) m |= 1u << j;   // NaN: scored
+            for (int j = 0; j < NC; ++j) {
+                float* dst = y + (size_t) j * ld + row;
+                const float upper = i8_value(__float_as_int(*dst), sa[j], swr);
+                if (!(upper < thr[j])) m |= 1u << j;
+                else *dst = upper;
+            }
             if (m != 0u) list[atomicAdd(&cnt, 1)] = (uint32_t) i | m << 16;
         }
     }
     __syncthreads();
     const int n = cnt;
-    if (warp < n) load_row<true, false>(w, r0 + (int) (list[warp] & 0xffffu), lane, cur);
     for (int i = warp; i < n; i += WPB) {
-        if (i + WPB < n) load_row<true, false>(w, r0 + (int) (list[i + WPB] & 0xffffu), lane, nxt);
-        int s[NC];
-        row_sums<NC>(cur, sx, lane, s);
         const uint32_t e = list[i];
-        const int r = r0 + (int) (e & 0xffffu);
+        const int r = row_at((int) (e & 0xffffu));
+        int s[NC];
+        low_sums<NC>(w, r, sx, lane, s);
         const float swr = __ldg(sw + r);
 #pragma unroll
         for (int j = 0; j < NC; ++j)
-            if (lane == j && ((e >> (16 + j)) & 1u)) y[(size_t) j * ld + r] = i8_value(s[j], sa[j], swr);
-        cur[0] = nxt[0];
-        cur[1] = nxt[1];
+            if (lane == j && ((e >> (16 + j)) & 1u)) {
+                float* dst = y + (size_t) j * ld + r;
+                const int exact = __float_as_int(*dst) - vs->high[j] + s[j];
+                *dst = i8_value(exact, sa[j], swr);
+            }
     }
 }
 
@@ -270,7 +260,7 @@ __device__ __forceinline__ void emit_max_pair(float& lmax0, float& lmax1, const 
     lmax1 = __int_as_float(0xff800000);
 }
 
-// Every row's upper edge into y; each consumer warp walks 16 rows per 32-row superblock independently across two 24 KiB
+// Every row's unscaled integer upper edge into y (bit-cast to preserve every bit); each consumer warp walks 16 rows per 32-row superblock independently across two 24 KiB
 // bulk-copy stages (3-stage ring, activations in shared memory, no inter-warp reduction) and flushes disjoint row-chunk
 // maximum lower edges to the histogram. The last block turns the histogram into the columns' thresholds.
 template <int NC>
@@ -329,6 +319,7 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_screen_kernel(const uint8_t* __r
         sum = __reduce_add_sync(0xffffffffu, sum);
         sabs = __reduce_add_sync(0xffffffffu, sabs);
         if (lane == 0) {
+            if (!blockIdx.x) vs->high[j] = 3 * ((sum + sabs) / 2);
             off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
             off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
         }
@@ -407,13 +398,13 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_screen_kernel(const uint8_t* __r
             const int r_a = sb * i8p::kSuperRows + row_a, r_b = sb * i8p::kSuperRows + row_b;
             const float sw_a = __ldg(sw + r_a), sw_b = __ldg(sw + r_b);
             if (col0 < NC) {
-                y[(size_t) col0 * ld + r_a] = i8_value(4 * acc[0] + hi0, sa0, sw_a);
-                y[(size_t) col0 * ld + r_b] = i8_value(4 * acc[2] + hi0, sa0, sw_b);
+                y[(size_t) col0 * ld + r_a] = __int_as_float(4 * acc[0] + hi0);
+                y[(size_t) col0 * ld + r_b] = __int_as_float(4 * acc[2] + hi0);
                 lmax0 = fmaxf(lmax0, fmaxf(i8_value(4 * acc[0] + lo0, sa0, sw_a), i8_value(4 * acc[2] + lo0, sa0, sw_b)));
             }
             if (col1 < NC) {
-                y[(size_t) col1 * ld + r_a] = i8_value(4 * acc[1] + hi1, sa1, sw_a);
-                y[(size_t) col1 * ld + r_b] = i8_value(4 * acc[3] + hi1, sa1, sw_b);
+                y[(size_t) col1 * ld + r_a] = __int_as_float(4 * acc[1] + hi1);
+                y[(size_t) col1 * ld + r_b] = __int_as_float(4 * acc[3] + hi1);
                 lmax1 = fmaxf(lmax1, fmaxf(i8_value(4 * acc[1] + lo1, sa1, sw_a), i8_value(4 * acc[3] + lo1, sa1, sw_b)));
             }
             if (++sub_cnt == chunk_sb) {

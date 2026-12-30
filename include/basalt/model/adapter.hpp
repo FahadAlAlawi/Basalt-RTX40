@@ -274,6 +274,9 @@ public:
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
+    /// A read shorter than this goes whole while no slot beside it has run a window (prompt_burst_whole): short prompts that arrive
+    /// together are read one after another and their replies start together. 0: the rules above alone decide.
+    virtual int64_t prefill_burst_rows() const { return 0; }
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
@@ -509,12 +512,15 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots);
-    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
+    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its maximum size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
-    /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
+    /// bytes, possibly shorter at earlier positions) with the stream the session works on: the shared engine copies them
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// Exact bytes at every position, measurable before the destination has KV backing. Zero requests a per-position
+    /// running_state probe. Actual restores still require the destination regions to be backed.
+    virtual size_t fixed_running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s);
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
