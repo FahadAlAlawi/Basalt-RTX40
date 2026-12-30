@@ -270,6 +270,11 @@ bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t wo
 /// encoder's room; `free_b`: the card's free bytes beside its weights.
 int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
                uint64_t free_b);
+/// The prompt chunk that keeps the most global layers resident at this context: kSmallChunk where its smaller buffers
+/// save a layer, else kChunk. Only for the non-native, non-split single-card placement.
+int prompt_chunk_for_layers(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, int rows, int n_sess,
+                            bool kv_host_vmm, uint64_t free_l, uint64_t reserve_b, uint64_t vision_b, uint64_t slab_b,
+                            uint64_t shared_slack);
 
 /// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
 /// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes

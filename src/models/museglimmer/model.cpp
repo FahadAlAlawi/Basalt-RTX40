@@ -1,12 +1,10 @@
 // src/models/museglimmer/model.cpp - loads the pack's matrices as stored and widens BF16 norms to fp32.
 // The context is sized from what the weights leave, the sessions' caches from the KV pool.
 #include "models/museglimmer/model.hpp"
-
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/model_shared.hpp"
-
 #include "basalt/models/context_room.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
@@ -23,17 +21,13 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-
 #include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
 namespace basalt::models::museglimmer {
-
 namespace {
 uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
@@ -484,31 +478,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
         const uint64_t n_sess_l = (uint64_t) std::max(req.sessions, 1);
         const int rows_l = museglimmer::verify_rows(pack_, req, false);
-        // A prompt chunk's buffers and rings come out of the same VRAM as the resident layer slabs. Where the larger
-        // chunk costs a global layer at this context, the smaller one keeps the layer and reads the prompt in two halves.
-        if (!g.native && !cut_.split() && !pack_.has_stq && !pack_.mx8 && g.chunk == kChunk) {
+        {
             const uint64_t reserve_b = (uint64_t) res_l.mib * kMiB;
             const uint64_t vision_b = vision_room(pack_, req.vision, has_drafter());
             const uint64_t slab_b = core::cuda_malloc_bytes(ls.slab_bytes);
-            const auto count_at = [&](int chunk) {
-                Geometry gx = pack_.geo;
-                gx.chunk = chunk;
-                const uint64_t conv_x = shared_bytes(gx, want, kv_, (int) n_sess_l, has_drafter(), false, false, rows_l,
-                                                     kv_host_vmm_, -1, false, false, shared_slack) +
-                                        reserve_b + vision_b + kSessionOwn +
-                                        conv_bytes(gx, want, kv_, has_drafter(), rows_l);
-                if ((uint64_t) g.n_layers * slab_b + conv_x <= (uint64_t) free_l) return (int) g.n_layers;
-                const uint64_t margin = 16 * kMiB;
-                const uint64_t keep = (uint64_t) free_l > conv_x + slab_b + margin ? (uint64_t) free_l - conv_x - slab_b - margin : 0;
-                return (int) std::min<uint64_t>((uint64_t) g.n_layers, keep / slab_b);
-            };
-            const int large = count_at(kChunk), small = count_at(kSmallChunk);
-            if (small > large) {
-                pack_.geo.chunk = kSmallChunk;
-                basalt::log::info("basalt museglimmer",
-                                  "prompt chunks of %d rows: the buffers of %d would keep %d instead of %d layers on the card",
-                                  kSmallChunk, kChunk, small, large);
-            }
+            pack_.geo.chunk = prompt_chunk_for_layers(pack_, req, want, kv_, rows_l, (int) n_sess_l, kv_host_vmm_, free_l,
+                                                       reserve_b, vision_b, slab_b, shared_slack);
         }
         const uint64_t conv_l = shared_bytes(g, want, kv_, (int) n_sess_l, has_drafter(), pack_.has_stq, pack_.mx8, rows_l,
                                              kv_host_vmm_, -1, false, false, shared_slack) +
