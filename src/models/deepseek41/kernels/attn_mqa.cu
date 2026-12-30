@@ -159,7 +159,7 @@ using mqa_tc::e4m3x8_to_h8;
 using mqa_tc::fp4x8_to_h8;
 using mqa_tc::ldsm4;
 using mqa_tc::ldsm4t;
-using mqa_tc::mma16816_hacc;
+using mqa_tc::mma16816_facc;
 
 constexpr int kTcHeads = 16;
 constexpr int kTcTile = 16;
@@ -167,8 +167,8 @@ constexpr int kTcLd = kAttnHeadDim + 8;   // 520 halves (zero bank conflicts for
 constexpr int kTcPLd = kTcTile + 8;       // 24 halves (48 bytes = 16-byte aligned, zero bank conflicts)
 constexpr int kMaxMergeChunks = 16;
 
-// Single-read Split-K TC chunk: loads each FP8/FP4/F16 KV row once into FP16 smem, runs FP16-accumulating MMA
-// (flushed to FP32 every 32 dims for QK^T and every 16 keys for PV) with online softmax across 4x16 sub-chunks.
+// Single-read Split-K TC chunk: loads each FP8/FP4/F16 KV row once into FP16 smem, runs FP32-accumulating MMA
+// (added every 32 dims for QK^T and every 16 keys for PV) with online softmax across 4x16 sub-chunks.
 template <bool kPacked>
 __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* __restrict__ base,
                                              const float* __restrict__ q_ptr, float scale,
@@ -286,7 +286,7 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* __rest
         }
         __syncthreads();
 
-        // S = Q K^T (4 K-quarters x 2 key-halves across 8 warps; FP16-accumulating MMA flushed every 32 dims).
+        // S = Q K^T (4 K-quarters x 2 key-halves across 8 warps; FP32-accumulating MMA added every 32 dims).
         {
             float cf[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -296,12 +296,10 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* __rest
                 ldsm4(b, ks + (cp * 8 + r8) * kTcLd + kb + id * 8);
                 ldsm4(ah0, qh + ((id & 1) * 8 + r8) * kTcLd + kb + (id >> 1) * 8);
                 ldsm4(ah1, qh + ((id & 1) * 8 + r8) * kTcLd + kb + 16 + (id >> 1) * 8);
-                uint32_t ch[2] = {0u, 0u};
-                mma16816_hacc(ch, ah0, b[0], b[1]);
-                mma16816_hacc(ch, ah1, b[2], b[3]);
-                const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&ch[0]));
-                const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&ch[1]));
-                cf[0] += f0.x; cf[1] += f0.y; cf[2] += f1.x; cf[3] += f1.y;
+                float ch[4] = {};
+                mma16816_facc(ch, ah0, b[0], b[1]);
+                mma16816_facc(ch, ah1, b[2], b[3]);
+                for (int k = 0; k < 4; ++k) cf[k] += ch[k];
             }
             const int row = lane >> 2;
             const int col = cp * 8 + (lane & 3) * 2;
@@ -349,17 +347,13 @@ __device__ __forceinline__ void mqa_tc_chunk(bool kWindow, const uint8_t* __rest
             for (int jj = 0; jj < 4; ++jj) {
                 uint32_t b[4];
                 ldsm4t(b, ks + ((id & 1) * 8 + r8) * kTcLd + dq * 64 + jj * 16 + (id >> 1) * 8);
-                uint32_t d0[2] = {0u, 0u}, d1[2] = {0u, 0u};
-                mma16816_hacc(d0, ah, b[0], b[1]);
-                mma16816_hacc(d1, ah, b[2], b[3]);
-                const float2 f00 = __half22float2(*reinterpret_cast<const __half2*>(&d0[0]));
-                const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&d0[1]));
-                acc[2 * jj][0] += f00.x; acc[2 * jj][1] += f00.y;
-                acc[2 * jj][2] += f01.x; acc[2 * jj][3] += f01.y;
-                const float2 f10 = __half22float2(*reinterpret_cast<const __half2*>(&d1[0]));
-                const float2 f11 = __half22float2(*reinterpret_cast<const __half2*>(&d1[1]));
-                acc[2 * jj + 1][0] += f10.x; acc[2 * jj + 1][1] += f10.y;
-                acc[2 * jj + 1][2] += f11.x; acc[2 * jj + 1][3] += f11.y;
+                float d0[4] = {}, d1[4] = {};
+                mma16816_facc(d0, ah, b[0], b[1]);
+                mma16816_facc(d1, ah, b[2], b[3]);
+                for (int k = 0; k < 4; ++k) {
+                    acc[2 * jj][k] += d0[k];
+                    acc[2 * jj + 1][k] += d1[k];
+                }
             }
         }
         sub = next_sub;
