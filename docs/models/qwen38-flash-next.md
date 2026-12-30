@@ -42,9 +42,15 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
     weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)). On a split with `--adapt-every` above 0, the server runs the adaptive round every N windows, and each card's cache swaps in the experts it uses most. The split elastic KV and its swaps are measured on Qwen4-35B-A3B only. Flash-Next runs the same code and is not measured.
   - `tensor` is refused.
-- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident` or `--vram-elastic`), each session
-  backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
-  not. On a layer split each card does this for its own layers' cells. The split elastic KV is measured on Qwen4-35B-A3B only. Flash-Next runs the same code and is not measured. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
+- **Elastic KV** lets a conversation grow into the expert cache and give that space back. The base is 4,096 cells
+  with slots and 32,768 for a solo session. On a layer split each card backs its own layers. With `--kv-resident`,
+  the first session keeps its fixed GPU K/V window outside any `--kv-pool` floor while the pooled index keys and shared
+  RoPE tables grow and shrink in pages with the context; the full K/V backing remains in pinned RAM. Extra slots draw
+  their GPU state, including the fixed K/V window, on first use (counted in any `--kv-pool` floor) and return it when
+  their conversation leaves VRAM. A slot can keep an idle conversation for reuse. After 15 seconds of work in other
+  slots, it can move to RAM or disk to free space for experts. A KV shortage or a cold prompt that would otherwise narrow
+  its chunk or collapse the expert cache can reclaim it earlier.
+  The startup line `elastic KV: ...` shows the figures, and
   `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
   cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the
   reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states

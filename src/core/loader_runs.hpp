@@ -72,7 +72,7 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
             gpu.emplace(std::make_pair(it.file, it.off), i);
             continue;
         }
-        if (it.count != it.bytes) continue;
+        if (it.count != it.bytes || it.span) continue;   // a span may not be backed yet when the device read lands
         run.clear();
         uint64_t offset = 0;
         while (offset < it.bytes) {

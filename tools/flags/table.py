@@ -18,7 +18,7 @@ TYPES = {
 }
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
-               "models", "except", "label", "short", "command", "by_hand"},
+               "models", "except", "file_check_models", "label", "short", "command", "by_hand"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
@@ -71,7 +71,7 @@ def problems(table: dict, models: list[str]) -> list[str]:
                 out.append(f"{where}: form is {' or '.join(sorted(FORMS))}")
             if flag.get("form") == "two" and len(flag.get("parts", [])) != 2:
                 out.append(f"{where}: a flag of two values names its parts")
-            for k in ("models", "except", "min_models"):
+            for k in ("models", "except", "min_models", "file_check_models"):
                 for m in flag.get(k, []):
                     if m not in models:
                         out.append(f"{where}: {k} names {m}, which cmake/models.cmake does not build")

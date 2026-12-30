@@ -75,10 +75,31 @@ __global__ void __launch_bounds__(kAdaNt) gemm_ada_kernel(const __grid_constant_
             ada_cp16z(as + ada_sw<Planes>(r, c), ok ? (p.act + (int64_t) tk * p.k_cols + k0 + c) : p.act, ok ? 16 : 0);
         }
         constexpr int W_CHUNKS = (kAdaBr * kBk) / 16;
-        for (int idx = tid; idx < W_CHUNKS; idx += kAdaNt) {
-            const int r = idx / ROW_CHUNKS, c = (idx % ROW_CHUNKS) * 16;
-            const int wr = row0 + r;
-            ada_cp16z(ws + ada_sw<Planes>(r, c), s.w + (int64_t) wr * p.k_cols + k0 + c, 16);
+        if constexpr (Planes) {
+            // The weight tile is the int8 head's bit planes: a 128-value K-tile's hi6 (nib + top, 96 B) and low (32 B)
+            // live in a superblock's two regions (i8p.cuh), so stage each from its own offset.
+            const int kg = k0 / basalt::kernels::i8p::kGroup;
+            const int ktg = (k0 % basalt::kernels::i8p::kGroup) / basalt::kernels::i8p::kTile;
+            for (int idx = tid; idx < kAdaBr * 6; idx += kAdaNt) {   // hi6: 6 x 16-byte chunks a row
+                const int r = idx / 6, c = (idx % 6) * 16;
+                const int wr = row0 + r;
+                const size_t off = basalt::kernels::i8p::group_hi_at(wr, kg) +
+                                   (size_t) ktg * basalt::kernels::i8p::kTileHiBytes + (size_t) c;
+                ada_cp16z(ws + ada_sw<true>(r, c), s.w + off, 16);
+            }
+            for (int idx = tid; idx < kAdaBr * 2; idx += kAdaNt) {   // low: 2 x 16-byte chunks a row
+                const int r = idx / 2, c = 96 + (idx % 2) * 16;
+                const int wr = row0 + r;
+                const size_t off = basalt::kernels::i8p::group_low_at(wr, kg) +
+                                   (size_t) ktg * basalt::kernels::i8p::kTileLowBytes + (size_t) (c - 96);
+                ada_cp16z(ws + ada_sw<true>(r, c), s.w + off, 16);
+            }
+        } else {
+            for (int idx = tid; idx < W_CHUNKS; idx += kAdaNt) {
+                const int r = idx / ROW_CHUNKS, c = (idx % ROW_CHUNKS) * 16;
+                const int wr = row0 + r;
+                ada_cp16z(ws + ada_sw<Planes>(r, c), s.w + (int64_t) wr * p.k_cols + k0 + c, 16);
+            }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };

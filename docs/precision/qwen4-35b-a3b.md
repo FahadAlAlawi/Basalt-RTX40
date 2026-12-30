@@ -5,13 +5,14 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 [quality suite](quality-suite.md).
 
 - **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
-  the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
-  the drafts change, never what verify keeps; the same holds for the MTP drafter and for a list `--draft-vocab` gives
-  (under exact verification: greedy text is identical, sampled text keeps its distribution but a seeded reply can
-  differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
+  the pack's draft vocabulary proposes only the listed and context-row tokens: on an int8 head, a 2-bit copy screens
+  those rows and the rows near each position's best approximate score are scored exactly against the int8 head (falling
+  back to the exact pass when the copy does not fit); only the drafts change, never what verify keeps. The same holds
+  for the MTP drafter and for a list `--draft-vocab` gives (under exact verification: greedy text is identical, sampled
+  text keeps its distribution but a seeded reply can differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
-  On one GPU with DFlash 2 and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
+  On one GPU with DFlash 2, prompt lookup (`--suffix-draft`, on by default) and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
   up to 32 rows, even with several slots configured. Batched windows allow up to 16 rows per request. DFlash 2 keeps
   its eight-row block. The verifier checks each proposed token and commits only the accepted prefix.
 - **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
@@ -140,6 +141,39 @@ raised KLD over the whole suite from 0.0718 to 0.1074 and lowered top-1 from 93.
 multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the experts as FP4 products, which costs nothing
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
 activations, at about twice the prompt-read speed.
+
+### Prompt rows on a peer
+
+With `--gpu-mode peer`, each layer of a routed-only prompt chunk (up to 6,143 tokens) divides the peer's experts between the two
+cards. With NVFP4 experts, the expert's card sets its activation precision in chunks of 1,024 tokens or more: the peer computes
+with 8-bit activations (q8_1), the main card with FP4 activations (W4A4). Below 1,024 tokens both cards use 8-bit activations. An
+expert that moves to the other card can then change only the rounding. Decode does not change.
+
+The published NVFP4 pack over the whole quality suite (417 conversations, 205,459 assistant rows), `--kv fp16`, `--prefill 2048`,
+RTX 5090 with an RTX 4090 peer, half of the experts on each card. The baseline (`62a3710b7`) gives the peer all of its experts in
+chunks of up to 767 tokens and none in larger chunks. The balanced build uses hardware-derived analytical rates:
+
+| Prompt rows on the peer | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| fixed limit, 767 tokens | 0.07188 ± 0.00364 | 93.625 ± 0.243% | 1.04716 ± 0.00259 |
+| balanced per layer | 0.07159 ± 0.00364 | 93.642 ± 0.249% | 1.04761 ± 0.00263 |
+
+Paired on the same rows (2,000 conversation-bootstrap resamples, 1 SE), the balanced build changes KLD by -0.00029 ± 0.00025 and
+top-1 by +0.017 ± 0.034 points: no measurable difference. Only the 7 long conversations (4,011 rows) have prompts of 1,024 tokens
+or more, where the precision can change. On those, KLD changes by -0.00336 ± 0.00195 and top-1 by +0.025 ± 0.410 points (4 lower
+and 3 higher, within the 95% interval), so the suite cannot show a small effect there.
+
+Rates are derived from hardware properties and startup host-link measurements (driver-only link facts under `--reproducible`),
+with no startup kernel micro-probing, so the per-layer split is deterministic across starts.
+
+On layers where peer-side FP32 reduction (`PeerShare::Reduce`) strictly lowers modeled layer time at the fixed raw-return
+expert split, the peer sums its weighted expert outputs before returning them, changing FP32 summation order without moving
+experts between cards; paired 417-conversation quality-suite results are in
+[peer-side prompt reduction](qwen4-35b-a3b-peer-reduce.md).
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
+```
 
 ### KV cache
 

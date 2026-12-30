@@ -206,7 +206,7 @@ void launch_ada(PromptArgs a, int rows, int G, cudaStream_t st) {
     if (kv.cs == 0) kv.cs = cb;
     if (kv.vcs == 0) kv.vcs = cb;
     if (a.sh.window > 0 && kv.cap % kKeys != 0)
-        throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
+        throw_runtime("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
     const int64_t cells = std::min<int64_t>(kv.cap, a.pos0 + rows);
     const int64_t scale_at = (int64_t) a.sh.n_kv * C::kRowB;   // a cell's scales after its codes (int8, NVFP4)

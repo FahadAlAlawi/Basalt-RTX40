@@ -1,4 +1,5 @@
 #pragma once
+#include "basalt/kernels/ptx_async.cuh"
 // Grouped expert stage functions at 2304 x 1152 that stream the weights through shared memory. NVFP4 gate/up (type 40) sums
 // exact int32 sub-block dots on mma.m16n8k16.s32.s8.s8.s32 in row_dot_sub8's tree order (v1's bits at every row count).
 // MXFP8 (type 46) and NVFP4 down sum each 32-value block on two mma.m16n8k16.f32.f16.f16.f32 from zero on exact f16 forms
@@ -48,6 +49,21 @@ template<int K> constexpr int kMxSteps = (K / 32 + 7) / 8;
 template<int TY, int K, bool GU, int CT>
 constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K> + (size_t) 8 * CT * kNvSubRows * 9 * 4;
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ unsigned gu_su(const void* p) { return basalt::kernels::ptx::smem_u32(p); }
+__device__ __forceinline__ void gu_mb_wait(unsigned long long* b, unsigned phase) {
+    basalt::kernels::ptx::mbarrier_wait(b, phase);
+}
+// thread 0: `bytes` from `src` into `dst`, completing on `bar`
+__device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src, unsigned bytes) {
+    basalt::kernels::ptx::mbarrier_arrive_expect_tx(bar, bytes);
+    basalt::kernels::ptx::bulk_g2s(dst, src, bytes, bar);
+}
+// thread 0: `bytes` from `src` into L2
+__device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
+    basalt::kernels::ptx::bulk_prefetch_l2(src, bytes);
+}
+#endif
 
 // A thread's activations for a chunk of up to 8 CT entries: per column tile ct and step j, the word of entry 8 ct + g it
 // gives the B fragment and the scales of entries 8 ct + 2 t and + 1 (0 past the chunk).

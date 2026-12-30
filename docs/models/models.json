@@ -139,6 +139,30 @@
       }
     },
     {
+      "id": "Hy4.1-flash",
+      "name": "Hy4.1-flash",
+      "type": "moe",
+      "maxContext": 1048576,
+      "input": [
+        "text",
+        "image"
+      ],
+      "maxGpus": 4,
+      "expertsInRam": true,
+      "pack": "https://huggingface.co/jesdga/Hy4.1-flash-Basalt",
+      "packs": [
+        "Hy4.1-flash-NVFP4.basalt"
+      ],
+      "guide": "hy41-flash.md",
+      "recommend": {
+        "kv": [
+          "fp16",
+          "fp8"
+        ],
+        "context": 262144
+      }
+    },
+    {
       "id": "Hy4-flash",
       "name": "Hy4-flash",
       "type": "moe",

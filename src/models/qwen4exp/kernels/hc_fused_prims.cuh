@@ -20,13 +20,21 @@ namespace {
 // unguarded so the host parse pass sees it too (the macro argument, the sm_90 asm, never expands).
 #define HC_SM90_ONLY(...) __trap()
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
-__device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+__device__ __forceinline__ void mbar_init_nofence(uint64_t* bar, unsigned count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
 #else
     (void) bar; (void) count;
 #endif
+}
+__device__ __forceinline__ void mbar_init_fence() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
+    mbar_init_nofence(bar, count);
+    mbar_init_fence();
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -313,8 +321,8 @@ __device__ __forceinline__ CnRows cn_rows(const HcFusedArgs& a, int d) {
     return {a.q_inject, a.s_inject, LR, HC, d - CN_G * CN_HS};
 }
 // Warp w's rows [4 w, 4 w + 4) (weights and scales of the half-stream) by two tensor copies into shared memory on
-// bars[w], its scales at CN_SWT per warp; warps past the rows arrive alone.  False: no rows (no w_inject), the barriers
-// untouched.
+// bars[w], its scales at CN_SWT per warp.  False: no rows for this warp (no w_inject, or 4 * warp >= w.nrows), leaving
+// the warp's barrier untouched.
 // dw (non-null, the int8-row form's w_down rows): the rows' scales into dw[0..nrows), read before the dependency wait
 __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
                          float* dw = nullptr) {

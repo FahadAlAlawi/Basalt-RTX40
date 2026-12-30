@@ -9,7 +9,6 @@
 
 namespace basalt::models::museglimmer {
 namespace {
-constexpr int kTypeNvfp4Planes = 45;
 uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
 }  // namespace
 
