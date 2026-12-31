@@ -358,6 +358,7 @@ window.BASALT_LOCALES.it = {
   "topbar.language": "Lingua",
   "topbar.buddy": "Mostra Salty",
   "topbar.sleepModel": "Sospendi",
+  "topbar.sleepUnsupported": "La sospensione non è supportata su questo sistema; scarica il modello per liberare la VRAM",
   "topbar.wakeModel": "Riattiva",
   "ui.goingToSleep": "Sospensione…",
   "ui.sleepFailed": "Sospensione fallita",

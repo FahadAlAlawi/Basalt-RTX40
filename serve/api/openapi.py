@@ -334,6 +334,8 @@ def _schemas() -> dict:
                           "description": "starting while the server checks the model; loading while it loads or wakes"},
                 "error": {"type": "string", "description": "why the check or load failed"}}},
             "asleep": {"type": "boolean"},
+            "can_sleep": {"type": "boolean",
+                          "description": "false where the engine cannot sleep (the driver process checkpoint is Linux only)"},
             "parked_mib": {"type": ["integer", "null"], "description": "RAM held for a parked model, null if not parked"},
             "running": {"type": "integer", "description": "requests granted to this model with max-loaded-models above one"},
             "queued": {"type": "integer", "description": "requests waiting for this model with max-loaded-models above one"},

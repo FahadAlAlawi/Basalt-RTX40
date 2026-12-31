@@ -207,6 +207,11 @@ class IdleSleep(unittest.TestCase):
         with mock.patch.object(self.engine, "can_sleep", return_value=False):
             self.assertEqual(self.svc.sleep(), "unsupported")
 
+    def test_model_row_reports_whether_sleep_is_available(self):
+        self.assertIs(self.svc.model_entry()["can_sleep"], True)
+        with mock.patch.object(self.engine, "can_sleep", return_value=False):
+            self.assertIs(self.svc.model_entry()["can_sleep"], False)
+
     def test_a_failed_wake_loads_the_model_again_at_once_and_says_so_in_one_line(self):
         self.assertIn(self.chat()["choices"][0]["finish_reason"], ("stop", "length"))
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):

@@ -358,6 +358,7 @@ window.BASALT_LOCALES.fr = {
   "topbar.language": "Langue",
   "topbar.buddy": "Afficher Salty",
   "topbar.sleepModel": "Mettre en veille",
+  "topbar.sleepUnsupported": "La mise en veille n'est pas prise en charge sur ce système ; déchargez le modèle pour libérer la VRAM",
   "topbar.wakeModel": "Réveiller",
   "ui.goingToSleep": "Mise en veille…",
   "ui.sleepFailed": "Échec de la mise en veille",

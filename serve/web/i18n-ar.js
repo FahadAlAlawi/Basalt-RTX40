@@ -358,6 +358,7 @@ window.BASALT_LOCALES.ar = {
   "topbar.language": "اللغة",
   "topbar.buddy": "إظهار Salty",
   "topbar.sleepModel": "سكون",
+  "topbar.sleepUnsupported": "وضع السكون غير مدعوم على هذا النظام؛ أفرغ النموذج لتحرير ذاكرة الفيديو",
   "topbar.wakeModel": "إيقاظ",
   "ui.goingToSleep": "جارٍ الدخول في السكون…",
   "ui.sleepFailed": "فشل الدخول في السكون",

@@ -88,8 +88,10 @@ __device__ __forceinline__ void cp_async_wait() {
 #endif
 }
 
+// The L2 cache policy handle for streaming weights: createpolicy.fractional with L2::evict_first is available from
+// sm_80 (PTX 7.4).  Older devices have no L2 policy to set and get a zero handle.
 __device__ __forceinline__ uint64_t evict_first_policy() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint64_t p;
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
     return p;

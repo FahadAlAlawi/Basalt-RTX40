@@ -725,7 +725,10 @@ function append(lines) {
   logRaw.push(...lines);
   while (logEl.childElementCount > MAXLOG) { logEl.firstChild.remove(); logRaw.shift(); }
   logNote = null;
-  logCount += lines.length; warnCount += lines.filter(l => l.lvl === "warn" || l.lvl === "err").length;
+  // the counts follow the lines on screen: a warning that scrolled out of the panel is not counted (the Warnings filter
+  // would otherwise show an empty panel while the tab still says there are warnings)
+  logCount = logRaw.length;
+  warnCount = logRaw.filter(l => l.lvl === "warn" || l.lvl === "err").length;
   const z = lines[lines.length - 1];
   lastLogLine = z; drawTicker();
   $("#ticker").dataset.lvl = z.lvl;

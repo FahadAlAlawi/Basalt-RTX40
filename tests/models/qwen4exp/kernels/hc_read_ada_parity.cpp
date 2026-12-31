@@ -139,6 +139,7 @@ int main(int argc, char** argv) {
     if (!bench_only) {
         K::FusedGrArgs fa[TM];
         for (const int gr : {0, 64, 20}) {
+            if (gr > sms) continue;   // the cooperative kernel takes at most one CTA per SM
             K::hc_read_ada_test_grid(gr);
             for (const bool apply : {true, false}) for (const bool apart : {false, true}) for (const bool inject : {true, false}) {
                 if (apart && !apply) continue;
@@ -169,6 +170,13 @@ int main(int argc, char** argv) {
                 }
                 bad += (int) std::min<size_t>(tot, 1000000);
             }
+        }
+        // one CTA above the device's SM count is refused by the support check, not left to a launch failure
+        K::hc_read_ada_test_grid(sms + 1);
+        fill_args(fa, 1, hot, b, true, false, true, b.ip0, b.inj);
+        if (K::hc_read_ada_supported(fa, 1)) {
+            std::printf("grid %d accepted (> %d SMs)\n", sms + 1, sms);
+            ++bad;
         }
         K::hc_read_ada_test_grid(0);
         if (K::wait_abort_code() != 0) { std::printf("abort word %s\n", K::wait_abort_text(K::wait_abort_code()).c_str()); ++bad; }
