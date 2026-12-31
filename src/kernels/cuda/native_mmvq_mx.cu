@@ -438,7 +438,7 @@ __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint
 // pairs of warps load KSUPER contiguous superblocks of one row via ld_cs_u4, then run the exact 16-warp reduction order.
 template <int CT, int KSUPER = 16>
 __global__ void __launch_bounds__(512, 2) mx_smem_u4_kernel(const uint8_t* __restrict__ w_base, const uint32_t* x_base,
-                                                            float* __restrict__ y_base, int n_in, int n_out, int ncols) {
+                                                            float* __restrict__ y_base, int n_in, int ld_y, int ncols) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int WPB = 16;
     constexpr int RPB = 8;
@@ -529,11 +529,11 @@ __global__ void __launch_bounds__(512, 2) mx_smem_u4_kernel(const uint8_t* __res
             for (int w = 0; w < 8; ++w) wv[w] = __fadd_rn(p[w], p[8 + w]);
             const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
             const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
-            y_base[(int64_t) (col0 + 8 * ct + col) * n_out + row0 + row] = __fadd_rn(r0, r1);
+            y_base[(int64_t) (col0 + 8 * ct + col) * ld_y + row0 + row] = __fadd_rn(r0, r1);
         }
     }
 #else
-    (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) n_out; (void) ncols;
+    (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) ld_y; (void) ncols;
     __trap();
 #endif
 }
@@ -627,8 +627,8 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
             (reinterpret_cast<uintptr_t>(weights) & 15) == 0) {
             // Row-contiguous SMEM staging for unified-memory / small-L2 GPUs (e.g. GB10 sm_121); Ada keeps the wave-fit below.
             const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
-            if (ct == 1) launch_pdl(mx_smem_u4_kernel<1, 16>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
-            else launch_pdl(mx_smem_u4_kernel<2, 16>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            if (ct == 1) launch_pdl(mx_smem_u4_kernel<1, 16>, grid8, dim3(512), 0, s, w, x, y, n_in, ld_y, ncols);
+            else launch_pdl(mx_smem_u4_kernel<2, 16>, grid8, dim3(512), 0, s, w, x, y, n_in, ld_y, ncols);
         } else {
             // Wave-fit warp and row-block selection from SM count and K length:
             // - <= sms/4 blocks with long K (ct==1): 8 rows/block x 32 warps doubles active SM occupancy.
