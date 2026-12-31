@@ -3,7 +3,6 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/platform/clock.hpp"
-
 #include <cstring>
 #include <filesystem>
 #include <fstream>

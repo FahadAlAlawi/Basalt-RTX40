@@ -30,17 +30,18 @@ basalt::core::Json parse(const std::string& text) {
 // A meta section with this architecture, key prefix and shape (experts < 0: no expert_count key), these tensors ({"type", bytes})
 // and this pack name (empty: no name key).
 std::string meta_text(const std::string& arch, const std::string& prefix, int layers, int width, int experts, const std::string& tensors = "{}",
-                      const std::string& name = "") {
+                      const std::string& name = "", const std::string& hf_config = "") {
     std::string kv = "{\"general.architecture\":\"" + arch + "\",\"" + prefix + ".block_count\":" + std::to_string(layers) + ",\"" + prefix +
                      ".embedding_length\":" + std::to_string(width);
     if (experts >= 0) kv += ",\"" + prefix + ".expert_count\":" + std::to_string(experts);
     std::string out = "{\"gguf_kv\":" + kv + "}";
+    if (!hf_config.empty()) out += ",\"hf_config\":" + hf_config;
     if (!name.empty()) out += ",\"name\":\"" + name + "\"";
     return out + ",\"tensors\":" + tensors + "}";
 }
 PackIdentity identify(const std::string& arch, const std::string& prefix, int layers, int width, int experts, const std::string& layout = "",
-                      const std::string& tensors = "{}", const std::string& name = "") {
-    return identify_pack_meta(parse(meta_text(arch, prefix, layers, width, experts, tensors, name)), layout);
+                      const std::string& tensors = "{}", const std::string& name = "", const std::string& hf_config = "") {
+    return identify_pack_meta(parse(meta_text(arch, prefix, layers, width, experts, tensors, name, hf_config)), layout);
 }
 const std::string kNvfp4Layout = "# experts v6: layer gu_type d_type offset blob_bytes\n0 40 40 0 100\n1 40 40 100 100\n";
 }  // namespace
@@ -93,6 +94,9 @@ int main(int argc, char** argv) {
     check(identify("gemma4", "gemma4", 48, 3840, 128).model == "Unknown", "Gemma 4 12B with experts is Unknown");
     check(identify("glm5-next", "glm5-next", 46, 4096, 288).model == "GLM-5.3-Flash" && identify("glm5next", "glm5-next", 46, 4096, 288).known,
           "GLM-5.3-Flash under both architecture names");
+    check(identify("hy4flash", "hy_v4_flash", 42, 3072, 512, "", "{}", "", "{\"dfly_logit_correction_rank\":128}").model == "Hy4.1-flash" &&
+          identify("hy4flash", "hy_v4_flash", 42, 3072, 512, "", "{}", "", "{\"dfly_logit_correction_rank\":64}").model == "Hy4-flash",
+          "Hy4.1-flash split by the logit correction rank");
     check(identify("nonesuch", "nonesuch", 1, 1, 1).model == "Unknown" && identify_pack_meta(parse("{}"), "").model == "Unknown", "unknown architecture and empty meta");
     check(identify("qwen4exp", "qwen4exp", 41, 2048, 256).quant == "Unknown", "no format recorded is Unknown");
 

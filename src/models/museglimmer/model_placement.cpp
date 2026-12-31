@@ -33,19 +33,6 @@
 
 namespace basalt::models::museglimmer {
 
-// The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
-// what they leave.
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells) {
-    if (!vision) return 0;
-    vision::Geometry vg;
-    std::string err;
-    const core::Json* kv = pack.file.meta().get("gguf_kv");
-    if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
-    const uint64_t region = vision::region_bytes(vg);
-    const uint64_t lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells, pack.mx8);
-    return region > lent ? region - lent : 0;
-}
-
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
     const bool split = req.gpus.mode == program::GpuMode::Split && ask.cards.size() > 1;

@@ -147,7 +147,6 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
         "tensors": {k: v for k, v in tensors.items() if k in want},
     }
 
-
 def shared_head_config(path: Path, target: dict) -> dict | None:
     """An INT4 target may describe its own FP8 drafter head. Check the BF16 donor before using its shared head.
     None when donor and target are both the original DFly2, whose settings the target's config holds."""
@@ -169,6 +168,7 @@ def shared_head_config(path: Path, target: dict) -> dict | None:
         if type(donor.get(key)) is not type(base.get(key)) or donor.get(key) != base.get(key):
             die(f"{path}: drafter and target disagree on {key}")
     return cfg
+
 
 
 def add_dfly(a, source_record=None) -> None:

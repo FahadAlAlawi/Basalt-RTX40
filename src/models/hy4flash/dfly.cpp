@@ -385,9 +385,9 @@ std::unique_ptr<DflyRunner> DflyRunner::create(const Env& env, std::string& err)
     p.in_q8 = p.dev(bk::native_q8_1_bytes(widest_in, kDflyMaxDrafts) / 4 + 1, ok);
     p.pick = (int32_t*) p.dev(1, ok);
     p.h_emb = p.host(E, ok); p.h_conf = p.host(1, ok);
-    p.mask = p.dev((size_t) d.mask_rows() * E, ok);
     p.h_tok = (int32_t*) p.host(1, ok);
     p.meta_h = (int32_t*) p.host(kDflyMaxLayers * 16, ok);
+    p.mask = p.dev((size_t) d.mask_rows() * E, ok);
     if (!ok) {
         err = "out of memory for the drafter's scratch";
         return nullptr;
@@ -623,16 +623,14 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                 if (j == 0) p.mm(w.head_q8, p.z, E, p.logits, d.vocab, E, d.vocab, p.n, st);
                 p.mm(w.lc_out, p.hcout + E, d.lc_rank, p.delta, d.vocab, d.lc_rank, d.vocab, 1, st);
                 bk::add_scaled(p.delta, p.logits + (size_t) j * d.vocab, nullptr, d.vocab, st);
+                // Ada has no thread-block clusters, so sample_tokens picks greedily through its one-block argmax.
+                bk::SamplerParams sp;
+                sp.greedy = true;
+                bk::sample_tokens(p.delta, 1, d.vocab, nullptr, 0, sp, p.pick, st);
                 if (sampled_chance && need) {
                     // need already consumed the raw confidence. Reuse its buffers for the winner's probability.
-                    if (!bk::sample_greedy_top_prob(p.delta, 1, d.vocab, nullptr, p.pick, p.craw, st)) {
-                        why = "dfly: corrected top probability unavailable";
-                        return false;
-                    }
+                    bk::row_top_prob(p.delta, 1, d.vocab, p.pick, p.craw, st);
                     cudaMemcpyAsync(p.h_conf, p.craw, sizeof(float), cudaMemcpyDeviceToHost, st);
-                } else if (!bk::sample_greedy_cluster(p.delta, 1, d.vocab, p.pick, st)) {
-                    why = "dfly: corrected greedy selection unavailable";
-                    return false;
                 }
             } else {
                 bk::native_quantize_q8_1(p.hcout, p.act_q8, E, 1, st);

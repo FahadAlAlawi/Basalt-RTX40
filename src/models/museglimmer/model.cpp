@@ -181,9 +181,6 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
     return static_cast<float*>(p);
 }
 
-// Dense GGUF matrices keep their GGML block alignment inside one allocation.
-static uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
-
 // The loader writes the host address of a mapped table. The row kernel reads its device alias.
 const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err) {
     core::LoadItem it;

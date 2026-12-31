@@ -104,7 +104,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     };
     int want_p = init_want_p(rows_);
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
-    uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+    uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + tp_pf::kMargin;
     int most0 = 0, most1 = 0;
     most_off_pair(most0, most1);
     bool did_lend = false;
@@ -127,7 +127,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         if (!lent && want_p > 1) {
             --want_p;
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + tp_pf::kMargin;
             round = -1;
             continue;
         }
@@ -136,7 +136,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
             basalt::log::info("basalt mistral5", "tensor-mode prompt path: chunks of %d rows", rows_);
             want_p = init_want_p(rows_);
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + tp_pf::kMargin;
             round = -1;
             continue;
         }
@@ -149,7 +149,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + kMargin;
+        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + tp_pf::kMargin;
         const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
         const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;

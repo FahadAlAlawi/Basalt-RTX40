@@ -653,12 +653,14 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major < 12) {
-        // an older peer card (a -DPEER_ADA=ON build) runs only the expert tier: its MMQ products and the prompt chain
-        std::printf("compute capability %d.%d: the expert-tier kernels only\n", prop.major, prop.minor);
+        // an older peer card (a -DPEER_ADA=ON build) runs the expert tier and the indexer: its MMQ products, the
+        // prompt chain, and the decode windows' scores and selections
+        std::printf("compute capability %d.%d: the expert-tier and indexer kernels\n", prop.major, prop.minor);
         peer_only = true;
         test_mmq_expert(12, "mmq experts Q4_K");
         test_mmq_expert(14, "mmq experts Q6_K");
         test_prompt_vs_decode_nvfp4();
+        test_indexer();   // the indexer kernels run in production decode on this card too
         std::printf(failures ? "FAILED\n" : "all ok\n");
         return failures ? 1 : 0;
     }
