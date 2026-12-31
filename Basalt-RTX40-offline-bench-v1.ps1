@@ -10,7 +10,14 @@
     Defaults are fixed so different people measure the same workload:
       8K / 16K / 32K prefill, conv / struct / prose decode, 3 passes, seed 1.
     The first 8K pass is reported separately as the cold pass and excluded from
-    the warm average when Reps > 1. Override the defaults with parameters.
+    the warm average when Reps > 1. Override the defaults with parameters, or pick
+    a mode in the interactive menu: Standard, Quick check, Decode only, Prefill
+    only, Custom, or the Hardware report (no model needed).
+
+    While a run is going the console keeps one live status line (current step,
+    load progress, elapsed time) and prints one line per finished step. The full
+    engine and bench log is saved beside the results as <name>_bench.log;
+    -VerboseLog streams every raw log line instead of the compact status line.
 
     KV formats are discovered from the selected model by asking the engine for its
     accepted list; nothing is hardcoded per model.
@@ -20,17 +27,19 @@
 
 .PARAMETER ModelPath
     Full path to a .basalt model. If omitted, interactive selection lists
-    models\*.basalt.
+    models\*.basalt plus any folder given with -ModelsDir.
 
 .PARAMETER Kv
     KV cache format. If omitted, the script probes the model and selects the
     first accepted format (or lets you choose interactively).
 
 .PARAMETER Prompts
-    Comma-separated prefill depths. Default: 8192,16384,32768.
+    Comma-separated prefill depths; "none" skips the prompt test.
+    Default: 8192,16384,32768.
 
 .PARAMETER Tasks
-    Comma-separated decode fixtures. Default: conv,struct,prose.
+    Comma-separated decode fixtures (conv, struct, prose, grammar); "none" skips
+    the reply tests. Default: conv,struct,prose.
 
 .PARAMETER Reps
     Full test passes. Default: 3.
@@ -52,8 +61,36 @@
 .PARAMETER OutDir
     Output folder. Default: benchmarks\ in the Basalt-RTX40 root.
 
+.PARAMETER Preset
+    Workload preset: Standard, Quick, DecodeOnly, PrefillOnly or Custom.
+    Omit it to get the interactive menu (Standard in -NonInteractive runs).
+
+.PARAMETER Concurrency
+    Requests run at the same time per fixture (basalt-bench --concurrency).
+    Default 1 (one at a time).
+
+.PARAMETER Spec
+    Speculation window given to the engine as --spec N (0 turns drafting off).
+    Leave it out to keep the engine's default.
+
+.PARAMETER BenchArgs
+    Extra basalt-bench options placed before the -- engine separator, for example
+    -BenchArgs "--quality ref.safetensors --quality-role all".
+
+.PARAMETER ModelsDir
+    Extra folders to list models from, separated by ';'.
+
+.PARAMETER Hardware
+    Print this machine's CPU / RAM / PCIe report (basalt-bench --hardware) and exit.
+
+.PARAMETER VerboseLog
+    Show every raw bench and engine log line while running (no live status line).
+
+.PARAMETER ShowReport
+    Print the generated Markdown table and X post draft when the run finishes.
+
 .PARAMETER ListModels
-    List models found under models\ and exit.
+    List models found in every model folder and exit.
 
 .PARAMETER ListKv
     Probe the chosen model's accepted KV formats and exit.
@@ -64,14 +101,23 @@
 .PARAMETER NonInteractive
     Never prompt. Missing required choices fail with a message.
 
+.PARAMETER NoClear
+    Keep the console history.
+
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\Basalt-RTX40-offline-bench-v1.ps1
+
+.EXAMPLE
+    .\Basalt-RTX40-offline-bench-v1.ps1 -Preset Quick -ModelPath .\models\Qwen4-35B-A3B-NVFP4.basalt -Kv int8
 
 .EXAMPLE
     .\Basalt-RTX40-offline-bench-v1.ps1 -ModelPath .\models\Qwen4-35B-A3B-NVFP4.basalt -Kv int8 -MaxContext 262144
 
 .EXAMPLE
     .\Basalt-RTX40-offline-bench-v1.ps1 -ListKv -ModelPath .\models\Qwen4-35B-A3B-NVFP4.basalt
+
+.EXAMPLE
+    .\Basalt-RTX40-offline-bench-v1.ps1 -Hardware
 #>
 
 [CmdletBinding()]
@@ -87,19 +133,76 @@ param(
     [string]$Gpu = "",
     [string]$EngineArgs = "",
     [string]$OutDir = "",
+    [string]$Preset = "",
+    [int]$Concurrency = 1,
+    [int]$Spec = -1,
+    [string]$BenchArgs = "",
+    [string]$ModelsDir = "",
+    [switch]$Hardware,
+    [switch]$VerboseLog,
+    [switch]$ShowReport,
     [switch]$NoGpuPin,
     [switch]$ListModels,
     [switch]$ListKv,
     [switch]$ShowCommand,
     [switch]$NonInteractive,
-    [switch]$NoClear
+    [switch]$NoClear,
+    [switch]$ForceTty
 )
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
+# --- live status line ---------------------------------------------------------
+# On a console the runner keeps one line at the bottom and redraws it in place;
+# the full log still goes to the log file. When the output is redirected (a pipe
+# or a file) no redraw escape codes are written: only the finished-step lines.
+$script:TtyOut = $true
+try { $script:TtyOut = -not [Console]::IsOutputRedirected } catch { $script:TtyOut = $true }
+if ($ForceTty) { $script:TtyOut = $true }
+$script:TtyForced = [bool]$ForceTty
+$script:StatusActive = $false
+$script:StatusCols = 100
+
+function Get-ConsoleColumns {
+    if ($script:TtyOut -and -not $script:TtyForced) {
+        try {
+            $w = [Console]::WindowWidth
+            if ($w -gt 20) { return ($w - 1) }
+        } catch { }
+    }
+    return 100
+}
+
+function Clear-StatusLine {
+    if (-not $script:StatusActive) { return }
+    if ($script:TtyOut) {
+        $n = [Math]::Min([Math]::Max($script:StatusCols, 20), 300)
+        [Console]::Write("`r" + (' ' * $n) + "`r")
+    }
+    $script:StatusActive = $false
+}
+
+function Show-StatusLine {
+    param([string]$Text)
+    if (-not $script:TtyOut -or [string]::IsNullOrEmpty($Text)) { return }
+    $cols = Get-ConsoleColumns
+    $script:StatusCols = $cols
+    if ($Text.Length -ge $cols) { $Text = $Text.Substring(0, $cols - 1) }
+    [Console]::Write("`r" + $Text + (' ' * ($cols - $Text.Length)))
+    $script:StatusActive = $true
+}
+
+function Write-EventLine {
+    param([string]$Text, [string]$Color = "")
+    Clear-StatusLine
+    if ([string]::IsNullOrEmpty($Color)) { Write-Host $Text }
+    else { Write-Host $Text -ForegroundColor $Color }
+}
+
 function Write-Fail {
     param([string]$Message)
+    Clear-StatusLine
     Write-Host ""
     Write-Host "[ERROR] $Message" -ForegroundColor Red
 }
@@ -115,6 +218,15 @@ function Write-Utf8NoBom {
     param([string]$Path, [string]$Text)
     $enc = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Path, $Text, $enc)
+}
+
+function Read-Answer {
+    param([string]$Question, [string]$Default = "")
+    $q = $Question
+    if (-not [string]::IsNullOrEmpty($Default)) { $q = "$Question [$Default]" }
+    $v = Read-Host $q
+    if ([string]::IsNullOrWhiteSpace($v)) { return $Default }
+    return $v.Trim()
 }
 
 function Resolve-BenchExe {
@@ -146,6 +258,21 @@ function Split-EngineArgs {
         }
     }
     return @($out)
+}
+
+function ConvertTo-ArgString {
+    param([string[]]$ArgList)
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($a in $ArgList) {
+        if ($null -eq $a) { continue }
+        $s = [string]$a
+        if ($s.Length -eq 0) { $parts.Add('""'); continue }
+        if ($s -notmatch '[\s"]') { $parts.Add($s); continue }
+        $q = [regex]::Replace($s, '(\\*)"', '$1$1\"')
+        $q = [regex]::Replace($q, '(\\+)$', '$1$1')
+        $parts.Add('"' + $q + '"')
+    }
+    return ($parts -join " ")
 }
 
 function Add-UniqueToken {
@@ -247,11 +374,213 @@ function ConvertTo-SafeFileName {
     return ([regex]::Replace($Value, '[\\/:*?"<>|]+', '_')).Trim()
 }
 
+function Get-ListFromText {
+    param([string]$Text)
+    $out = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $Text) { return @() }
+    $t = $Text.Trim()
+    if ($t -eq "" -or $t -match '^(none|-)$') { return @() }
+    foreach ($p in ($t -split '[,;]+')) {
+        $x = $p.Trim()
+        if ($x -and $x -notmatch '^(none|-)$') { $out.Add($x.ToLowerInvariant()) }
+    }
+    return @($out)
+}
+
+function Resolve-PromptList {
+    param([string]$Text)
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($v in (Get-ListFromText -Text $Text)) {
+        $n = $v
+        if ($v -match '^(\d+)k$') { $n = [string]([int]$Matches[1] * 1024) }
+        if ($n -notmatch '^\d+$' -or [long]$n -lt 1) {
+            Write-Fail "Prompt depth '$v' is not a token count (examples: 8192, 16384, 32k)."
+            exit 2
+        }
+        if (-not $out.Contains($n)) { $out.Add($n) }
+    }
+    return @($out)
+}
+
+function Resolve-TaskList {
+    param([string]$Text)
+    $order = @("conv", "struct", "prose", "grammar")
+    $wanted = @(Get-ListFromText -Text $Text)
+    foreach ($w in $wanted) {
+        if ($order -notcontains $w) {
+            Write-Fail ("Unknown task '{0}'. Use conv, struct, prose, grammar (or none)." -f $w)
+            exit 2
+        }
+    }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($t in $order) { if ($wanted -contains $t) { $out.Add($t) } }
+    return @($out)
+}
+
+function Resolve-PresetName {
+    param([string]$Name)
+    $key = $Name.Trim().ToLowerInvariant() -replace '[-_\s]', ''
+    switch ($key) {
+        "standard"    { return "Standard" }
+        "quick"       { return "Quick" }
+        "quickcheck"  { return "Quick" }
+        "decodeonly"  { return "DecodeOnly" }
+        "decode"      { return "DecodeOnly" }
+        "prefillonly" { return "PrefillOnly" }
+        "prefill"     { return "PrefillOnly" }
+        "custom"      { return "Custom" }
+        default {
+            Write-Fail ("Unknown preset '{0}'. Use Standard, Quick, DecodeOnly, PrefillOnly or Custom." -f $Name)
+            exit 2
+        }
+    }
+}
+
+function Select-ModeInteractive {
+    Write-Host ""
+    Write-Host "Choose the benchmark mode:" -ForegroundColor Yellow
+    Write-Host "  [1] Standard     - 8K/16K/32K prompts + chat, JSON and prose replies, 3 passes"
+    Write-Host "  [2] Quick check  - 8K prompt + chat reply, 1 pass (a short smoke test)"
+    Write-Host "  [3] Decode only  - chat, JSON and prose replies, 1 pass (no prompt reading)"
+    Write-Host "  [4] Prefill only - 8K/16K/32K prompts, 1 pass (no reply test)"
+    Write-Host "  [5] Custom       - choose prompts, tasks, passes, concurrency and more"
+    Write-Host "  [6] Hardware     - CPU / RAM / PCIe report of this machine (no model needed)"
+    Write-Host "  [7] Exit"
+    while ($true) {
+        $c = Read-Host "Select [1-7] (default 1)"
+        if ($null -eq $c) { $c = "" }
+        switch ($c.Trim().ToLowerInvariant()) {
+            ""  { return "Standard" }
+            "1" { return "Standard" }
+            "2" { return "Quick" }
+            "3" { return "DecodeOnly" }
+            "4" { return "PrefillOnly" }
+            "5" { return "Custom" }
+            "6" { return "Hardware" }
+            "7" { return "Exit" }
+            default { Write-Host "Please enter a number from 1 to 7." -ForegroundColor Yellow }
+        }
+    }
+}
+
+# --- model folders ------------------------------------------------------------
+$script:ModelFolders = New-Object System.Collections.Generic.List[string]
+
+function Add-ModelFolder {
+    param([string]$Folder)
+    $t = $Folder.Trim().Trim('"').Trim("'")
+    if (-not $t) { return $false }
+    if (-not (Test-Path -LiteralPath $t -PathType Container)) {
+        Write-Host "Folder not found: $t" -ForegroundColor Yellow
+        return $false
+    }
+    $full = (Resolve-Path -LiteralPath $t).Path
+    if (-not $script:ModelFolders.Contains($full)) { $script:ModelFolders.Add($full) }
+    return $true
+}
+
+function Get-ModelFiles {
+    $seen = @{}
+    $all = New-Object System.Collections.Generic.List[object]
+    foreach ($dir in $script:ModelFolders) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        foreach ($f in (Get-ChildItem -LiteralPath $dir -Filter "*.basalt" -File -ErrorAction SilentlyContinue)) {
+            if ($seen.ContainsKey($f.FullName)) { continue }
+            $seen[$f.FullName] = $true
+            $all.Add($f)
+        }
+    }
+    if ($all.Count -eq 0) { return @() }
+    return @($all | Sort-Object Name)
+}
+
+# --- live run state (fed by Update-BenchState) ---------------------------------
+$script:BenchTotal = 0
+$script:BenchStep = 0
+$script:BenchReady = $false
+$script:BenchLoad = ""
+$script:BenchRaw = $false
+$script:BenchReps = 1
+function Update-BenchState {
+    param([string]$Line)
+    if ([string]::IsNullOrEmpty($Line)) { return }
+
+    if ($script:BenchRaw) { Write-EventLine $Line }
+
+    if ($Line -match '^basalt-bench: starting ') { return }
+
+    if ($Line -match '^basalt-bench: loading ([\d.]+) GiB\s*$') {
+        $script:BenchLoad = "of $($Matches[1]) GiB"
+        if (-not $script:BenchRaw) { Write-EventLine ("  loading $($Matches[1]) GiB of model weights") -Color DarkGray }
+        return
+    }
+    if ($Line -match '^basalt-bench: loading weights ([\d.]+) / ([\d.]+) GiB \(([\d.]+)%\)') {
+        $script:BenchLoad = "$($Matches[1]) / $($Matches[2]) GiB ($($Matches[3])%)"
+        if (-not $script:BenchRaw) { Write-EventLine ("  loading weights $($script:BenchLoad)") -Color DarkGray }
+        return
+    }
+    if ($Line -match '^basalt-bench: loading weights [\d.]+ / [\d.]+ GiB done') { return }
+    if ($Line -match '^basalt-bench: engine ready in (.+)$') {
+        $script:BenchReady = $true
+        if (-not $script:BenchRaw) { Write-EventLine ("  engine ready in " + $Matches[1]) -Color DarkGray }
+        return
+    }
+    if ($Line -match '^\s+run (\d+) (conv|struct|prose|grammar)\s+([\d.]+) tok/s, (\d+) tokens') {
+        $script:BenchStep++
+        $pass = ""
+        if ($script:BenchReps -gt 1) { $pass = "  (pass $($Matches[1]))" }
+        if (-not $script:BenchRaw) {
+            Write-EventLine ("  [{0}/{1}] {2}: {3} tok/s, {4} tokens{5}" -f $script:BenchStep, $script:BenchTotal, $Matches[2], $Matches[3], $Matches[4], $pass)
+        }
+        return
+    }
+    if ($Line -match '^\s+run (\d+) pp(\d+) (\d+) tokens, ([\d.]+) t/s engine, ([\d.]+) t/s wall') {
+        $script:BenchStep++
+        $pass = ""
+        if ($script:BenchReps -gt 1) { $pass = "  (pass $($Matches[1]))" }
+        if (-not $script:BenchRaw) {
+            Write-EventLine ("  [{0}/{1}] prefill {2}: {3} t/s engine, {4} t/s wall{5}" -f $script:BenchStep, $script:BenchTotal, $Matches[2], $Matches[4], $Matches[5], $pass)
+        }
+        return
+    }
+    if ($Line -match '^\s+run (\d+) (conv|struct|prose|grammar)\s+(\d+) concurrent requests') {
+        $script:BenchStep++
+        $pass = ""
+        if ($script:BenchReps -gt 1) { $pass = "  (pass $($Matches[1]))" }
+        if (-not $script:BenchRaw) {
+            Write-EventLine ("  [{0}/{1}] {2}: {3} concurrent requests{4}" -f $script:BenchStep, $script:BenchTotal, $Matches[2], $Matches[3], $pass)
+        }
+        return
+    }
+    if ($Line -match '^\s+run (\d+) pp(\d+) (\d+) concurrent requests') {
+        $script:BenchStep++
+        $pass = ""
+        if ($script:BenchReps -gt 1) { $pass = "  (pass $($Matches[1]))" }
+        if (-not $script:BenchRaw) {
+            Write-EventLine ("  [{0}/{1}] prefill {2}: {3} concurrent requests{4}" -f $script:BenchStep, $script:BenchTotal, $Matches[2], $Matches[3], $pass)
+        }
+        return
+    }
+    if ($Line -match ': error:' -or $Line -match '^error:' -or $Line -match '^basalt-bench: error: ') {
+        Write-EventLine $Line -Color Red
+        return
+    }
+    if ($Line -match ': warning:' -or $Line -match '^warning:' -or $Line -match '^basalt-bench: warning: ') {
+        Write-EventLine $Line -Color Yellow
+        return
+    }
+    if ($Line -match '^basalt-bench: note: ') {
+        if (-not $script:BenchRaw) { Write-EventLine $Line -Color DarkGray }
+        return
+    }
+    # any other line stays in the log file only
+}
+
+# --- argument checks ------------------------------------------------------------
 if ($Reps -lt 1) { Write-Fail "Reps must be at least 1."; exit 2 }
 if ($MaxContext -lt 1) { Write-Fail "MaxContext must be at least 1."; exit 2 }
 if ($Seed -lt 1) { Write-Fail "Seed must be at least 1."; exit 2 }
-if ([string]::IsNullOrWhiteSpace($Prompts)) { Write-Fail "Prompts must not be empty."; exit 2 }
-if ([string]::IsNullOrWhiteSpace($Tasks)) { Write-Fail "Tasks must not be empty."; exit 2 }
+if ($Concurrency -lt 1) { Write-Fail "Concurrency must be at least 1."; exit 2 }
 
 if (-not $NoClear -and -not $NonInteractive) { Clear-Host }
 Write-Host "=========================================================" -ForegroundColor Cyan
@@ -284,14 +613,13 @@ if (-not $BenchExe) {
     }
 }
 
-$ModelsDir = Join-Path $RootDir "models"
-$DefaultOutDir = Join-Path $RootDir "benchmarks"
-$OutDirPath = if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $DefaultOutDir
-} elseif ([System.IO.Path]::IsPathRooted($OutDir)) {
-    $OutDir
-} else {
-    Join-Path $RootDir $OutDir
+$OutDirPath = ""
+$ModelsDirDefault = Join-Path $RootDir "models"
+if (Test-Path -LiteralPath $ModelsDirDefault) { [void](Add-ModelFolder $ModelsDirDefault) }
+if (-not [string]::IsNullOrWhiteSpace($ModelsDir)) {
+    foreach ($d in ($ModelsDir -split ';')) {
+        if (-not [string]::IsNullOrWhiteSpace($d)) { [void](Add-ModelFolder $d) }
+    }
 }
 
 Write-Host "Root folder   : $RootDir" -ForegroundColor Green
@@ -299,23 +627,61 @@ Write-Host "Engine binary : $BenchExe" -ForegroundColor Green
 
 # --- 2. List models fast path ---
 if ($ListModels) {
-    $all = @()
-    if (Test-Path -LiteralPath $ModelsDir) {
-        $all = @(Get-ChildItem -LiteralPath $ModelsDir -Filter "*.basalt" -File -ErrorAction SilentlyContinue | Sort-Object Name)
-    }
+    $all = @(Get-ModelFiles)
     if ($all.Count -eq 0) {
-        Write-Host "No *.basalt models found in $ModelsDir" -ForegroundColor Yellow
+        Write-Host "No *.basalt models found in: $($script:ModelFolders -join '; ')" -ForegroundColor Yellow
     } else {
-        Write-Host "Models in ${ModelsDir}:" -ForegroundColor Yellow
+        Write-Host "Models found:" -ForegroundColor Yellow
         for ($i = 0; $i -lt $all.Count; $i++) {
             $sizeGiB = [Math]::Round($all[$i].Length / 1GB, 1)
-            Write-Host ("  [{0}] {1} ({2} GiB)" -f ($i + 1), $all[$i].Name, $sizeGiB)
+            Write-Host ("  [{0}] {1} ({2} GiB)  {3}" -f ($i + 1), $all[$i].Name, $sizeGiB, $all[$i].DirectoryName)
         }
     }
     exit 0
 }
 
-# --- 3. GPU selection ---
+# --- 3. Hardware report ---
+if ($Hardware) {
+    Write-Host ""
+    Write-Host "Measuring hardware (basalt-bench --hardware)..." -ForegroundColor Cyan
+    & $BenchExe --hardware
+    exit $LASTEXITCODE
+}
+
+# --- 4. Benchmark mode ---
+$modeName = ""
+if (-not [string]::IsNullOrWhiteSpace($Preset)) {
+    $modeName = Resolve-PresetName $Preset
+} elseif ($NonInteractive -or $ListKv) {
+    $modeName = "Standard"
+} else {
+    $modeChoice = Select-ModeInteractive
+    if ($modeChoice -eq "Exit") { exit 0 }
+    if ($modeChoice -eq "Hardware") {
+        Write-Host ""
+        Write-Host "Measuring hardware (basalt-bench --hardware)..." -ForegroundColor Cyan
+        & $BenchExe --hardware
+        exit $LASTEXITCODE
+    }
+    $modeName = $modeChoice
+}
+
+if ($modeName -ne "Custom") {
+    $presetPrompts = "8192,16384,32768"
+    $presetTasks = "conv,struct,prose"
+    $presetReps = 3
+    switch ($modeName) {
+        "Quick"       { $presetPrompts = "8192"; $presetTasks = "conv"; $presetReps = 1 }
+        "DecodeOnly"  { $presetPrompts = "none"; $presetTasks = "conv,struct,prose"; $presetReps = 1 }
+        "PrefillOnly" { $presetPrompts = "8192,16384,32768"; $presetTasks = "none"; $presetReps = 1 }
+        "Standard"    { $presetPrompts = "8192,16384,32768"; $presetTasks = "conv,struct,prose"; $presetReps = 3 }
+    }
+    if (-not $PSBoundParameters.ContainsKey("Prompts")) { $Prompts = $presetPrompts }
+    if (-not $PSBoundParameters.ContainsKey("Tasks")) { $Tasks = $presetTasks }
+    if (-not $PSBoundParameters.ContainsKey("Reps")) { $Reps = $presetReps }
+}
+
+# --- 5. GPU selection ---
 $gpuSelection = $Gpu.Trim()
 if (-not $ListKv -and -not $NoGpuPin -and [string]::IsNullOrWhiteSpace($gpuSelection)) {
     try {
@@ -354,36 +720,39 @@ if (-not [string]::IsNullOrWhiteSpace($gpuSelection)) {
 }
 Write-Host ""
 
-# --- 4. Select model ---
+# --- 6. Select model ---
 if ([string]::IsNullOrWhiteSpace($ModelPath)) {
-    $models = @()
-    if (Test-Path -LiteralPath $ModelsDir) {
-        $models = @(Get-ChildItem -LiteralPath $ModelsDir -Filter "*.basalt" -File -ErrorAction SilentlyContinue | Sort-Object Name)
-    }
-
-    if ($models.Count -gt 0) {
-        Write-Host "Found models in ${ModelsDir}:" -ForegroundColor Yellow
-        for ($i = 0; $i -lt $models.Count; $i++) {
-            $sizeGiB = [Math]::Round($models[$i].Length / 1GB, 1)
-            Write-Host ("  [{0}] {1} ({2} GiB)" -f ($i + 1), $models[$i].Name, $sizeGiB)
-        }
-        Write-Host "  [M] Paste or drag-and-drop a model file from another folder"
-        Write-Host ""
-        if (-not $NonInteractive) {
-            $choice = Read-Host "Select model [1-$($models.Count)] or M"
-            if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $models.Count) {
-                $ModelPath = $models[[int]$choice - 1].FullName
+    $models = @(Get-ModelFiles)
+    while ([string]::IsNullOrWhiteSpace($ModelPath)) {
+        if ($models.Count -gt 0) {
+            Write-Host "Found models:" -ForegroundColor Yellow
+            for ($i = 0; $i -lt $models.Count; $i++) {
+                $sizeGiB = [Math]::Round($models[$i].Length / 1GB, 1)
+                Write-Host ("  [{0}] {1} ({2} GiB)" -f ($i + 1), $models[$i].Name, $sizeGiB)
             }
+            Write-Host "  [M] Paste or drag-and-drop a model file from another folder"
+            Write-Host "  [F] Scan another folder for *.basalt models"
+            Write-Host ""
+        } else {
+            Write-Host "No *.basalt models found in: $($script:ModelFolders -join '; ')" -ForegroundColor Yellow
+        }
+        if ($NonInteractive) { break }
+        $choice = Read-Host ("Select model [1-{0}], M or F" -f $models.Count)
+        if ($null -eq $choice) { $choice = "" }
+        $choice = $choice.Trim()
+        if ($choice -match '^\d+$' -and [int]$choice -ge 1 -and [int]$choice -le $models.Count) {
+            $ModelPath = $models[[int]$choice - 1].FullName
+        } elseif ($choice -match '^m$') {
+            $rawPath = Read-Host "Drag & drop or paste full path to model file"
+            $ModelPath = $rawPath.Trim('"').Trim("'").Trim()
+        } elseif ($choice -match '^f$') {
+            $folder = Read-Host "Folder to scan for *.basalt models"
+            if (Add-ModelFolder $folder) { $models = @(Get-ModelFiles) }
         }
     }
-
     if ([string]::IsNullOrWhiteSpace($ModelPath)) {
-        if ($NonInteractive) {
-            Write-Fail "No model selected. Pass -ModelPath or place .basalt files in $ModelsDir."
-            exit 1
-        }
-        $rawPath = Read-Host "Drag & drop or paste full path to model file"
-        $ModelPath = $rawPath.Trim('"').Trim("'").Trim()
+        Write-Fail "No model selected. Pass -ModelPath or place .basalt files in $ModelsDirDefault."
+        exit 1
     }
 }
 
@@ -397,7 +766,7 @@ $modelName = [System.IO.Path]::GetFileNameWithoutExtension($ModelPath)
 Write-Host "Selected model: $modelName" -ForegroundColor Green
 Write-Host ""
 
-# --- 5. Dynamic KV cache discovery ---
+# --- 7. Dynamic KV cache discovery ---
 Write-Host "Checking KV cache formats supported by this model..." -ForegroundColor Cyan
 $kvProbe = Get-KvOptionsDynamically -ExePath $BenchExe -Model $ModelPath
 $kvCandidates = @($kvProbe.Options)
@@ -455,39 +824,89 @@ if ([string]::IsNullOrWhiteSpace($Kv)) {
     exit 2
 }
 
-# --- 6. Standard benchmark settings ---
-$extraArgs = @(Split-EngineArgs -Text $EngineArgs)
-$benchArgs = @(
-    "--model", $ModelPath,
-    "-p", $Prompts,
-    "-t", $Tasks,
-    "-r", "$Reps",
-    "--seed", "$Seed",
-    "-o", "json"
-)
-if (-not $NoGpuPin -and -not [string]::IsNullOrWhiteSpace($gpuSelection)) {
-    $benchArgs += @("--gpu", $gpuSelection)
+# --- 8. Custom run settings (interactive Custom mode only) ---
+if ($modeName -eq "Custom" -and -not $NonInteractive) {
+    Write-Host ""
+    Write-Host "Custom run settings (press Enter to keep the value in brackets):" -ForegroundColor Yellow
+    $Prompts = Read-Answer "  Prompt depths in tokens, comma list, or 'none'" "$Prompts"
+    $Tasks = Read-Answer "  Reply tasks: conv,struct,prose,grammar, or 'none'" "$Tasks"
+    $Reps = [int](Read-Answer "  Passes" "$Reps")
+    $MaxContext = [int](Read-Answer "  Context window" "$MaxContext")
+    $Seed = [int](Read-Answer "  Sampling seed" "$Seed")
+    $Concurrency = [int](Read-Answer "  Concurrent requests (1 = serial)" "$Concurrency")
+    $specDefault = ""
+    if ($Spec -ge 0) { $specDefault = "$Spec" }
+    $specText = Read-Answer "  Speculation window (0 = drafting off, empty = engine default)" $specDefault
+    if ([string]::IsNullOrWhiteSpace($specText)) { $Spec = -1 } else { $Spec = [int]$specText }
+    $EngineArgs = Read-Answer "  Extra engine flags" "$EngineArgs"
 }
-$engineParts = @("--kv", $Kv, "--max-context", "$MaxContext")
-if ($extraArgs.Count -gt 0) { $engineParts += $extraArgs }
-$benchArgs += @("--") + $engineParts
 
-Write-Host "Standard benchmark settings:" -ForegroundColor Yellow
+# --- 9. Normalize and validate the workload ---
+if ($Reps -lt 1) { Write-Fail "Reps must be at least 1."; exit 2 }
+if ($MaxContext -lt 1) { Write-Fail "MaxContext must be at least 1."; exit 2 }
+if ($Seed -lt 1) { Write-Fail "Seed must be at least 1."; exit 2 }
+if ($Concurrency -lt 1) { Write-Fail "Concurrency must be at least 1."; exit 2 }
+if ($Spec -lt -1) { Write-Fail "Spec must be 0 or more (leave it out for the engine default)."; exit 2 }
+
+$promptList = @(Resolve-PromptList -Text $Prompts)
+$taskList = @(Resolve-TaskList -Text $Tasks)
+if ($promptList.Count -eq 0 -and $taskList.Count -eq 0) {
+    Write-Fail "Nothing to run: give at least one prompt depth or one task."
+    exit 2
+}
+foreach ($d in $promptList) {
+    if ([long]$d -gt $MaxContext) {
+        Write-Fail "Prompt depth $d is larger than the context window $MaxContext."
+        exit 2
+    }
+}
+
+# --- 10. Build the basalt-bench command ---
+$benchCmdArgs = @("--model", $ModelPath)
+if ($promptList.Count -gt 0) { $benchCmdArgs += @("-p", ($promptList -join ",")) }
+if ($taskList.Count -gt 0) { $benchCmdArgs += @("-t", ($taskList -join ",")) }
+$benchCmdArgs += @("-r", "$Reps", "--seed", "$Seed", "-o", "json")
+if ($Concurrency -gt 1) { $benchCmdArgs += @("--concurrency", "$Concurrency") }
+if ($Spec -ge 0) { $benchCmdArgs += @("--spec", "$Spec") }
+if (-not $NoGpuPin -and -not [string]::IsNullOrWhiteSpace($gpuSelection)) {
+    $benchCmdArgs += @("--gpu", $gpuSelection)
+}
+$benchExtra = @(Split-EngineArgs -Text $BenchArgs)
+if ($benchExtra.Count -gt 0) { $benchCmdArgs += $benchExtra }
+$engineParts = @("--kv", $Kv, "--max-context", "$MaxContext")
+$extraArgs = @(Split-EngineArgs -Text $EngineArgs)
+if ($extraArgs.Count -gt 0) { $engineParts += $extraArgs }
+$benchCmdArgs += @("--") + $engineParts
+
+$promptText = if ($promptList.Count -gt 0) { $promptList -join ", " } else { "none" }
+$taskText = if ($taskList.Count -gt 0) { $taskList -join ", " } else { "none" }
+
+Write-Host "Run settings:" -ForegroundColor Yellow
+Write-Host "  Mode        : $modeName"
 Write-Host "  KV format   : $Kv"
 Write-Host "  Context     : $MaxContext"
-Write-Host "  Prompts     : $Prompts"
-Write-Host "  Tasks       : $Tasks"
-Write-Host "  Passes      : $Reps (first 8K pass reported separately as cold)"
+Write-Host "  Prompts     : $promptText tokens"
+Write-Host "  Tasks       : $taskText"
+Write-Host "  Passes      : $Reps"
 Write-Host "  Seed        : $Seed"
+if ($Concurrency -gt 1) { Write-Host "  Concurrency : $Concurrency" }
+if ($Spec -ge 0) { Write-Host "  Spec window : $Spec" }
+if (-not [string]::IsNullOrWhiteSpace($EngineArgs)) { Write-Host "  Engine flags: $EngineArgs" }
+if (-not [string]::IsNullOrWhiteSpace($BenchArgs)) { Write-Host "  Bench flags : $BenchArgs" }
 
 if ($ShowCommand) {
-    $quoted = @()
-    foreach ($a in $benchArgs) {
-        if ($a -match '\s') { $quoted += '"' + ($a -replace '"', '\"') + '"' } else { $quoted += $a }
-    }
     Write-Host ""
-    Write-Host ("Command: `"$BenchExe`" " + ($quoted -join " "))
+    Write-Host ("Command: `"$BenchExe`" " + (ConvertTo-ArgString -ArgList $benchCmdArgs))
     exit 0
+}
+
+$DefaultOutDir = Join-Path $RootDir "benchmarks"
+$OutDirPath = if ([string]::IsNullOrWhiteSpace($OutDir)) {
+    $DefaultOutDir
+} elseif ([System.IO.Path]::IsPathRooted($OutDir)) {
+    $OutDir
+} else {
+    Join-Path $RootDir $OutDir
 }
 
 New-Item -ItemType Directory -Path $OutDirPath -Force | Out-Null
@@ -498,44 +917,127 @@ $baseName = "${safeModel}_${safeKv}_${MaxContext}_${timestamp}"
 $jsonFile = Join-Path $OutDirPath "${baseName}.json"
 $mdFile = Join-Path $OutDirPath "${baseName}_github.md"
 $xFile = Join-Path $OutDirPath "${baseName}_x_post.txt"
+$logFile = Join-Path $OutDirPath "${baseName}_bench.log"
+
+# --- 11. Run with the live status line ---
+$planLabels = New-Object System.Collections.Generic.List[string]
+for ($r = 1; $r -le $Reps; $r++) {
+    foreach ($t in $taskList) {
+        if ($Reps -gt 1) { $planLabels.Add(("{0}  (pass {1}/{2})" -f $t, $r, $Reps)) } else { $planLabels.Add($t) }
+    }
+    foreach ($d in $promptList) {
+        if ($Reps -gt 1) { $planLabels.Add(("prefill {0}  (pass {1}/{2})" -f $d, $r, $Reps)) } else { $planLabels.Add(("prefill {0}" -f $d)) }
+    }
+}
+$script:BenchTotal = $planLabels.Count
+$script:BenchStep = 0
+$script:BenchReady = $false
+$script:BenchLoad = ""
+$script:BenchRaw = [bool]$VerboseLog
+$script:BenchReps = $Reps
 
 Write-Host ""
 Write-Host "Running benchmark..." -ForegroundColor Cyan
 
-$tmpOut = [System.IO.Path]::GetTempFileName()
-$tmpErr = [System.IO.Path]::GetTempFileName()
+$runStart = Get-Date
 $exitCode = 1
+$argString = ConvertTo-ArgString -ArgList $benchCmdArgs
 $jsonText = ""
-$errText = ""
+$logText = ""
+$proc = $null
+$logWriter = $null
+$runError = ""
 try {
-    & $BenchExe @benchArgs > $tmpOut 2> $tmpErr
-    $exitCode = $LASTEXITCODE
-    $jsonText = Read-TextFile $tmpOut
-    $errText = Read-TextFile $tmpErr
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $BenchExe
+    $psi.Arguments = $argString
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.WorkingDirectory = $RootDir
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    [void]$proc.Start()
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errStream = $proc.StandardError
+    $logWriter = New-Object System.IO.StreamWriter($logFile, $false, (New-Object System.Text.UTF8Encoding($false)))
+    $logWriter.AutoFlush = $true
+
+    $spins = @('|', '/', '-', '\')
+    $spinIdx = 0
+    $readTask = $errStream.ReadLineAsync()
+    $finished = $false
+    while (-not $finished) {
+        $gotLine = $false
+        try { $gotLine = $readTask.Wait(150) } catch { $gotLine = $true }
+        if ($gotLine) {
+            $line = $null
+            try { $line = $readTask.Result } catch { $line = $null }
+            if ($null -eq $line) {
+                $finished = $true
+            } else {
+                $logWriter.WriteLine($line)
+                Update-BenchState -Line $line
+                $readTask = $errStream.ReadLineAsync()
+            }
+        }
+        $spinIdx++
+        if ($script:TtyOut -and -not $VerboseLog) {
+            $elapsed = ((Get-Date) - $runStart).TotalSeconds
+            $tstr = "{0:d2}:{1:d2}" -f [int]($elapsed / 60), [int]($elapsed % 60)
+            $st = "Running"
+            if (-not $script:BenchReady) {
+                $st = "Loading model"
+                if ($script:BenchLoad) { $st = "$st  $($script:BenchLoad)" }
+            } elseif ($script:BenchTotal -gt 0 -and $script:BenchStep -lt $script:BenchTotal) {
+                $st = "Step {0}/{1}: {2}" -f ($script:BenchStep + 1), $script:BenchTotal, $planLabels[$script:BenchStep]
+            } elseif ($script:BenchTotal -gt 0) {
+                $st = "Finishing"
+            }
+            Show-StatusLine ("  {0}  {1}   elapsed {2}" -f $spins[$spinIdx % 4], $st, $tstr)
+        }
+    }
+    $proc.WaitForExit()
+    $exitCode = $proc.ExitCode
+    try { $jsonText = $outTask.Result } catch { $jsonText = "" }
 } catch {
-    $errText = $_.Exception.Message
+    $runError = $_.Exception.Message
 } finally {
-    Remove-Item -LiteralPath $tmpOut, $tmpErr -Force -ErrorAction SilentlyContinue
+    Clear-StatusLine
+    if ($logWriter) { try { $logWriter.Close() } catch { } }
+    if ($proc) { try { $proc.Dispose() } catch { } }
+}
+
+$logText = Read-TextFile $logFile
+$runSeconds = [int]((Get-Date) - $runStart).TotalSeconds
+
+if (-not [string]::IsNullOrEmpty($runError)) {
+    Write-Fail "Could not run basalt-bench: $runError"
+    exit 1
 }
 
 if ($exitCode -ne 0) {
-    Write-Fail "Benchmark failed (exit $exitCode)."
-    if (-not [string]::IsNullOrWhiteSpace($errText)) {
-        Write-Host "--- engine/bench error output ---" -ForegroundColor Yellow
-        Write-Host $errText
+    Write-Fail ("Benchmark failed (exit {0}) after {1:d2}:{2:d2}." -f $exitCode, [int]($runSeconds / 60), ($runSeconds % 60))
+    if (-not [string]::IsNullOrWhiteSpace($logText)) {
+        $logLines = @($logText -split "`r?`n" | Where-Object { $_.Trim() })
+        $tail = @($logLines | Select-Object -Last 25)
+        if ($tail.Count -gt 0) {
+            Write-Host "--- last log lines ($logFile) ---" -ForegroundColor Yellow
+            foreach ($l in $tail) { Write-Host $l }
+        }
     }
     exit $exitCode
 }
 
 if ([string]::IsNullOrWhiteSpace($jsonText) -or $jsonText.Length -lt 50) {
-    Write-Fail "Benchmark produced empty or invalid output."
-    if (-not [string]::IsNullOrWhiteSpace($errText)) { Write-Host $errText }
+    Write-Fail "Benchmark produced empty or invalid output. Log: $logFile"
     exit 1
 }
 
 Write-Utf8NoBom -Path $jsonFile -Text $jsonText
 
-# --- 7. Parse JSON and export reports ---
+# --- 12. Parse JSON and export reports ---
 try {
     $data = $jsonText | ConvertFrom-Json
 } catch {
@@ -663,15 +1165,39 @@ $xPostLines = @(
 )
 Write-Utf8NoBom -Path $xFile -Text (($xPostLines -join "`r`n") + "`r`n")
 
-Write-Host "=========================================================" -ForegroundColor Green
-Write-Host " Benchmark complete! Files saved in ${OutDirPath}:" -ForegroundColor Green
-Write-Host "  - Raw JSON      : $jsonFile"
-Write-Host "  - GitHub Table  : $mdFile"
-Write-Host "  - X Post Draft  : $xFile"
-Write-Host "=========================================================" -ForegroundColor Green
+# --- 13. Compact result summary ---
 Write-Host ""
-Write-Host "--- GitHub Markdown Preview ---" -ForegroundColor Cyan
-Get-Content -LiteralPath $mdFile -Raw | Write-Host
-Write-Host "--- X Post Preview ---" -ForegroundColor Cyan
-Get-Content -LiteralPath $xFile -Raw | Write-Host
+Write-Host "=========================================================" -ForegroundColor Green
+Write-Host (" Benchmark complete in {0:d2}:{1:d2}  ({2} {3})" -f [int]($runSeconds / 60), ($runSeconds % 60), $Reps, $passWord) -ForegroundColor Green
+Write-Host "=========================================================" -ForegroundColor Green
+Write-Host " Model  : $modelName  ($Kv KV, $MaxContext context)"
+Write-Host " Engine : $engineVer ($commit)  |  CUDA $cudaVer  |  Driver $driverVer"
+Write-Host " GPU    : $gpuName ($pwrLimit)"
+Write-Host ""
+Write-Host (" {0,-40} {1,10} {2,8} {3,6} {4,8} {5,8}" -f "Metric", "tok/s", "+/- SD", "Passes", "Accept%", "DraftLen")
+Write-Host (" {0,-40} {1,10} {2,8} {3,6} {4,8} {5,8}" -f ("-" * 40), ("-" * 10), ("-" * 8), ("-" * 6), ("-" * 8), ("-" * 8))
+foreach ($t in $testOrder) {
+    $s = $stats[$t]
+    Write-Host (" {0,-40} {1,10} {2,8} {3,6} {4,8} {5,8}" -f $s.Label, $s.Mean, $s.SD, $s.N, $s.Accept, $s.DraftLen)
+}
+foreach ($t in $testOrder) {
+    $s = $stats[$t]
+    if ($null -ne $s.ColdRun1) {
+        Write-Host (" note: the first pp8192 pass was the cold pass ($($s.ColdRun1) tok/s) and is not in the mean.") -ForegroundColor DarkGray
+    }
+}
+Write-Host ""
+Write-Host "Files saved in ${OutDirPath}:" -ForegroundColor Yellow
+Write-Host "  JSON    : $jsonFile"
+Write-Host "  Table   : $mdFile"
+Write-Host "  X post  : $xFile"
+Write-Host "  Log     : $logFile"
+Write-Host ""
+
+if ($ShowReport) {
+    Write-Host "--- GitHub Markdown ---" -ForegroundColor Cyan
+    Get-Content -LiteralPath $mdFile -Raw | Write-Host
+    Write-Host "--- X Post Draft ---" -ForegroundColor Cyan
+    Get-Content -LiteralPath $xFile -Raw | Write-Host
+}
 exit 0
