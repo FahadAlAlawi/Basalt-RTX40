@@ -9,5 +9,5 @@ if not exist "%~dp0Basalt-RTX40-offline-bench-v1.ps1" (
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0Basalt-RTX40-offline-bench-v1.ps1" %*
 set "RC=%errorlevel%"
 echo.
-if not defined BASALT_BENCH_NO_PAUSE pause
+if not "%RC%"=="0" if not defined BASALT_BENCH_NO_PAUSE pause
 exit /b %RC%

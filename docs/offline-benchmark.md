@@ -21,6 +21,8 @@ Double-click the `.bat` file, pick a mode from the menu, choose a model from `mo
 
 `-Preset Standard|Quick|DecodeOnly|PrefillOnly|Custom` skips the menu. With `-NonInteractive` and no preset the runner uses `Standard`.
 
+After every finished action (a benchmark run or the Hardware report) the runner asks `What next? [1] Run another test (back to the menu) [2] Exit`. The console stays open until you choose Exit, so one session can run several tests. The batch wrapper only waits for a key when the script stops with an error, so the error text can be read.
+
 ## Standard workload
 
 The defaults are fixed so different machines can be compared:
@@ -118,4 +120,15 @@ The timestamped names are based on the model, KV format, and context:
 - `<model>_<kv>_<context>_<timestamp>_x_post.txt` - plain-text summary for sharing.
 - `<model>_<kv>_<context>_<timestamp>_bench.log` - the full bench and engine log of the run.
 
-The console shows a compact summary table (mean, SD, passes, draft acceptance, draft length) and the file paths; `-ShowReport` prints the Markdown table and X post draft as well. If a run fails, the script stops, prints the last log lines and points to the log file instead of writing a partial report.
+The console shows a compact summary table (mean, SD, passes, draft acceptance, draft length) and the file paths; `-ShowReport` prints the Markdown table and X post draft as well. If a run fails, the runner prints the last log lines and points to the log file instead of writing a partial report, then asks what next like a finished run.
+
+## Linux
+
+`Run-Basalt-RTX40-Bench.bat` and the PowerShell script are Windows-only; the Linux archives do not carry them. The benchmark program itself, `bin/basalt-bench`, is in every archive and takes the same options directly, for example:
+
+```sh
+bin/basalt-bench --model PACK.basalt -p 8192,16384,32768 -t conv,struct,prose \
+  -r 3 --seed 1 -o json -- --kv int8 --max-context 262144
+```
+
+`bin/basalt-bench --help` lists every option; the [diagnostics](configuration/diagnostics.md) page describes them.
