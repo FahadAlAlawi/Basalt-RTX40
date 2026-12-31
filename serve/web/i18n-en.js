@@ -358,6 +358,7 @@ window.BASALT_LOCALES.en = {
   "topbar.language": "Language",
   "topbar.buddy": "Show Salty",
   "topbar.sleepModel": "Sleep",
+  "topbar.sleepUnsupported": "Sleeping is not supported on this system; unload the model to free its VRAM",
   "topbar.wakeModel": "Wake up",
   "ui.goingToSleep": "Going to sleep…",
   "ui.sleepFailed": "Sleep failed",

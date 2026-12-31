@@ -181,7 +181,8 @@ const BTBar = (function () {
     // a model parked in RAM wakes through a load, which swaps it in beside the others
     const sleep = adapter ? null
       : asleep ? { act: "rwake", on: true, off: held || busy, title: why || (pend === "v1/load" || pend === "wake" ? ACT().wake[0] : t("topbar.wakeModel")) }
-      : { act: "rsleep", on: false, off: held || !loaded || busy, title: loaded ? why || word("sleep", t("topbar.sleepModel")) : t("topbar.sleepModel") };
+      : { act: "rsleep", on: false, off: held || !loaded || busy || m.can_sleep === false,
+          title: m.can_sleep === false ? t("topbar.sleepUnsupported") : loaded ? why || word("sleep", t("topbar.sleepModel")) : t("topbar.sleepModel") };
     return { power, sleep };
   }
 

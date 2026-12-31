@@ -358,6 +358,7 @@ window.BASALT_LOCALES.hu = {
   "topbar.language": "Nyelv",
   "topbar.buddy": "Salty megjelenítése",
   "topbar.sleepModel": "Alvás",
+  "topbar.sleepUnsupported": "Az elaltatás nem támogatott ezen a rendszeren; a VRAM felszabadításához töltsd ki a modellt",
   "topbar.wakeModel": "Ébresztés",
   "ui.goingToSleep": "Elalszik…",
   "ui.sleepFailed": "Az elaltatás sikertelen",

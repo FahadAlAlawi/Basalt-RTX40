@@ -358,6 +358,7 @@ window.BASALT_LOCALES.es = {
   "topbar.language": "Idioma",
   "topbar.buddy": "Mostrar a Salty",
   "topbar.sleepModel": "Dormir",
+  "topbar.sleepUnsupported": "Dormir no es compatible con este sistema; descarga el modelo para liberar la VRAM",
   "topbar.wakeModel": "Despertar",
   "ui.goingToSleep": "Durmiendo…",
   "ui.sleepFailed": "No se pudo dormir",

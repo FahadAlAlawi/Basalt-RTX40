@@ -358,6 +358,7 @@ window.BASALT_LOCALES.zh = {
   "topbar.language": "语言",
   "topbar.buddy": "显示 Salty",
   "topbar.sleepModel": "休眠",
+  "topbar.sleepUnsupported": "此系统不支持休眠；请卸载模型以释放显存",
   "topbar.wakeModel": "唤醒",
   "ui.goingToSleep": "正在休眠…",
   "ui.sleepFailed": "休眠失败",
