@@ -7,6 +7,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/verify_aux_streams.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
@@ -614,18 +615,20 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                 basalt::kernels::mid_chain_ready((int) g.n_embd, wqkv->native_type, wg->native_type, wout->native_type);
         }
     }
-    if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
-        cudaStreamCreateWithFlags(&lz_s_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreateWithFlags(&lz_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&lz_join_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "verify: lazy commit stream create failed";
+    if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_)) {
+        err = "verify: commit control init failed";
         return false;
     }
-    if (!lazy_dev && (cudaStreamCreateWithFlags(&l2a_s_, cudaStreamNonBlocking) != cudaSuccess ||
-                      cudaEventCreateWithFlags(&l2a_fork_, cudaEventDisableTiming) != cudaSuccess ||
-                      cudaEventCreateWithFlags(&l2a_join_, cudaEventDisableTiming) != cudaSuccess)) {
-        err = "verify: L2 read-ahead stream create failed";
-        return false;
+    // Exactly one auxiliary pair: the lazy commit streams on a device that can overlap it, else the L2 read-ahead's.
+    {
+        basalt::models::qwen4exp::VerifyAuxStreams aux;
+        if (!basalt::models::qwen4exp::create_verify_aux_streams(lazy_dev, aux, err)) return false;
+        lz_s_ = aux.lazy;
+        lz_fork_ = aux.lazy_fork;
+        lz_join_ = aux.lazy_join;
+        l2a_s_ = aux.ahead;
+        l2a_fork_ = aux.ahead_fork;
+        l2a_join_ = aux.ahead_join;
     }
     *(volatile uint32_t*) h_pend_ = 0;
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
