@@ -131,10 +131,6 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, gx,
                                   v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
         }
-        stamp(l, 20);
-        stamp(l, 21);
-        stamp(l, 22);
-    } else if (v_.ar_on()) {
         stamp(l, 19);
     } else if (v_.ar_on()) {
         if (tty != 0) {
