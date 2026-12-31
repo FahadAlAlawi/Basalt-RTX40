@@ -737,6 +737,9 @@ void dense_relu2_mxfp8(const void* w, int64_t rows, int64_t cols, const void* ac
 }
 
 bool dense_swiglu_fits(int64_t cols, const void* w_gate_up, int64_t n_ff, const void* out_mxfp8) {
+#if BASALT_CUDA_CC < 100
+    return false;   // the fused epilogue is the sm_100+ kernel; below it the MLP runs the two products + quantize
+#endif
     return cols > 0 && cols % 512 == 0 && n_ff > 0 && n_ff % 128 == 0 && ((uintptr_t) w_gate_up & 15) == 0 &&
            ((uintptr_t) out_mxfp8 & 15) == 0;
 }

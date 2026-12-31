@@ -1,16 +1,9 @@
-// tests/kernels/mx8_dense_test.cpp - prefill::mxfp8::dense (TMA 192-token 12-warp MXFP8 dense GEMM)
-// against moe_mxfp8::run n = 1 on representative dense shapes (including multi-output, fused relu2, and paired):
-//   - dense_fits contract including K=768 refusal for (3072, 768) and all fitting shapes accepted;
-//   - bitwise equality (FP32 and host-RNE BF16, wide 16B & pairwise N+2 pitches) at M = 1857, 2048, 14856, 16384
-//     and ragged M = 1, 13;
-//   - row invariance (M=1857 and shifted slice starting at token 100 vs M=16384);
-//   - NaN/inf activation isolation (bitwise equal vs moe_mxfp8 n=1, clean rows untouched);
-//   - sampled rows vs FP64 CPU reference on the quantized MXFP8 planes;
-//   - fused dense_relu2_mxfp8 and 3D+2D TMA dense_paired parity against moe_mxfp8::run (and unpaired dense when K%512==0);
-//   - fused dense_swiglu_mxfp8 against moe_mxfp8::run (swiglu, dst_f16) + quantize_f16: its contract, byte equality of
-//     the codes and scales at ragged M, the FP64 reference, and a token's rows unchanged by the token count and place;
-//   - compact microbench timing comparison printed directly (full sweep with --bench).
-// Exit 77 without a GPU. Below sm_100 the products run on the int8 tensor cores (mx8_dense_ada.cuh), and only the paired layout is refused.
+// tests/kernels/mx8_dense_test.cpp - prefill::mxfp8::dense (TMA 192-token 12-warp MXFP8 dense GEMM) against moe_mxfp8::run
+// n = 1: dense_fits, bitwise equality (FP32 / host-RNE BF16, 16B & pairwise N+2 pitches) at M = 1857, 2048, 14856, 16384,
+// ragged 1/13, row invariance, NaN/inf isolation, sampled rows vs an FP64 CPU reference; fused dense_relu2_mxfp8, 3D+2D
+// TMA dense_paired, fused dense_swiglu_mxfp8 (contract, codes/scales at ragged M, FP64 ref, row count/place invariance);
+// microbench timing. Exit 77 without a GPU. Below sm_100 the products use the int8 tensor cores (mx8_dense_ada.cuh),
+// and the paired layout and the fused SwiGLU are refused (the MLP runs two products + quantize there).
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include <cuda_fp16.h>
@@ -624,7 +617,7 @@ std::vector<uint8_t> pack_pairs_host(const std::vector<uint8_t>& src, int64_t ro
     return dst;
 }
 
-int run_paired_tests(bool bench_full) {
+[[maybe_unused]] int run_paired_tests(bool bench_full) {
     int fails = 0;
     std::mt19937 rng(0x50a12u);
     struct PShape {
@@ -835,7 +828,7 @@ bool swiglu_fp64(const SwShape& s, const std::vector<uint8_t>& hw, const void* d
     return over == 0;
 }
 
-int run_swiglu_tests(bool bench_full) {
+[[maybe_unused]] int run_swiglu_tests(bool bench_full) {
     int fails = 0;
     alignas(16) static uint8_t w16[16], o16[16];
     struct FitCase {
@@ -978,11 +971,13 @@ int main(int argc, char** argv) {
 #if BASALT_CUDA_CC < 100
     {
         mx::DenseOut o;
+        alignas(16) static uint8_t w16[16], o16[16];
         o.w = reinterpret_cast<decltype(o.w)>((uintptr_t) 4096);
         o.dst = reinterpret_cast<decltype(o.dst)>((uintptr_t) 4096);
         o.rows = o.ld_dst = 3072;
-        if (mx::dense_paired_shape_fits(3072, 3072, o.w) || mx::dense_paired_fits(3072, o)) {
-            std::printf("FAIL: the paired layout is accepted below sm_100\n");
+        if (mx::dense_paired_shape_fits(3072, 3072, o.w) || mx::dense_paired_fits(3072, o) ||
+            mx::dense_swiglu_fits(6656, w16, 19968, o16)) {
+            std::printf("FAIL: the paired layout or the fused SwiGLU is accepted below sm_100\n");
             return 1;
         }
     }
@@ -993,8 +988,13 @@ int main(int argc, char** argv) {
         return 77;
     }
     const bool bench_full = argc > 1 && std::string(argv[1]) == "--bench";
+#if BASALT_CUDA_CC < 100   // paired and fused SwiGLU refused below sm_100 (checked above): only dense() and relu2 run here
+    std::printf("skip: paired layout and fused dense_swiglu need sm_100+ (the MLP runs two products + quantize there)\n");
+    const int fails = run(bench_full) + run_relu2_tests(bench_full);
+#else
     const int fails =
         run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full) + run_swiglu_tests(bench_full);
+#endif
     if (!bench_full) std::printf("mx8_dense_test: %s\n", fails == 0 ? "all bitwise equal" : "FAILED");
     return fails == 0 ? 0 : 1;
 }
