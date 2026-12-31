@@ -1,6 +1,8 @@
-// tests/models/qwen4exp/verify_aux_streams_test.cu - the verify windows' auxiliary stream sets:
-// create_verify_aux_streams builds the lazy commit pair on a lazy-capable device and the L2 read-ahead pair on an older
-// one, never both (lazy_on() keys off the lazy stream). Exit 77 without a GPU.
+// tests/models/qwen4exp/verify_aux_streams_test.cu - the verify windows' auxiliary stream sets and the L2 evict-first
+// policy: create_verify_aux_streams builds the lazy commit pair on a lazy-capable device and the L2 read-ahead pair on
+// an older one, never both (lazy_on() keys off the lazy stream); ptx::evict_first_policy() returns a real policy handle
+// on sm_80+. Exit 77 without a GPU.
+#include "basalt/kernels/ptx_async.cuh"
 #include "basalt/models/qwen4exp/decode/verify_aux_streams.hpp"
 
 #include <cuda_runtime.h>
@@ -59,12 +61,42 @@ bool test_stream_sets() {
     return true;
 }
 
+__global__ void read_policy_kernel(uint64_t* out) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *out = basalt::kernels::ptx::evict_first_policy();
+}
+
+bool test_evict_first_policy(int major) {
+    uint64_t* d_pol = nullptr;
+    if (cudaMalloc(&d_pol, sizeof(uint64_t)) != cudaSuccess) {
+        std::printf("FAIL policy: cudaMalloc\n");
+        return false;
+    }
+    read_policy_kernel<<<1, 1>>>(d_pol);
+    uint64_t h_pol = 0;
+    const cudaError_t sync = cudaDeviceSynchronize();
+    const cudaError_t copy = sync == cudaSuccess ? cudaMemcpy(&h_pol, d_pol, sizeof(uint64_t), cudaMemcpyDeviceToHost)
+                                                  : sync;
+    cudaFree(d_pol);
+    if (sync != cudaSuccess || copy != cudaSuccess) {
+        std::printf("FAIL policy: kernel %s / %s\n", cudaGetErrorString(sync), cudaGetErrorString(copy));
+        return false;
+    }
+    if (major >= 8 && h_pol == 0ull) {
+        std::printf("FAIL policy: evict_first_policy() is 0 on compute capability %d.x\n", major);
+        return false;
+    }
+    std::printf("evict_first_policy on CC %d.x: 0x%llx\n", major, (unsigned long long) h_pol);
+    return true;
+}
+
 }  // namespace
 
 int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) return 77;
-    if (!test_stream_sets()) return 1;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) return 77;
+    if (!test_stream_sets() || !test_evict_first_policy(major)) return 1;
     std::printf("verify_aux_streams_test: PASS\n");
     return 0;
 }
