@@ -89,6 +89,12 @@
 .PARAMETER ShowReport
     Print the generated Markdown table and X post draft when the run finishes.
 
+.PARAMETER NoSave
+    Never write the result files (JSON, Markdown table, X post draft, bench log);
+    the run only shows the console summary. Without it, an interactive run asks
+    whether to save the files after the summary and nothing is written when the
+    answer is no.
+
 .PARAMETER ListModels
     List models found in every model folder and exit.
 
@@ -141,6 +147,7 @@ param(
     [switch]$Hardware,
     [switch]$VerboseLog,
     [switch]$ShowReport,
+    [switch]$NoSave,
     [switch]$NoGpuPin,
     [switch]$ListModels,
     [switch]$ListKv,
@@ -962,7 +969,6 @@ while ($true) {
         Join-Path $RootDir $OutDir
     }
 
-    New-Item -ItemType Directory -Path $OutDirPath -Force | Out-Null
     $timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $safeModel = ConvertTo-SafeFileName $modelName
     $safeKv = ConvertTo-SafeFileName $Kv
@@ -971,6 +977,7 @@ while ($true) {
     $mdFile = Join-Path $OutDirPath "${baseName}_github.md"
     $xFile = Join-Path $OutDirPath "${baseName}_x_post.txt"
     $logFile = Join-Path $OutDirPath "${baseName}_bench.log"
+    $logTempFile = Join-Path ([System.IO.Path]::GetTempPath()) "${baseName}_bench.log"
 
     # --- 11. Run with the live status line ---
     $planLabels = New-Object System.Collections.Generic.List[string]
@@ -1014,7 +1021,7 @@ while ($true) {
         [void]$proc.Start()
         $outTask = $proc.StandardOutput.ReadToEndAsync()
         $errStream = $proc.StandardError
-        $logWriter = New-Object System.IO.StreamWriter($logFile, $false, (New-Object System.Text.UTF8Encoding($false)))
+        $logWriter = New-Object System.IO.StreamWriter($logTempFile, $false, (New-Object System.Text.UTF8Encoding($false)))
         $logWriter.AutoFlush = $true
 
         $spins = @('|', '/', '-', '\')
@@ -1062,7 +1069,7 @@ while ($true) {
         if ($proc) { try { $proc.Dispose() } catch { } }
     }
 
-    $logText = Read-TextFile $logFile
+    $logText = Read-TextFile $logTempFile
     $runSeconds = [int]((Get-Date) - $runStart).TotalSeconds
 
     if (-not [string]::IsNullOrEmpty($runError)) {
@@ -1077,7 +1084,7 @@ while ($true) {
             $logLines = @($logText -split "`r?`n" | Where-Object { $_.Trim() })
             $tail = @($logLines | Select-Object -Last 25)
             if ($tail.Count -gt 0) {
-                Write-Host "--- last log lines ($logFile) ---" -ForegroundColor Yellow
+                Write-Host "--- last log lines ($logTempFile) ---" -ForegroundColor Yellow
                 foreach ($l in $tail) { Write-Host $l }
             }
         }
@@ -1086,12 +1093,10 @@ while ($true) {
     }
 
     if ([string]::IsNullOrWhiteSpace($jsonText) -or $jsonText.Length -lt 50) {
-        Write-Fail "Benchmark produced empty or invalid output. Log: $logFile"
+        Write-Fail "Benchmark produced empty or invalid output. Log: $logTempFile"
         if (Read-WhatNext) { $Preset = ""; continue }
         exit 1
     }
-
-    Write-Utf8NoBom -Path $jsonFile -Text $jsonText
 
     # --- 12. Parse JSON and export reports ---
     try {
@@ -1190,36 +1195,40 @@ while ($true) {
         }
         $mdLines += "| $($s.Label) | $($s.Mean) | $($s.SD) | $($s.N) | $($s.Accept) | $($s.DraftLen) | $note |"
     }
-    Write-Utf8NoBom -Path $mdFile -Text (($mdLines -join "`r`n") + "`r`n")
+    $mdText = ($mdLines -join "`r`n") + "`r`n"
 
-    $getMean = {
-        param([string]$Name)
-        if ($stats.ContainsKey($Name)) { return "$($stats[$Name].Mean) tok/s" }
-        return "N/A"
+    # the X post lists only the tests this run measured
+    $xLines = New-Object System.Collections.Generic.List[string]
+    $xLines.Add("Local benchmark on $gpuName ($pwrLimit): $modelName ($Kv KV, $MaxContext ctx)")
+    $xLines.Add("Engine: $engineVer ($commit) | CUDA $cudaVer")
+    $ppTests = @($testOrder | Where-Object { $_ -match '^pp\d+$' })
+    if ($ppTests.Count -gt 0) {
+        $xLines.Add("")
+        $xLines.Add("Reading speed (warm):")
+        foreach ($t in $ppTests) {
+            $depth = [int]($t -replace '^pp', '')
+            $ppName = "pp$depth"
+            if ($depth -ge 1024 -and ($depth % 1024) -eq 0) { $ppName = "{0}K prompt" -f ($depth / 1024) }
+            $xLines.Add("- ${ppName}: $($stats[$t].Mean) tok/s")
+        }
     }
-    $pp8  = & $getMean "pp8192"
-    $pp16 = & $getMean "pp16384"
-    $pp32 = & $getMean "pp32768"
-    $tgc  = & $getMean "tg conv"
-    $tgs  = & $getMean "tg struct"
-    $tgp  = & $getMean "tg prose"
-
-    $xPostLines = @(
-        "Local benchmark on $gpuName ($pwrLimit): $modelName ($Kv KV, $MaxContext ctx)",
-        "Engine: $engineVer ($commit) | CUDA $cudaVer",
-        "",
-        "Reading speed (warm):",
-        "- 8K prompt: $pp8",
-        "- 16K prompt: $pp16",
-        "- 32K prompt: $pp32",
-        "",
-        "Writing speed:",
-        "- Chat: $tgc",
-        "- Structured/JSON: $tgs",
-        "- Long-form prose: $tgp",
-        ""
-    )
-    Write-Utf8NoBom -Path $xFile -Text (($xPostLines -join "`r`n") + "`r`n")
+    $decodeTests = @($testOrder | Where-Object { $_ -like 'tg *' })
+    if ($decodeTests.Count -gt 0) {
+        $xLines.Add("")
+        $xLines.Add("Writing speed:")
+        foreach ($t in $decodeTests) {
+            switch ($t) {
+                "tg conv"    { $decodeName = "Chat" }
+                "tg struct"  { $decodeName = "Structured/JSON" }
+                "tg prose"   { $decodeName = "Long-form prose" }
+                "tg grammar" { $decodeName = "Grammar-constrained" }
+                default      { $decodeName = $t }
+            }
+            $xLines.Add("- ${decodeName}: $($stats[$t].Mean) tok/s")
+        }
+    }
+    $xLines.Add("")
+    $xText = ($xLines -join "`r`n") + "`r`n"
 
     # --- 13. Compact result summary ---
     Write-Host ""
@@ -1242,19 +1251,44 @@ while ($true) {
             Write-Host (" note: the first pp8192 pass was the cold pass ($($s.ColdRun1) tok/s) and is not in the mean.") -ForegroundColor DarkGray
         }
     }
-    Write-Host ""
-    Write-Host "Files saved in ${OutDirPath}:" -ForegroundColor Yellow
-    Write-Host "  JSON    : $jsonFile"
-    Write-Host "  Table   : $mdFile"
-    Write-Host "  X post  : $xFile"
-    Write-Host "  Log     : $logFile"
-    Write-Host ""
+    $saveFiles = $true
+    if ($NoSave) {
+        $saveFiles = $false
+    } elseif (-not $NonInteractive) {
+        $saveAnswer = Read-Answer ("Save the result files to $OutDirPath ? (Y/n)") "y"
+        if ($saveAnswer -match '^(n|no)$') { $saveFiles = $false }
+    }
+
+    if ($saveFiles) {
+        New-Item -ItemType Directory -Path $OutDirPath -Force | Out-Null
+        Write-Utf8NoBom -Path $jsonFile -Text $jsonText
+        Write-Utf8NoBom -Path $mdFile -Text $mdText
+        Write-Utf8NoBom -Path $xFile -Text $xText
+        if (Test-Path -LiteralPath $logTempFile) {
+            try {
+                Copy-Item -LiteralPath $logTempFile -Destination $logFile -Force
+                Remove-Item -LiteralPath $logTempFile -Force -ErrorAction SilentlyContinue
+            } catch { }
+        }
+        Write-Host ""
+        Write-Host "Files saved in ${OutDirPath}:" -ForegroundColor Yellow
+        Write-Host "  JSON    : $jsonFile"
+        Write-Host "  Table   : $mdFile"
+        Write-Host "  X post  : $xFile"
+        Write-Host "  Log     : $logFile"
+        Write-Host ""
+    } else {
+        Remove-Item -LiteralPath $logTempFile -Force -ErrorAction SilentlyContinue
+        Write-Host ""
+        Write-Host "Results not saved (nothing written to $OutDirPath)." -ForegroundColor DarkGray
+        Write-Host ""
+    }
 
     if ($ShowReport) {
         Write-Host "--- GitHub Markdown ---" -ForegroundColor Cyan
-        Get-Content -LiteralPath $mdFile -Raw | Write-Host
+        Write-Host $mdText
         Write-Host "--- X Post Draft ---" -ForegroundColor Cyan
-        Get-Content -LiteralPath $xFile -Raw | Write-Host
+        Write-Host $xText
     }
     if (Read-WhatNext) {
         $Preset = ""

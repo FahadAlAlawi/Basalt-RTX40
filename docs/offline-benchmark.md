@@ -71,6 +71,7 @@ While a run is going the console keeps one status line in place (spinner, the cu
 | `-Hardware` | Print the machine's CPU / RAM / PCIe report and exit. |
 | `-VerboseLog` | Stream every raw bench and engine log line (no live status line). |
 | `-ShowReport` | Print the generated Markdown table and X post draft when the run finishes. |
+| `-NoSave` | Never write the result files; only the console summary is shown. Without it an interactive run asks whether to save the files. |
 | `-ShowCommand` | Print the exact command and exit without running it. |
 | `-ListKv` | Show the model's accepted KV formats and exit. |
 | `-ListModels` | Show the local models and exit. |
@@ -117,10 +118,10 @@ The timestamped names are based on the model, KV format, and context:
 
 - `<model>_<kv>_<context>_<timestamp>.json` - raw `basalt-bench -o json` output.
 - `<model>_<kv>_<context>_<timestamp>_github.md` - Markdown table with mean, standard deviation, passes, draft acceptance, draft length, and the cold 8K note.
-- `<model>_<kv>_<context>_<timestamp>_x_post.txt` - plain-text summary for sharing.
+- `<model>_<kv>_<context>_<timestamp>_x_post.txt` - plain-text summary for sharing, listing only the tests this run measured.
 - `<model>_<kv>_<context>_<timestamp>_bench.log` - the full bench and engine log of the run.
 
-The console shows a compact summary table (mean, SD, passes, draft acceptance, draft length) and the file paths; `-ShowReport` prints the Markdown table and X post draft as well. If a run fails, the runner prints the last log lines and points to the log file instead of writing a partial report, then asks what next like a finished run.
+The console shows a compact summary table (mean, SD, passes, draft acceptance, draft length). After the summary an interactive run asks whether to save the four files to `benchmarks\` (default yes); answering `n` leaves the folder untouched. `-NoSave` skips the question and never writes files, and `-NonInteractive` saves without asking. During the run the bench log goes to a temporary file and is only moved into the folder when the results are saved. `-ShowReport` prints the Markdown table and X post draft as well. If a run fails, the runner prints the last log lines and points to the log file instead of writing a partial report, then asks what next like a finished run.
 
 ## Linux
 
