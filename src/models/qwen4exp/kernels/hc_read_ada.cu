@@ -631,7 +631,10 @@ int hc_read_ada_occupancy(int n_tok, int* smem_bytes) {
 
 bool hc_read_ada_supported(const FusedGrArgs* a, int n_tok) {
     const AdaDev& d = ada_dev();
-    if (!g_on || !d.ok || a == nullptr || n_tok < 1 || n_tok > MT || grid_of(d) < kClasses) return false;
+    const int g = grid_of(d);
+    // A cooperative grid must fit the device: one CTA per SM, so a grid above d.ctas can never launch (the test hook
+    // hc_read_ada_test_grid may ask for one; refuse it here instead of leaving it to the launch error path).
+    if (!g_on || !d.ok || a == nullptr || n_tok < 1 || n_tok > MT || g < kClasses || g > d.ctas) return false;
     Hc8View vd, vu, vi;
     const bool inj = a[0].w_inject != nullptr;
     if (!hc8_view(a[0].w_down, vd) || !hc8_view(a[0].w_up, vu) || (inj && !hc8_view(a[0].w_inject, vi))) return false;
