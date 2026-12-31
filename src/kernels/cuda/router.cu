@@ -707,7 +707,17 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
         basalt::throw_invalid("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
-    if (a.prior > 0.0f && a.held.n > 0)
+    // A rounded score + bias tie can change the last expert. Only the
+    // comparison key (including a resident prior) needs the extra bits.
+    if (a.n_expert == 384 && a.gate == RouterGate::SqrtSoftplus) {
+        const bool held = a.prior > 0.f && a.held.n > 0;
+        if (held)
+            launch_pdl(router_select_kernel<true, false, double>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias,
+                       a.n_expert, a.k, a.weight_scale, (int) a.gate, ids, weights, a.held, a.prior);
+        else
+            launch_pdl(router_select_kernel<false, false, double>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias,
+                       a.n_expert, a.k, a.weight_scale, (int) a.gate, ids, weights, a.held, 0.f);
+    } else if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                    (int) a.gate, ids, weights, a.held, a.prior);
     else if (a.n_expert == 512 && a.k == 10 && a.gate == RouterGate::Sigmoid)
