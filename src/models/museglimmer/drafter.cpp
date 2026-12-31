@@ -197,7 +197,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         // a likely path is worth), its nodes marked as a tree's by the chance 2: the window takes them all, and its verify
         // reports the kept path's length, as deep as the tree goes
         const bk::DraftTree& tr = *ds.tree_h;
-        n = std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1;
+        n = std::max(0, std::min({tr.n_nodes, max_n + 1, ds.pending + 1}) - 1);   // a count: an empty tree offers none
         // The last row of an 8-row native window is accepted on about one sampled window in ten, while a
         // structured tree keeps its path chance above 0.25. Drop that tail draft only when the selector's
         // path chance is below 0.15: the wider window stays for confident structured trees, and sampled

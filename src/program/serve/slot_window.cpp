@@ -129,7 +129,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         }
     }
     int T = w.T;
-    std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
+    std::copy(sl.dprob, sl.dprob + std::max(0, std::min(T - 1, sl.n_dr)), w.chance);   // a count is never negative
     w.win.assign((size_t) std::max(T, most), 0);
     w.win[0] = sl.x;
     std::copy_n(w.from_sfx ? sl.sbuf.data() : sl.dr, T - 1, w.win.begin() + 1);
@@ -489,6 +489,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             emit_err("%s", r.message.c_str());
             return false;
         }
+        if (sl.n_dr < 0) sl.n_dr = 0;   // a model's draft count is a length: a negative one leaves no drafts behind
         sl.n_dr_neural = sl.n_dr;
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)

@@ -238,7 +238,9 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     for (const Block& b : act) {
         DraftState& ds = *ss[b.slot]->ds_;
         ds.pending = b.drafts;
-        ds.tree_ready = tree;
+        // The block passes above set tree_ready per request (a solo tree offers its tree; a sampled or grammar request
+        // offers the selector path and never writes ds.tree). Only a lone session's draft_solo built a tree here.
+        if (solo) ds.tree_ready = tree;
     }
     return {};
 }

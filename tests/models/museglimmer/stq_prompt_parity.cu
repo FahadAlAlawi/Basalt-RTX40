@@ -238,10 +238,13 @@ void test_row_and_chunk_invariance(const sk::StqPromptScratch& sc, cudaStream_t 
     }
 }
 
-void test_short_reads_match_strip_reads(const sk::StqPromptScratch& sc, cudaStream_t st) {
+void test_short_reads_match_strip_reads(const sk::StqPromptScratch& sc, cudaStream_t st, int major) {
     sk::stq_set_prompt_mode(sk::StqPromptMode::Mxfp8All);
     constexpr int rows = 256, K = 256, kShortReadTokens = 17;
     constexpr uint64_t kFrozenHash = 0x6c2976898c727ff4ull;
+    // Below sm_90 this build's STQ prompt kernel is the fork's own (no TMA), so its bits differ from the sm_100+ kernel
+    // the upstream hash was recorded on while the parity and invariance checks above stay green; measured twice on Ada.
+    const uint64_t frozen_ada = 0xe969f9f88ed53656ull;
     std::mt19937 rng(8800);
     std::vector<float> x((size_t) kStripReadTokens * K);
     for (float& v : x) v = portable_random(rng, -1024, 1024, 512);
@@ -271,7 +274,8 @@ void test_short_reads_match_strip_reads(const sk::StqPromptScratch& sc, cudaStre
         basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(short_reads.data()), short_reads.size() * sizeof(float));
     char hex[17];
     std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) hash);
-    check(hash == kFrozenHash, std::string("[mxfp8] short reads match the frozen hash (") + hex + ")");
+    check(hash == (major >= 9 ? kFrozenHash : frozen_ada),
+          std::string("[mxfp8] short reads match the frozen hash (") + hex + ")");
     cudaFree(d_x);
     cudaFree(d_y);
 }
@@ -688,7 +692,7 @@ int main(int argc, char** argv) {
         test_row_and_chunk_invariance(wide, st, sk::StqPromptMode::Mxfp8All, "mxfp8, spare strips", 0.06);
         cudaFree(spare);
     }
-    test_short_reads_match_strip_reads(sc, st);
+    test_short_reads_match_strip_reads(sc, st, prop.major);
     test_short_norm_mlp_matches_strip_read(sc, st);
     test_prompt_mlp(sc, st, sk::StqPromptMode::Fp16, "fp16", 1.5e-3);
     if (has_mxfp8) {
