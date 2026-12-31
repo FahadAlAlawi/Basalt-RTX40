@@ -617,7 +617,7 @@ std::vector<uint8_t> pack_pairs_host(const std::vector<uint8_t>& src, int64_t ro
     return dst;
 }
 
-int run_paired_tests(bool bench_full) {
+[[maybe_unused]] int run_paired_tests(bool bench_full) {
     int fails = 0;
     std::mt19937 rng(0x50a12u);
     struct PShape {
@@ -828,7 +828,7 @@ bool swiglu_fp64(const SwShape& s, const std::vector<uint8_t>& hw, const void* d
     return over == 0;
 }
 
-int run_swiglu_tests(bool bench_full) {
+[[maybe_unused]] int run_swiglu_tests(bool bench_full) {
     int fails = 0;
     alignas(16) static uint8_t w16[16], o16[16];
     struct FitCase {
