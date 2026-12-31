@@ -93,9 +93,19 @@ vm.runInNewContext(page() + `
   globalThis.loadedState = {
     logCount, warnCount, classes: $("#log").children.map(c => c.className),
     tickerLvl: $("#ticker").dataset.lvl,
-  };`, ctx);
+  };
+  // warnings that scroll out of the 400-line panel stop being counted, so the Warnings filter and the badge agree
+  append(Array.from({ length: 400 }, (_, i) => ({ id: 10 + i, t: 10 + i, src: "srv", lvl: "info", msg: "line " + i })));
+  globalThis.trimmedState = {
+    logCount, warnCount, lineCount: $("#log").children.length,
+    warnShown: $("#log").children.filter(c => c.className === "warn" || c.className === "err").length,
+  };
+  append([{ id: 500, t: 500, src: "eng", lvl: "warn", msg: "again" }]);
+  globalThis.afterNewWarn = { logCount, warnCount, lastWarn: $("#log").children[$("#log").children.length - 1].className };`, ctx);
 assert.deepEqual(JSON.parse(JSON.stringify(ctx.emptyState)), { logCount: 0, warnCount: 0, placeholder: ["No log lines yet."] });
 assert.deepEqual(JSON.parse(JSON.stringify(ctx.loadedState)), { logCount: 3, warnCount: 2, classes: ["", "warn", "err"], tickerLvl: "err" });
+assert.deepEqual(JSON.parse(JSON.stringify(ctx.trimmedState)), { logCount: 400, warnCount: 0, lineCount: 400, warnShown: 0 });
+assert.deepEqual(JSON.parse(JSON.stringify(ctx.afterNewWarn)), { logCount: 400, warnCount: 1, lastWarn: "warn" });
 
 // Verify app.js tolerates restricted sessionStorage (private mode / sandboxed iframe).
 const restrictedCtx = {
