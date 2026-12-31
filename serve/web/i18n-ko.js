@@ -358,6 +358,7 @@ window.BASALT_LOCALES.ko = {
   "topbar.language": "언어",
   "topbar.buddy": "Salty 표시",
   "topbar.sleepModel": "절전",
+  "topbar.sleepUnsupported": "이 시스템에서는 절전이 지원되지 않습니다. VRAM을 확보하려면 모델을 언로드하세요",
   "topbar.wakeModel": "깨우기",
   "ui.goingToSleep": "절전 모드로 전환 중…",
   "ui.sleepFailed": "절전 실패",

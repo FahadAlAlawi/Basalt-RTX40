@@ -358,6 +358,7 @@ window.BASALT_LOCALES.tr = {
   "topbar.language": "Dil",
   "topbar.buddy": "Salty'yi göster",
   "topbar.sleepModel": "Uykuya al",
+  "topbar.sleepUnsupported": "Bu sistemde uyku desteklenmiyor; VRAM'i boşaltmak için modeli kaldırın",
   "topbar.wakeModel": "Uyandır",
   "ui.goingToSleep": "Uykuya geçiliyor…",
   "ui.sleepFailed": "Uykuya alınamadı",

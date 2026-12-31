@@ -358,6 +358,7 @@ window.BASALT_LOCALES.ru = {
   "topbar.language": "Язык",
   "topbar.buddy": "Показывать Salty",
   "topbar.sleepModel": "Усыпить",
+  "topbar.sleepUnsupported": "Спящий режим не поддерживается в этой системе; выгрузите модель, чтобы освободить VRAM",
   "topbar.wakeModel": "Разбудить",
   "ui.goingToSleep": "Засыпает…",
   "ui.sleepFailed": "Не удалось усыпить",
