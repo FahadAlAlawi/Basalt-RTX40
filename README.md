@@ -11,7 +11,6 @@ speculative decoding, multi-agent batching, flexible memory management,
 and OpenAI-compatible and Anthropic-compatible APIs.
 
 <p align="center"><a href="https://github.com/FahadAlAlawi/Basalt-RTX40/releases/latest"><strong>Download Latest Release</strong></a>  ·  <a href="docs/running.md">Getting Started</a>  ·  <a href="docs/models/index.md">Supported Models</a>  ·  <a href="docs/configuration/index.md">Configuration</a></p>
-<p align="center"><a href='https://ko-fi.com/T3V62CB4CM' target='_blank'><img height='36' style='border:0px;height:36px;' src='https://storage.ko-fi.com/cdn/kofi6.png?v=6' border='0' alt='Buy Me a Coffee at ko-fi.com' /></a></p>
 
 ------------------------------------------------------------------------
 
