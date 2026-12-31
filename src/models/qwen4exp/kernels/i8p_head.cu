@@ -595,7 +595,8 @@ __device__ __forceinline__ void emit_max(float (&lmax)[NC], const int* bad, int 
     }
 }
 
-// Every row's upper edge into y; each warp flushes disjoint row-chunk maximum lower edges to the histogram, and the last
+// Every row's unscaled integer upper edge into y (bit-cast to preserve every bit); the rows kernel scales it and keeps
+// the survivors' low plane. Each warp flushes disjoint row-chunk maximum lower edges to the histogram, and the last
 // block turns the histogram into the columns' thresholds: the lower edge of the bin holding the K-th largest chunk
 // maximum, at or below the K-th largest lower edge and so at or below the K-th largest exact logit.  Warps and chunks
 // hold disjoint rows, so their maxima are K distinct rows' edges.
@@ -640,6 +641,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_warp_kernel(const uint8_t* __re
         sum = __reduce_add_sync(0xffffffffu, sum);
         sabs = __reduce_add_sync(0xffffffffu, sabs);
         if (lane == 0) {   // sum_{x<0} x = (sum - sum |x|) / 2, sum_{x>0} x = (sum + sum |x|) / 2: both exact
+            if (!blockIdx.x) vs->high[j] = 3 * ((sum + sabs) / 2);   // the rows kernel removes it before adding the low plane
             off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
             off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
         }
@@ -667,7 +669,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_warp_kernel(const uint8_t* __re
         }
         if (lane < NC) {
             const float swr = __ldg(sw + row);
-            y[(size_t) lane * ld + row] = i8_value(4 * c + hi, sal, swr);
+            y[(size_t) lane * ld + row] = __int_as_float(4 * c + hi);
             const float l = i8_value(4 * c + lo, sal, swr);
 #pragma unroll
             for (int j = 0; j < NC; ++j)
