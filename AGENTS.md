@@ -17,6 +17,7 @@ Anthropic-compatible API is in `serve/`.
 - **No amends, no force-pushes.** Always make new commits.
 - **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
 - **Keep changes public-ready.** Do not publish or push changes without maintainer approval.
+- **Preserve our better fixes.** When upstream brings a fix similar to one this fork already has, compare the two. If ours is better, keep ours and do not overwrite it with the upstream version.
 - **Don't write tools nobody asked for.**
 
 ## Where things live
