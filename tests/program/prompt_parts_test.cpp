@@ -324,6 +324,20 @@ int run_prompt_parts_test() {
     check(root_boundary(gemma_lone, (int64_t) gemma_lone.size() - 1, kTurn, kReply, 2048) == -1,
           "a BOS and no system turn: the reply's header is no root");
 
+    // Muse Glimmer: a client that opens every chat with an assistant message after the system prompt
+    std::vector<int64_t> noted{kBos};
+    turn(noted, kSystem, 3000);
+    const int64_t note_at = (int64_t) noted.size();
+    turn(noted, kReply, 500);
+    const int64_t noted_reply_at = (int64_t) noted.size();
+    turn(noted, kReply, 4);
+    check(root_boundary(noted, noted_reply_at, kTurn, kReply, 2048, kSystem) == note_at,
+          "an assistant message after the system prompt: the root at the system prompt's end");
+    check(root_boundary(noted, note_at, kTurn, kReply, 2048, kSystem) == -1,
+          "a system prompt and the reply's header: the turn checkpoint is there already, no root");
+    check(root_boundary(gemma_lone, (int64_t) gemma_lone.size() - 1, kTurn, kReply, 2048, kSystem) == -1,
+          "the system role known and no system turn: the reply's header is still no root");
+
     // DeepSeek: the turn token opens the user's turn only, so a first chat's root is the system prompt's end
     std::vector<int64_t> ds(3000, kText);
     ds.push_back(kTurn);

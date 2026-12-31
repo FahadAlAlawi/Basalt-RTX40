@@ -127,8 +127,9 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
 
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
-/// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so
-/// it is no root and the read is not cut there.  `reply_role` -1: the template's turn token opens no reply.
+/// the model's own reply: after a user turn that is the new turn's header (a prompt with no system turn), which no other
+/// chat shares, so it is no root and the read is not cut there.  After a system turn it still ends the system prompt: a
+/// client may open every chat with an assistant message.  `reply_role` -1: the template's turn token opens no reply.
 /// A turn token that also opens the reply opens every turn, so one at 1, after a token that opens the prompt (a BOS),
 /// opens the first turn and is no boundary.  A turn token that opens the user turn only ends the system prompt there.
 /// `system_role` (-1: none): a boundary that opens another system turn does not end the system prompt, so a run of
@@ -138,11 +139,13 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
                              int64_t min_tokens, int64_t system_role = -1) {
     if (turn_token < 0 || min_tokens <= 0) return -1;
     const int64_t from = reply_role >= 0 && ids.size() > 1 && ids[1] == turn_token ? 2 : 1;
+    const bool after_system = system_role >= 0 && from < (int64_t) ids.size() && ids[(size_t) from - 1] == turn_token &&
+                              ids[(size_t) from] == system_role;
     for (int64_t i = from; i < below && i < (int64_t) ids.size(); ++i)
         if (ids[(size_t) i] == turn_token) {
             if (system_role >= 0 && i + 1 < (int64_t) ids.size() && ids[(size_t) i + 1] == system_role) continue;
             const bool reply = reply_role >= 0 && i + 1 < (int64_t) ids.size() && ids[(size_t) i + 1] == reply_role;
-            return i >= min_tokens && !reply ? i : -1;
+            return i >= min_tokens && (after_system || !reply) ? i : -1;
         }
     return -1;
 }
