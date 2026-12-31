@@ -258,8 +258,9 @@ notes](https://github.com/FahadAlAlawi/Basalt-RTX40/releases/latest).
 
 ## Offline benchmark (Windows)
 
-The Windows release archive includes `Run-Basalt-RTX40-Bench.bat` and
-`Basalt-RTX40-offline-bench-v1.ps1` at its root. Double-click the
+The Windows release archive includes `Run-Basalt-RTX40-Bench.bat`,
+`Basalt-RTX40-offline-bench-v1.ps1` and its helper
+`Basalt-RTX40-offline-bench-v1-lib.ps1` at its root. Double-click the
 batch file and pick a mode from the menu (Standard, Quick check,
 Decode only, Prefill only, Custom, or a Hardware report), then a model
 from `models\` and a KV format detected from the engine itself. It

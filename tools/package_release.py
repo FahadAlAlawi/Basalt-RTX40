@@ -31,7 +31,8 @@ TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v
          "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py")   # the converter's own imports
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 # Windows archives carry the click-to-run offline benchmark wrapper and its PowerShell driver at the root.
-WINDOWS_FILES = ("Run-Basalt-RTX40-Bench.bat", "Basalt-RTX40-offline-bench-v1.ps1")
+WINDOWS_FILES = ("Run-Basalt-RTX40-Bench.bat", "Basalt-RTX40-offline-bench-v1.ps1",
+                 "Basalt-RTX40-offline-bench-v1-lib.ps1")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs", "tools/convert")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
 SKIP_SUFFIXES = (".pyc", ".dll", ".lib", ".exp", ".pdb")           # build artifacts of the converter's optional DLL

@@ -4,6 +4,7 @@ The Windows release archive includes a click-to-run offline benchmark in its roo
 
 - `Run-Basalt-RTX40-Bench.bat`
 - `Basalt-RTX40-offline-bench-v1.ps1`
+- `Basalt-RTX40-offline-bench-v1-lib.ps1` - the helper file the script dot-sources; keep it beside the script
 
 Double-click the `.bat` file, pick a mode from the menu, choose a model from `models\` and a KV cache format, and the script runs the benchmark and writes four files into `benchmarks\`: the raw JSON, a GitHub Markdown table, an X post draft, and the full bench log.
 
