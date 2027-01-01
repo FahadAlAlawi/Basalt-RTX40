@@ -144,7 +144,7 @@ available formats and behavior depend on the model family.
 | Format   | Bytes per cell per layer | KV at 256K (Qwen4-35B-A3B) | General use                                     |
 |:---------|-------------------------:|---------------------------:|:------------------------------------------------|
 | `fp16`   |                    2,048 |                   5.44 GiB | Maximum fidelity; default                       |
-| `int8`   |                    1,056 |                   3.01 GiB | Recommended balance                             |
+| `int8`   |                    1,056 |                   3.02 GiB | Recommended balance                             |
 | `nvfp4`  |                      576 |                   1.85 GiB | Compact cache                                   |
 | `q4_0`   |                      576 |                   1.85 GiB | Rotated 4-bit cache                             |
 | `k8v4`   |                      816 |                   2.44 GiB | Compact cache with supported resident streaming |
