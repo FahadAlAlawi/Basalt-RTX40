@@ -44,57 +44,7 @@ RTX 40-Series hardware.
 
 ## Performance
 
-The following results are from the **latest Basalt-RTX40 release**,
-measured on an NVIDIA GeForce RTX 4080 16 GB.
-
-### Latest release benchmark
-
-| Model / Pack | Prefill 32K (tok/s) | Decode: Conversation (tok/s) |
-|:-------------|--------------------:|-----------------------------:|
-| Swift-Qwen4-35B-A3B NVFP4 (int8 KV) | 15,373.9 | 273.5 |
-| [Qwen4-35B-A3B NVFP4](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-NVFP4.basalt) (int8 KV) | 15,328.0 | 268.7 |
-| Qwen4-35B-A3B GSQ-RCO-IQ3_S (int8 KV, MTP) | 11,107.7 | 272.0 |
-| [Qwen4-35B-A3B MXFP8](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40/blob/main/Qwen4-35B-A3B-MXFP8.basalt) (int8 KV) | 12,069.4 | 197.6 |
-| [Inkling 2 Mini](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40/blob/main/Inkling-2-Mini-NVFP4-MX8.basalt) (fp8 KV) | 6,274.5 | 152.4 |
-| [Qwen3.8-Flash-Next UD IQ3_XXS](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40/blob/main/Qwen3.8-FN-UD-IQ3_XXS.basalt) (int8 KV) | 3,959.0 | 93.8 |
-| Swift Qwen3.8-Flash-Next IQ3_S (int8 KV) | 4,370.3 | 96.0 |
-| [Mistral 5 Nano Preview MXFP4](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40) (fp8 KV) | 6,393.3 | 86.7 |
-| [Muse Glimmer 1.5 30B IQ3_S](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) (nvfp4 KV, spec 8) | 1,820.2 | 60.3 |
-| [Gemma 4 26B A4B](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40/blob/main/Gemma-4-26B-A4B-it-NVFP4-F8.basalt) (fp8 KV) | 7,967.6 | 210.4 |
-
-<sub>Warm/steady-state top speeds using the latest release binaries on an RTX
-4080 16 GB; the cold startup pass is excluded. Results depend on the
-model pack, quantization, KV format, context length and hardware
-configuration. See the
-<a href="https://github.com/FahadAlAlawi/Basalt-RTX40/releases/latest">latest
-release notes</a> for the full benchmark methodology and results.</sub>
-
-### Qwen4-35B-A3B KV cache benchmark (latest release)
-
-Measured on the same RTX 4080 16 GB with the Qwen4-35B-A3B NVFP4 pack,
-262,144 context. Rows are sorted by KV cache VRAM at 256K, highest to
-lowest.
-
-| KV format | KV cache VRAM at 256K | Prefill 8K / 16K / 32K tok/s | Decode conv / struct / prose tok/s |
-|:----------|----------------------:|-----------------------------:|-----------------------------------:|
-| `fp16` | 5.29 GiB | 11,375 / 14,438 / 14,814 | 263.6 / 563.6 / 210.1 |
-| `int8` | 2.90 GiB | 11,461 / 14,936 / 15,328 | 280.7 / 589.3 / 217.1 |
-| `k8v5` | 2.60 GiB | 10,863 / 14,253 / 14,787 | 260.8 / 564.4 / 211.6 |
-| `k8v4` | 2.33 GiB | 11,136 / 14,520 / 15,434 | 247.7 / 567.5 / 221.2 |
-| `nvfp4` | 1.75 GiB | 11,364 / 14,660 / 15,528 | 274.1 / 587.3 / 219.6 |
-| `q4_0` | 1.75 GiB | 11,239 / 14,590 / 15,353 | 280.5 / 584.8 / 214.6 |
-
-### Benchmark hardware
-
-- **GPU:** NVIDIA GeForce RTX 4080, 16 GB
-- **CPU:** Intel Core i9-14900K
-- **RAM:** 64 GB DDR5
-- **OS:** Windows 11
-- **Build:** latest Basalt-RTX40 release
-
-> Benchmark results are measurements from one hardware configuration.
-> They are not guaranteed performance figures for every RTX 40-Series
-> GPU.
+Performance and speed test results are published in the [latest release notes](https://github.com/FahadAlAlawi/Basalt-RTX40/releases/latest), with the benchmark setup and hardware listed there.
 
 ## Supported GPUs
 
@@ -126,35 +76,6 @@ Basalt-RTX40 targets NVIDIA Ada Lovelace (`sm_89`).
 - NVIDIA L40
 - NVIDIA L40S
 - NVIDIA RTX 6000 Ada Generation
-
-## Supported models
-
-Basalt-RTX40 supports the following model families and packs.
-Availability of specific features, quantization and context sizes
-varies by model.
-
-- [Qwen4-35B-A3B](https://huggingface.co/FahadAlAlawi/Qwen4-35B-A3B-Basalt-RTX40)
-- [Qwen3.8-Flash-Next](https://huggingface.co/FahadAlAlawi/Qwen3.8-Flash-Next-Basalt-RTX40)
-- Qwen3.8-27B
-- Qwen3.6-35B-A3B
-- [DeepSeek-V4.1-Flash](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40)
-- Hy4-flash
-- [Inkling 2 Mini](https://huggingface.co/FahadAlAlawi/Inkling-2-Mini-Basalt-RTX40)
-- [Gemma 4](https://huggingface.co/FahadAlAlawi/Gemma-4-Basalt-RTX40)
-- ERNIE-5.5-Flash
-- GLM-5.3-Flash
-- [Mistral 5 Nano](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40)
-- [Muse Glimmer 1.5 30B](docs/models/museglimmer.md)
-
-Mistral 5 Nano Preview is available as a 55.15 GiB MXFP4 pack from [FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/Mistral-5-Nano-Basalt-RTX40). It runs on 16 GB RTX 40-Series cards with expert homes in system RAM, and supports text, images (`--vision dynamic`), tool calling, MTP drafting and context up to 1,048,576 tokens; see the [Mistral 5 Nano guide](docs/models/mistral5.md).
-
-Muse Glimmer 1.5 30B supports text, images and video with DFlash 2 drafting. NVFP4 and dense STQ (`PAIR1`) packs are available, and ready-made 16 GB IQ3_S packs are published as [normal](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-IQ3_S-Basalt-RTX40) and [uncensored](https://huggingface.co/FahadAlAlawi/Muse-Glimmer-1.5-30B-Uncensored-IQ3_S-Basalt-RTX40), each with text-only and text + vision files; see the [Muse Glimmer guide](docs/models/museglimmer.md).
-
-DeepSeek-V4.1-Flash packs are available from [FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40](https://huggingface.co/FahadAlAlawi/DeepSeek-V4.1-Flash-1214-Basalt-RTX40): `DeepSeek-V4.1-Flash-1214-UD-IQ1_M` (about 260 GB) and the two-part native MXFP4 pack `DeepSeek-V4.1-Flash-1214-01` + `-02` (about 511 GB), each with the tokenizer, Engram table, DSpark drafter and vision projector.
-
-See the [Models documentation](docs/models/index.md) for supported
-packs, architecture details, context limits, drafting, vision and
-KV-cache support.
 
 ## Quick start
 
@@ -215,39 +136,43 @@ application through the OpenAI-compatible or Anthropic-compatible API.
 
 ------------------------------------------------------------------------
 
-## Memory management
-
-Basalt uses multiple memory tiers to make larger models practical when
-their data cannot all fit in GPU VRAM.
-
-| Memory tier    | Role                                                                       |
-|:---------------|:---------------------------------------------------------------------------|
-| **GPU VRAM**   | Holds GPU-resident model data and inference resources for fast access.     |
-| **System RAM** | Accommodates additional model data beyond available VRAM.                  |
-| **NVMe SSD**   | Provides an additional storage-backed tier for supported memory workloads. |
-
-This allows model data to be distributed across available hardware
-resources. Actual performance depends on memory bandwidth, PCIe transfer
-speeds, storage performance, model architecture, quantization and
-context length.
-
 ## KV cache formats
 
 Six KV-cache formats are available across supported models. The
-available formats and behavior depend on the model architecture.
+available formats and behavior depend on the model family.
 
 | Format   | Bytes per cell per layer | KV at 256K (Qwen4-35B-A3B) | General use                                     |
 |:---------|-------------------------:|---------------------------:|:------------------------------------------------|
 | `fp16`   |                    2,048 |                   5.44 GiB | Maximum fidelity; default                       |
-| `int8`   |                    1,056 |                   3.01 GiB | Recommended balance                             |
+| `int8`   |                    1,056 |                   3.02 GiB | Recommended balance                             |
 | `nvfp4`  |                      576 |                   1.85 GiB | Compact cache                                   |
 | `q4_0`   |                      576 |                   1.85 GiB | Rotated 4-bit cache                             |
 | `k8v4`   |                      816 |                   2.44 GiB | Compact cache with supported resident streaming |
 | `k8v5`   |                      928 |                   2.71 GiB | Compressed on-card cache                        |
 
-`--kv-resident` behavior and supported batch modes differ by format. In
-particular, `k8v5` does not support `--kv-resident`; `k8v4` has separate
-resident and streamed behavior.
+Formats as of **Basalt-RTX40 v0.3.21**:
+
+| Model family | `--kv` formats |
+|:-------------|:---------------|
+| Qwen4-35B-A3B | `fp16` (default), `int8` (recommended), `nvfp4`, `q4_0`, `k8v4`, `k8v5` |
+| Qwen3.8-Flash-Next | `fp16` (default), `int8`, `nvfp4`, `q4_0`, `k8v4`, `k8v5` |
+| Qwen3.8-27B, Qwen3.6-35B-A3B | `fp16` (default), `int8`, `nvfp4`, `k8v5` |
+| DeepSeek-V4.1-Flash | `fp8` (default), `fp16` |
+| Hy4-flash, Hy4.1-flash | `fp16` (default), `fp8`, `int8` and `nvfp4` (experimental), `f32` |
+| Inkling 2 Mini | `fp16` (default), `fp8`, `int8`, `nvfp4` |
+| ERNIE-5.5-Flash | `fp8` (default), `fp16` |
+| Gemma 4 | `fp16` (default), `fp8` |
+| Mistral 5 Nano | `fp8` (default), `int8` |
+| Muse Glimmer 1.5 | `fp16` (default), `int8`, `fp8`, `nvfp4` |
+| GLM-5.3-Flash | no `--kv` (the caches are fp32) |
+
+Sizes and formats as of **Basalt-RTX40 v0.3.21**.
+
+`--kv-resident` takes a cell count, `host` (Mistral 5 Nano, Muse Glimmer
+1.5) or `auto` (Muse Glimmer 1.5), and its supported batch modes differ
+by format. In particular, `k8v5` does not support `--kv-resident`;
+`k8v4` has separate resident and streamed behavior; `--kv-disk DIR`
+backs streamed `int8` / `fp16` blocks on disk.
 
 For KV format compatibility details, see the [Qwen4-35B-A3B
 guide](docs/models/qwen4-35b-a3b.md). For speed, memory use and
@@ -258,16 +183,35 @@ notes](https://github.com/FahadAlAlawi/Basalt-RTX40/releases/latest).
 
 ## Offline benchmark (Windows)
 
-The Windows release archive includes `Run-Basalt-RTX40-Bench.bat`,
-`Basalt-RTX40-offline-bench-v1.ps1` and its helper
-`Basalt-RTX40-offline-bench-v1-lib.ps1` at its root. Double-click the
-batch file and pick a mode from the menu (Standard, Quick check,
-Decode only, Prefill only, Custom, or a Hardware report), then a model
-from `models\` and a KV format detected from the engine itself. It
-runs the fixed 8K/16K/32K prefill and `conv`/`struct`/`prose` decode
-workload for 3 passes, seed 1, writes raw JSON, a GitHub Markdown
-table, an X post draft and the full bench log into `benchmarks\`, and
-keeps one live status line on the console while a run is going.
+The Windows release archive includes a click-to-run benchmark at its
+root:
+
+- `Run-Basalt-RTX40-Bench.bat` - double-click it to start
+- `Basalt-RTX40-offline-bench-v1.ps1` and `Basalt-RTX40-offline-bench-v1-lib.ps1` - the script and its helper (keep them together)
+
+**What it gives you**
+
+- **A menu, no flags needed** - Standard, Quick check, Decode only, Prefill only, Custom workload, or a Hardware report of the machine.
+- **Comparable numbers** - the Standard workload is fixed: 8K / 16K / 32K prefill and `conv` / `struct` / `prose` decode, 3 passes, seed 1, 262,144 context (the first pass is the cold pass and is excluded from the warm average).
+- **Automatic setup** - lists the models in `models\` (and any folder given with `-ModelsDir`), asks the engine which KV formats the chosen model accepts, and lets you pick one.
+- **Live progress** - one status line on the console shows the current step (for example `Step 3/12: prose (pass 1/3)`) and the elapsed time.
+- **Reports for sharing** - writes the raw JSON, a GitHub Markdown table, an X post draft and the full bench log into `benchmarks\`.
+- **Scriptable** - every choice has a parameter (`-Preset`, `-ModelPath`, `-Kv`, `-Prompts`, `-Tasks`, `-Reps`, `-MaxContext`, `-Seed`, `-Concurrency`, `-Spec`, `-EngineArgs`, ...), plus `-NonInteractive` for unattended runs.
+
+**How to run**
+
+1. Put your `.basalt` model files in the `models\` folder next to the scripts (or press `M` in the model menu to enter another path).
+2. Double-click `Run-Basalt-RTX40-Bench.bat`.
+3. Pick a mode (`1` Standard, `2` Quick check, ...), then the model from the list and the KV format.
+4. Wait for the run to finish: the console shows the summary and asks whether to save the files to `benchmarks\`.
+5. Choose `[1] Run another test` or `[2] Exit`.
+
+From PowerShell, a quick non-interactive check:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Basalt-RTX40-offline-bench-v1.ps1 `
+  -Preset Quick -ModelPath .\models\Qwen4-35B-A3B-NVFP4.basalt -Kv int8
+```
 
 See [Offline benchmark](docs/offline-benchmark.md) for modes, parameters,
 non-interactive use and output details.
