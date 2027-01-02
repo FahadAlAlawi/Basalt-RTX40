@@ -14,7 +14,8 @@ Each model is one `.basalt` file; [models](models/index.md) lists the ones Basal
 
 Basalt is a hobby project that Jesus Gulfo ([@jesdga95](https://github.com/jesdga95)) started and works on together with its
 [contributors](https://github.com/jesdga95/basalt/graphs/contributors) and the community: people who send pull requests,
-report issues, and share benchmark runs from their own cards ([community runs](community.md)).
+report issues, and share benchmark runs from their own cards (upstream's community runs). Basalt-RTX40 keeps its own
+benchmark results local: see the [offline benchmark](offline-benchmark.md).
 
 It started from [Strata](https://github.com/Niko1221/Strata)'s code in October 2026, has since been almost entirely rewritten, and
 adapts work from other open projects; the README's Credits and `THIRD_PARTY_LICENSES` name them.
