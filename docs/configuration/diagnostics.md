@@ -199,7 +199,7 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--power-label W` | read from the GPU | The power limit to print. With `--community`, supply the system limit in watts for an [integrated GPU](../arm64.md). Discrete cards require the limit read by NVML. |
 | `--logs DIR`, `--no-windows`, `--print-command` | | Logs, window stats, command printing. |
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
-| `--community`, `--submitter NAME`, `--notes TEXT`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
+| `--community`, `--submitter NAME`, `--notes TEXT`, `--community-dir DIR` | | Not available in Basalt-RTX40: upstream Basalt's preset for its public community benchmark table (Blackwell). This fork keeps benchmark results local and does not submit them upstream; use the [offline benchmark](../offline-benchmark.md) instead. |
 
 `basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 

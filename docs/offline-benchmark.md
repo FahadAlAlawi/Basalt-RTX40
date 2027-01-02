@@ -124,6 +124,14 @@ The timestamped names are based on the model, KV format, and context:
 
 The console shows a compact summary table (mean, SD, passes, draft acceptance, draft length). After the summary an interactive run asks whether to save the four files to `benchmarks\` (default yes); answering `n` leaves the folder untouched. `-NoSave` skips the question and never writes files, and `-NonInteractive` saves without asking. During the run the bench log goes to a temporary file and is only moved into the folder when the results are saved. `-ShowReport` prints the Markdown table and X post draft as well. If a run fails, the runner prints the last log lines and points to the log file instead of writing a partial report, then asks what next like a finished run.
 
+## Sharing results
+
+Benchmark results from this fork stay local. The runner works offline and writes only the four files under `benchmarks\`; the fork does not collect, publish or submit them anywhere.
+
+- Do not open a pull request against the upstream [jesdga95/basalt](https://github.com/jesdga95/basalt) community benchmark table with a run from Basalt-RTX40. Upstream requires a Blackwell run measured on a commit from its own `main` branch, so RTX 40 runs are rejected there.
+- `basalt-bench --community` is upstream Basalt's preset for that table. In Basalt-RTX40 the flag is refused with an error and no row is written; use this runner or plain `basalt-bench` options instead.
+- If you want to share a run, post the generated Markdown table in this repository's Issues; otherwise keep the files local.
+
 ## Linux
 
 `Run-Basalt-RTX40-Bench.bat` and the PowerShell script are Windows-only; the Linux archives do not carry them. The benchmark program itself, `bin/basalt-bench`, is in every archive and takes the same options directly, for example:

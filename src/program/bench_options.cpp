@@ -76,7 +76,6 @@ std::string community_submitter_error(const Options& o, std::string& err) {
 }
 
 bool parse_args(int argc, char** argv, Options& o, std::string& err) {
-    bool power_label_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -116,7 +115,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--community-dir") o.community_dir = next("--community-dir");
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "-o") o.format = next("-o");
-        else if (a == "--power-label") { o.power_label = next("--power-label"); power_label_set = true; }
+        else if (a == "--power-label") o.power_label = next("--power-label");
         else if (a == "--logs") o.logs = next("--logs");
         else if (a == "--kld-base") { o.kld_base = next("--kld-base"); o.quality_mod_set = true; }
         else if (a == "--no-windows") o.no_windows = true;
@@ -190,30 +189,13 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         if (!err.empty()) return false;
     }
     if (o.community) {
-        const char* bad = o.sel_decode || o.sel_prefill ? "-t / -p" : o.reps != 1 ? "-r"
-                        : o.concurrency != 1 ? "--concurrency" : !o.config.empty() ? "--config"
-                        : o.quality ? "--quality" : o.kld ? "--kld" : o.quality_mod_set ? "--quality / --kld options"
-                        : !o.spec.empty() ? "--spec" : !o.engine.empty() ? "--engine"
-                        : o.seed ? "--seed" : o.no_windows ? "--no-windows"
-                        : o.format != "md" ? "-o" : nullptr;   // engine flags (--set, others) are refused in main, which can ask the engine
-        if (bad != nullptr) {
-            err = std::string("--community runs the fixed preset: ") + bad + " would make the row incomparable";
-            return false;
-        }
-        if (o.model.empty()) { err = "--community needs --model FILE"; return false; }
-        if (power_label_set) {
-            const auto& v = o.power_label;
-            double w = 0;
-            const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), w);
-            w = std::nearbyint(w);   // the row and its id use %.0f
-            if (ec != std::errc{} || ptr != v.data() + v.size() || !(w >= 1 && w <= std::numeric_limits<int>::max())) {
-                err = "--power-label needs a positive number of watts for --community";
-                return false;
-            }
-            o.community_power_w = (int) w;
-        }
-        // an engine flag is refused first (in main, which asks the engine whether it is lossy): a run with one needs no submitter
-        if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
+        // Basalt-RTX40: --community records rows for upstream Basalt's public community benchmark table, which
+        // expects Blackwell runs from upstream's own main branch. Runs from this fork do not belong in that table,
+        // and this fork keeps every benchmark result local: refuse the flag instead of inviting a submission.
+        err = "--community is upstream Basalt's community-table preset and is not supported in Basalt-RTX40: "
+              "benchmark results stay local and are not submitted upstream. Run without --community, or use the "
+              "offline benchmark (docs/offline-benchmark.md)";
+        return false;
     }
     if (!o.notes.empty() && !o.community) { err = "--notes needs --community"; return false; }
     if (!o.community_dir.empty() && !o.community) { err = "--community-dir needs --community"; return false; }

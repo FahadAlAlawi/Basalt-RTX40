@@ -195,7 +195,7 @@ root:
 - **Comparable numbers** - the Standard workload is fixed: 8K / 16K / 32K prefill and `conv` / `struct` / `prose` decode, 3 passes, seed 1, 262,144 context (the first pass is the cold pass and is excluded from the warm average).
 - **Automatic setup** - lists the models in `models\` (and any folder given with `-ModelsDir`), asks the engine which KV formats the chosen model accepts, and lets you pick one.
 - **Live progress** - one status line on the console shows the current step (for example `Step 3/12: prose (pass 1/3)`) and the elapsed time.
-- **Reports for sharing** - writes the raw JSON, a GitHub Markdown table, an X post draft and the full bench log into `benchmarks\`.
+- **Local report files** - writes the raw JSON, a GitHub Markdown table, an X post draft and the full bench log into `benchmarks\` on your machine.
 - **Scriptable** - every choice has a parameter (`-Preset`, `-ModelPath`, `-Kv`, `-Prompts`, `-Tasks`, `-Reps`, `-MaxContext`, `-Seed`, `-Concurrency`, `-Spec`, `-EngineArgs`, ...), plus `-NonInteractive` for unattended runs.
 
 **How to run**
@@ -215,6 +215,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Basalt-RTX40-offline-bench
 
 See [Offline benchmark](docs/offline-benchmark.md) for modes, parameters,
 non-interactive use and output details.
+
+**Sharing results** - the benchmark is offline only: results stay on your
+machine and this fork does not collect or publish them. Do not submit runs
+from Basalt-RTX40 to the upstream Basalt community benchmark table
+(`jesdga95/basalt`); it takes Blackwell runs measured on upstream's own `main`
+branch. `basalt-bench --community` is that table's preset and is refused in
+this fork.
 
 ## Model packs and sources
 
